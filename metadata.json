@@ -1,0 +1,6 @@
+{
+  "name": "Clip Farm",
+  "description": "Turn long videos into polished short clips with wizard-guided cropping, edge checking, and high-quality export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

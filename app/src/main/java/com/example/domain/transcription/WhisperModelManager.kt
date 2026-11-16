@@ -1,0 +1,292 @@
+package com.example.domain.transcription
+
+import android.app.ActivityManager
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
+
+data class WhisperModelInfo(
+    val id: String,
+    val displayName: String,
+    val fileName: String,
+    val downloadUrl: String,
+    val estimatedSizeBytes: Long,
+    val speedNote: String,
+    val sha256Hex: String? = null // Optional verification
+)
+
+sealed interface ModelDownloadState {
+    data object Idle : ModelDownloadState
+    data class Downloading(val progressFraction: Float, val bytesDownloaded: Long, val totalBytes: Long) : ModelDownloadState
+    data object Verifying : ModelDownloadState
+    data object Ready : ModelDownloadState
+    data class Error(val message: String, val canRetry: Boolean = true) : ModelDownloadState
+}
+
+class WhisperModelManager(private val context: Context) {
+
+    val modelFast = WhisperModelInfo(
+        id = "fast",
+        displayName = "Fast (Tiny.en q5_1)",
+        fileName = "ggml-tiny.en-q5_1.bin",
+        downloadUrl = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en-q5_1.bin",
+        estimatedSizeBytes = 31_200_000L,
+        speedNote = "~4x faster than real-time on modern phones. Ideal for quick drafts."
+    )
+
+    val modelAccurate = WhisperModelInfo(
+        id = "accurate",
+        displayName = "Accurate (Base.en q5_1)",
+        fileName = "ggml-base.en-q5_1.bin",
+        downloadUrl = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en-q5_1.bin",
+        estimatedSizeBytes = 57_400_000L,
+        speedNote = "Higher accuracy on background noise & slang. Recommended on devices with >=4 GB RAM."
+    )
+
+    val modelBest = WhisperModelInfo(
+        id = "best",
+        displayName = "Best (Small.en q5_1)",
+        fileName = "ggml-small.en-q5_1.bin",
+        downloadUrl = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en-q5_1.bin",
+        estimatedSizeBytes = 148_000_000L,
+        speedNote = "Maximum transcription accuracy. Offered on devices with >= 6 GB RAM."
+    )
+
+    fun getDeviceRamGb(): Double {
+        return try {
+            val actManager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            val memInfo = ActivityManager.MemoryInfo()
+            actManager.getMemoryInfo(memInfo)
+            memInfo.totalMem.toDouble() / (1024.0 * 1024.0 * 1024.0)
+        } catch (e: Exception) {
+            4.0
+        }
+    }
+
+    val availableModels: List<WhisperModelInfo>
+        get() {
+            val ram = getDeviceRamGb()
+            return if (ram >= 5.5) {
+                listOf(modelFast, modelAccurate, modelBest)
+            } else {
+                listOf(modelFast, modelAccurate)
+            }
+        }
+
+    private val modelsDir = File(context.filesDir, "whisper_models").apply { mkdirs() }
+
+    private val _downloadState = MutableStateFlow<ModelDownloadState>(ModelDownloadState.Idle)
+    val downloadState: StateFlow<ModelDownloadState> = _downloadState.asStateFlow()
+
+    private val _downloadingModelId = MutableStateFlow<String?>(null)
+    val downloadingModelId: StateFlow<String?> = _downloadingModelId.asStateFlow()
+
+    private val _selectedModelId = MutableStateFlow(determineDefaultModelId())
+    val selectedModelId: StateFlow<String> = _selectedModelId.asStateFlow()
+
+    private val _downloadedModelIds = MutableStateFlow(scanDownloadedModelIds())
+    val downloadedModelIds: StateFlow<Set<String>> = _downloadedModelIds.asStateFlow()
+
+    private fun scanDownloadedModelIds(): Set<String> {
+        return listOf(modelFast, modelAccurate, modelBest)
+            .filter { model ->
+                val file = File(modelsDir, model.fileName)
+                file.exists() && file.length() > 1024
+            }
+            .map { it.id }
+            .toSet()
+    }
+
+    fun refreshDownloadedModels() {
+        _downloadedModelIds.value = scanDownloadedModelIds()
+    }
+
+    fun determineDefaultModelId(): String {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+        val isLowRam = am?.isLowRamDevice == true
+        val totalRamGb = getDeviceRamGb()
+        return if (!isLowRam && totalRamGb >= 4.0) modelAccurate.id else modelFast.id
+    }
+
+    fun unloadModel() {
+        // Drops model state from memory
+        _downloadState.value = ModelDownloadState.Idle
+        _downloadingModelId.value = null
+    }
+
+    fun selectModel(modelId: String) {
+        _selectedModelId.value = modelId
+        refreshDownloadedModels()
+        val file = getModelFile(modelId)
+        if (_downloadingModelId.value == null) {
+            if (file.exists() && file.length() > 1024) {
+                _downloadState.value = ModelDownloadState.Ready
+            } else {
+                _downloadState.value = ModelDownloadState.Idle
+            }
+        }
+    }
+
+    fun getModelFile(modelId: String): File {
+        val model = availableModels.find { it.id == modelId } ?: modelFast
+        return File(modelsDir, model.fileName)
+    }
+
+    fun isModelDownloaded(modelId: String): Boolean {
+        val file = getModelFile(modelId)
+        return file.exists() && file.length() > 1024
+    }
+
+    fun getModelSizeBytes(modelId: String): Long {
+        val file = getModelFile(modelId)
+        return if (file.exists()) file.length() else 0L
+    }
+
+    fun deleteModel(modelId: String): Boolean {
+        val file = getModelFile(modelId)
+        val deleted = if (file.exists()) file.delete() else true
+        refreshDownloadedModels()
+        if (_selectedModelId.value == modelId || _downloadingModelId.value == modelId) {
+            _downloadState.value = ModelDownloadState.Idle
+        }
+        return deleted
+    }
+
+    fun isConnectedToWifi(): Boolean {
+        return try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val network = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(network) ?: return false
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    suspend fun downloadModel(modelId: String) = withContext(Dispatchers.IO) {
+        val model = availableModels.find { it.id == modelId } ?: modelFast
+        val targetFile = File(modelsDir, model.fileName)
+        val partFile = File(modelsDir, "${model.fileName}.part")
+
+        _downloadingModelId.value = model.id
+
+        if (targetFile.exists() && targetFile.length() >= model.estimatedSizeBytes * 0.9) {
+            refreshDownloadedModels()
+            _downloadState.value = ModelDownloadState.Ready
+            _downloadingModelId.value = null
+            return@withContext
+        }
+
+        // Storage space check
+        val usableSpace = context.filesDir.usableSpace
+        val requiredSpace = model.estimatedSizeBytes + 40_000_000L
+        if (usableSpace < requiredSpace) {
+            _downloadState.value = ModelDownloadState.Error(
+                "Insufficient storage. Need at least ${(requiredSpace / (1024 * 1024))} MB free.",
+                canRetry = false
+            )
+            return@withContext
+        }
+
+        var downloadedBytes = if (partFile.exists()) partFile.length() else 0L
+        var connection: HttpURLConnection? = null
+        var inputStream: InputStream? = null
+        var outputStream: FileOutputStream? = null
+
+        try {
+            val url = URL(model.downloadUrl)
+            connection = url.openConnection() as HttpURLConnection
+            connection.connectTimeout = 15000
+            connection.readTimeout = 20000
+
+            // Resumable Range header
+            if (downloadedBytes > 0) {
+                connection.setRequestProperty("Range", "bytes=$downloadedBytes-")
+            }
+
+            val responseCode = connection.responseCode
+            val isPartial = responseCode == HttpURLConnection.HTTP_PARTIAL
+            val isOk = responseCode == HttpURLConnection.HTTP_OK
+
+            if (!isOk && !isPartial) {
+                _downloadState.value = ModelDownloadState.Error("Server returned code $responseCode. Check your internet connection.")
+                return@withContext
+            }
+
+            val totalBytes = if (isPartial) {
+                downloadedBytes + connection.contentLengthLong
+            } else {
+                downloadedBytes = 0L
+                connection.contentLengthLong
+            }
+
+            inputStream = connection.inputStream
+            outputStream = FileOutputStream(partFile, isPartial)
+
+            val buffer = ByteArray(8192)
+            var bytesRead: Int
+
+            while (inputStream.read(buffer).also { bytesRead = it } != -1) {
+                outputStream.write(buffer, 0, bytesRead)
+                downloadedBytes += bytesRead
+
+                val fraction = if (totalBytes > 0) (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0.5f
+                _downloadState.value = ModelDownloadState.Downloading(fraction, downloadedBytes, totalBytes)
+            }
+
+            outputStream.flush()
+            outputStream.close()
+            outputStream = null
+
+            _downloadState.value = ModelDownloadState.Verifying
+
+            // Verify integrity
+            if (model.sha256Hex != null) {
+                val computedHash = calculateSha256(partFile)
+                if (!computedHash.equals(model.sha256Hex, ignoreCase = true)) {
+                    partFile.delete()
+                    _downloadState.value = ModelDownloadState.Error("Downloaded model checksum mismatch. Corrupted file, please retry.")
+                    return@withContext
+                }
+            }
+
+            if (partFile.renameTo(targetFile)) {
+                refreshDownloadedModels()
+                _downloadState.value = ModelDownloadState.Ready
+                _downloadingModelId.value = null
+            } else {
+                _downloadState.value = ModelDownloadState.Error("Failed to finalize model file in app storage.")
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+            _downloadState.value = ModelDownloadState.Error(e.localizedMessage ?: "Network error downloading model")
+        } finally {
+            try { outputStream?.close() } catch (ignored: Exception) {}
+            try { inputStream?.close() } catch (ignored: Exception) {}
+            connection?.disconnect()
+        }
+    }
+
+    private fun calculateSha256(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { fis ->
+            val buf = ByteArray(8192)
+            var n: Int
+            while (fis.read(buf).also { n = it } != -1) {
+                digest.update(buf, 0, n)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+}
