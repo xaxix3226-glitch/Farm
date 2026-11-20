@@ -29,6 +29,7 @@ data class SharpnessAssessment(
     val maxZoomScale: Float,
     val rating: SharpnessRating,
     val badgeText: String,
+    val explanationText: String = "",
     val tipMessage: String? = null,
     val primaryActionLabel: String? = null,
     val primaryAction: SharpnessTipAction? = null,
@@ -177,6 +178,14 @@ object SharpnessMeter {
         val u = (baseU * maxZoom).coerceAtLeast(0.1f)
         val rating = rate(u)
         val badgeText = "Sharpness: ${rating.label} (${formatUpscaleNumber(u)})"
+        val explanationText = when (rating) {
+            SharpnessRating.SHARP ->
+                "Picture sharpness: Sharp means your video has no stretching blur (${formatUpscaleNumber(u)})."
+            SharpnessRating.GOOD ->
+                "Picture sharpness: Good means your video has light stretching (${formatUpscaleNumber(u)})."
+            SharpnessRating.SOFT, SharpnessRating.VERY_SOFT ->
+                "Picture sharpness: ${rating.label} means your video is being stretched ${formatUpscaleNumber(u)}; use a higher-resolution video or the Fit layout"
+        }
 
         if (rating == SharpnessRating.SHARP || rating == SharpnessRating.GOOD) {
             return SharpnessAssessment(
@@ -184,7 +193,8 @@ object SharpnessMeter {
                 baseLayoutUpscale = baseU,
                 maxZoomScale = maxZoom,
                 rating = rating,
-                badgeText = badgeText
+                badgeText = badgeText,
+                explanationText = explanationText
             )
         }
 
@@ -204,6 +214,7 @@ object SharpnessMeter {
                         maxZoomScale = maxZoom,
                         rating = rating,
                         badgeText = badgeText,
+                        explanationText = explanationText,
                         tipMessage = "Source is ${minSrcDim}p. A vertical crop will look soft."
                     )
                 } else {
@@ -213,6 +224,7 @@ object SharpnessMeter {
                         maxZoomScale = maxZoom,
                         rating = rating,
                         badgeText = badgeText,
+                        explanationText = explanationText,
                         tipMessage = "Try Fit with a blurred background or Split for a sharper picture",
                         primaryActionLabel = "Fit Blur",
                         primaryAction = SharpnessTipAction.SwitchToFitBlur,
@@ -228,6 +240,7 @@ object SharpnessMeter {
                     maxZoomScale = maxZoom,
                     rating = rating,
                     badgeText = badgeText,
+                    explanationText = explanationText,
                     tipMessage = "Source is ${minSrcDim}p. A vertical crop will look soft."
                 )
             }
@@ -238,6 +251,7 @@ object SharpnessMeter {
                     maxZoomScale = maxZoom,
                     rating = rating,
                     badgeText = badgeText,
+                    explanationText = explanationText,
                     tipMessage = "Reduce crop or zoom scale for a sharper picture."
                 )
             }

@@ -73,6 +73,8 @@ import com.example.domain.job.JobRedoSummary
 import com.example.domain.model.JobStepType
 import com.example.domain.model.QueuedJob
 import com.example.domain.model.Recipe
+import com.example.util.AppErrorReporter
+import com.example.util.AppErrorSeverity
 import com.example.domain.model.StepVisualState
 import com.example.ui.theme.Accent
 import com.example.ui.theme.Amber
@@ -577,7 +579,9 @@ fun VideoSourcePickerSheet(
         if (uri != null) {
             try {
                 context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            } catch (_: Throwable) {}
+            } catch (e: Throwable) {
+                AppErrorReporter.report("VideoSourcePickerSheet", e, severity = AppErrorSeverity.WARNING, userMessage = "Gallery URI permission is temporary", showBanner = false)
+            }
             onPickSystemUri(uri)
         }
     }
@@ -587,7 +591,9 @@ fun VideoSourcePickerSheet(
         if (uri != null) {
             try {
                 context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            } catch (_: Throwable) {}
+            } catch (e: Throwable) {
+                AppErrorReporter.report("VideoSourcePickerSheet", e, severity = AppErrorSeverity.WARNING, userMessage = "Document URI permission is temporary", showBanner = false)
+            }
             onPickSystemUri(uri)
         }
     }
@@ -627,7 +633,8 @@ fun VideoSourcePickerSheet(
                         if (ActivityResultContracts.PickVisualMedia.isPhotoPickerAvailable(context)) {
                             try {
                                 galleryLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
-                            } catch (_: Exception) {
+                            } catch (e: Exception) {
+                                AppErrorReporter.report("VideoSourcePickerSheet", e, severity = AppErrorSeverity.WARNING, userMessage = "Photo picker failed; opening document picker", showBanner = false)
                                 documentLauncher.launch(arrayOf("video/*"))
                             }
                         } else {

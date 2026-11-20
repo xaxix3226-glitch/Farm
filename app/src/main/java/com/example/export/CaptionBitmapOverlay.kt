@@ -16,6 +16,8 @@ import com.example.domain.model.HookTitle
 import com.example.domain.model.ManualBreaks
 import com.example.domain.model.TextCard
 import com.example.domain.model.Word
+import com.example.util.AppErrorReporter
+import com.example.util.AppErrorSeverity
 
 @OptIn(UnstableApi::class)
 class CaptionBitmapOverlay(
@@ -33,6 +35,7 @@ class CaptionBitmapOverlay(
 
     private var reusableBitmap: Bitmap? = null
     private var reusableCanvas: Canvas? = null
+    private var hasReportedDrawError: Boolean = false
 
     companion object {
         private val EMPTY_TRANSPARENT_BITMAP: Bitmap by lazy {
@@ -79,8 +82,16 @@ class CaptionBitmapOverlay(
 
             reusableBitmap!!
         } catch (e: OutOfMemoryError) {
+            if (!hasReportedDrawError) {
+                hasReportedDrawError = true
+                AppErrorReporter.report("CaptionBitmapOverlay.getBitmap", e, AppErrorSeverity.ERROR, showBanner = true)
+            }
             EMPTY_TRANSPARENT_BITMAP
         } catch (e: Exception) {
+            if (!hasReportedDrawError) {
+                hasReportedDrawError = true
+                AppErrorReporter.report("CaptionBitmapOverlay.getBitmap", e, AppErrorSeverity.WARNING, showBanner = false)
+            }
             EMPTY_TRANSPARENT_BITMAP
         }
     }
@@ -90,6 +101,8 @@ class CaptionBitmapOverlay(
             reusableBitmap?.recycle()
             reusableBitmap = null
             reusableCanvas = null
-        } catch (ignored: Exception) {}
+        } catch (e: Exception) {
+            AppErrorReporter.report("CaptionBitmapOverlay.release", e, AppErrorSeverity.WARNING, showBanner = false)
+        }
     }
 }

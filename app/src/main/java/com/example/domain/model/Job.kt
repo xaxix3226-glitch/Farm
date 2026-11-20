@@ -189,11 +189,58 @@ enum class ClipStatus {
 }
 
 @Serializable
+data class ExportDiagnosticSample(
+    val frameIndex: Long,
+    val inputW: Int,
+    val inputH: Int,
+    val outputW: Int,
+    val outputH: Int,
+    val layoutType: String,
+    val layoutMode: String,
+    val uMode: Int,
+    val uSrcRect: String,
+    val uFgDstRect: String,
+    val uBgSrcRect: String,
+    val zoomScale: Float,
+    val zoomFocusX: Float,
+    val zoomFocusY: Float,
+    val sharpenStrength: Float,
+    val scalerQuality: String,
+    val presentationTimeUs: Long
+)
+
+@Serializable
+data class ExportDetails(
+    val sourceWidth: Int,
+    val sourceHeight: Int,
+    val pictureWidth: Int,
+    val pictureHeight: Int,
+    val blackBarsDetected: Boolean = false,
+    val outputWidth: Int,
+    val outputHeight: Int,
+    val layoutMode: String,
+    val maxZoomUsed: Float,
+    val effectiveUpscaleFactor: Float,
+    val scalerUsed: String,
+    val sharpeningStrength: Float,
+    val sharpeningModeLabel: String = "",
+    val encoderName: String,
+    val mimeType: String,
+    val targetBitrateBps: Int,
+    val frameRate: Float,
+    val renderPath: String = "LayoutGlEffect",
+    val fallbackNotice: String? = null,
+    val diagnosticSamples: List<ExportDiagnosticSample> = emptyList()
+)
+
+@Serializable
 data class RenderedOutput(
     val label: String,
     val uriString: String,
     val filePath: String? = null,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val exportDetails: ExportDetails? = null,
+    val fileDeleted: Boolean = false
 )
 
 @Serializable
@@ -291,6 +338,8 @@ data class Clip(
 @Serializable
 data class Job(
     val id: String = java.util.UUID.randomUUID().toString(),
+    val name: String = "",
+    val lastEditedAt: Long = System.currentTimeMillis(),
     val sourceUri: String = "",
     val sourceName: String = "",
     val sourceDurationMs: Long = 0L,
@@ -329,7 +378,7 @@ fun computeClipSettingsHash(clip: Clip, settings: JobSettings): String {
     val audioSummary = (clip.audioOverride ?: settings.audioSettings).resolvedSummary()
     val hookSummary = "${clip.hookTitle.enabled}:${clip.hookTitle.text}:${clip.hookTitle.style}:${clip.hookTitle.durationMode}:${clip.hookTitle.positionY}"
     val captionSummary = "${settings.captionSettings.enabled}:${settings.captionSettings.templateId}:${settings.captionSettings.fontIdOverride}:${settings.captionSettings.syncMs}:${settings.captionSettings.sizeScale}:${settings.captionSettings.positionX}:${settings.captionSettings.positionY}:$breaksSummary:${clip.captionStyleOverrides ?: settings.captionStyleOverrides}"
-    val encodingSummary = "${settings.sharpeningMode}:${settings.sharpeningCustomPct}:${settings.encodingQuality}:${settings.useHevc}:${settings.performanceMode}"
+    val encodingSummary = "${settings.sharpeningMode}:${settings.sharpeningCustomPct}:${settings.encodingQuality}:${settings.useHevc}:${settings.performanceMode}:${settings.basicFramingSafe}"
     val base = "${clip.startMs}-${clip.endMs}-$layoutSummary-$captionSummary-$audioSummary-$hookSummary-$encodingSummary-${settings.aspect}-${settings.resolution}-${settings.zoomSettings.intensity}-${settings.zoomSettings.output}-$wordSummary-$zoomSummary-$cardsSummary"
     return base.hashCode().toString()
 }
@@ -379,6 +428,22 @@ enum class ExitAnimation {
 }
 
 @Serializable
+enum class WordRevealMode {
+    ALL_AT_ONCE,
+    WORD_BY_WORD
+}
+
+@Serializable
+enum class WordEntryAnimation(val durationMs: Long) {
+    NONE(0L),
+    FADE(100L),
+    POP(140L),
+    SLIDE_UP(120L),
+    BOUNCE(200L),
+    WIPE(120L)
+}
+
+@Serializable
 data class CaptionBox(
     val color: Long,
     val cornerRadius: Float = 0.012f,
@@ -423,6 +488,8 @@ data class CaptionStyleOverrides(
     val box: BoxOverride? = null,
     val entryAnimation: GroupEntryAnimation? = null,
     val exitAnimation: ExitAnimation? = null,
+    val wordReveal: WordRevealMode? = null,
+    val wordEntry: WordEntryAnimation? = null,
     val animationSpeed: AnimationSpeed? = null,
     val maxWordsPerGroup: Int? = null, // 2 to 6
     val positionX: Float? = null,
@@ -440,6 +507,12 @@ data class UserSavedTemplate(
 )
 
 @Serializable
+enum class TranscriptionMode(val label: String) {
+    ONLINE_CLOUD("Online (Mobile data & Wi-Fi)"),
+    ON_DEVICE_WHISPER("On-device (Offline)")
+}
+
+@Serializable
 data class CaptionSettings(
     val enabled: Boolean = true,
     val templateId: String = "creator_clean",
@@ -449,7 +522,9 @@ data class CaptionSettings(
     val positionX: Float = 0.5f, // 0.0 .. 1.0 fraction
     val positionY: Float = 0.82f, // 0.0 .. 1.0 fraction (bottom-center safe zone)
     val sizeScale: Float = 1.0f, // 0.7 .. 1.5
-    val quality: String = "fast" // "fast", "accurate", "best"
+    val quality: String = "fast", // "fast", "accurate", "best"
+    val mode: TranscriptionMode = TranscriptionMode.ONLINE_CLOUD,
+    val allowMobileData: Boolean = true
 )
 
 @Serializable
@@ -472,6 +547,8 @@ data class CaptionTemplate(
     val maxWords: Int = 4,
     val maxLines: Int = 2,
     val groupMode: CaptionGroupMode = CaptionGroupMode.FEW_WORDS,
+    val wordReveal: WordRevealMode = WordRevealMode.ALL_AT_ONCE,
+    val wordEntry: WordEntryAnimation = WordEntryAnimation.NONE,
     val defaultPositionY: Float? = null,
     val displayMode: DisplayMode = DisplayMode.FEW_WORDS, // Kept for schema migration
     val entryAnimation: EntryAnimation = EntryAnimation.NONE,
@@ -502,7 +579,8 @@ data class JobSettings(
     val sharpeningCustomPct: Float = 100f,
     val encodingQuality: EncodingQualityPreset = EncodingQualityPreset.HIGH,
     val useHevc: Boolean = false,
-    val performanceMode: PerformanceMode = PerformanceMode.AUTO
+    val performanceMode: PerformanceMode = PerformanceMode.AUTO,
+    val basicFramingSafe: Boolean = false
 )
 
 enum class WizardStep(val id: String, val title: String) {

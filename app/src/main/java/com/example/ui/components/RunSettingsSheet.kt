@@ -56,6 +56,8 @@ import com.example.ui.theme.Raised
 import com.example.ui.theme.Surface
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import com.example.util.AppErrorReporter
+import com.example.util.AppErrorSeverity
 import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -240,10 +242,13 @@ fun RunSettingsSheet(
                                     data = Uri.parse("package:${context.packageName}")
                                 }
                                 context.startActivity(intent)
-                            } catch (_: Exception) {
+                            } catch (e: Exception) {
+                                AppErrorReporter.report("RunSettingsSheet", e, severity = AppErrorSeverity.WARNING, userMessage = "Direct battery optimization dialog unavailable", showBanner = false)
                                 try {
                                     context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                                } catch (_: Exception) {}
+                                } catch (e2: Exception) {
+                                    AppErrorReporter.report("RunSettingsSheet", e2, userMessage = "Could not open battery settings")
+                                }
                             }
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = OnAccent),

@@ -114,6 +114,7 @@ object FontRepository {
                     if (tf != null) return tf
                 } catch (e: Exception) {
                     Log.w(TAG, "Failed to load imported font $fontId: ${e.message}")
+                    AppErrorReporter.report("FontRepository.loadImportedFont", e, AppErrorSeverity.WARNING, showBanner = false)
                 }
             }
         }
@@ -129,6 +130,7 @@ object FontRepository {
                 if (tf != null) return tf
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to load font resource $resId for $fontId: ${e.message}")
+                AppErrorReporter.report("FontRepository.loadBundledFont", e, AppErrorSeverity.WARNING, showBanner = false)
             }
         }
 
@@ -170,7 +172,9 @@ object FontRepository {
         try {
             val id = context.resources.getIdentifier(cleanName, "font", context.packageName)
             if (id != 0) return id
-        } catch (_: Exception) {}
+        } catch (e: Exception) {
+            AppErrorReporter.report("FontRepository.getFontResourceId", e, AppErrorSeverity.WARNING, showBanner = false)
+        }
 
         return 0
     }
@@ -323,6 +327,7 @@ object FontRepository {
             list
         } catch (e: Exception) {
             Log.e(TAG, "Error reading imported fonts: ${e.message}")
+            AppErrorReporter.report("FontRepository.getImportedFonts", e, AppErrorSeverity.WARNING, showBanner = false)
             emptyList()
         }
     }
@@ -373,6 +378,7 @@ object FontRepository {
             val testTypeface = try {
                 Typeface.createFromFile(tempFile)
             } catch (e: Exception) {
+                AppErrorReporter.report("FontRepository.validateImportedFont", e, AppErrorSeverity.WARNING, showBanner = false)
                 tempFile.delete()
                 return Result.failure(Exception("Invalid font format: ${e.message}"))
             }
@@ -409,6 +415,7 @@ object FontRepository {
             Result.success(fontItem)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to import font: ${e.message}", e)
+            AppErrorReporter.report("FontRepository.importFont", e, AppErrorSeverity.WARNING, showBanner = false)
             Result.failure(e)
         }
     }
@@ -434,6 +441,7 @@ object FontRepository {
             }
         } catch (e: Exception) {
             Log.e(TAG, "Error deleting imported font $fontId: ${e.message}")
+            AppErrorReporter.report("FontRepository.deleteImportedFont", e, AppErrorSeverity.WARNING, showBanner = false)
             false
         }
     }

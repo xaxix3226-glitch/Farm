@@ -82,28 +82,99 @@ class AutoZoomPlannerTest {
             settings = ZoomSettings(mode = ZoomMode.AUTO, intensity = ZoomIntensity.NORMAL)
         )
 
-        assertTrue("Expected at least one planned moment", moments.isNotEmpty())
+        assertTrue(moments.isNotEmpty())
         val first = moments.first()
         // Starts 60ms before the phrase: 950 - 60 = 890
         assertEquals(890L, first.startMs)
         assertEquals(ZoomType.ZOOM_IN, first.type)
-        assertTrue(first.toScale > 1.14f)
+        assertTrue(first.toScale >= 1.25f)
         assertTrue(first.returnToStart)
     }
 
     @Test
-    fun testFallback_whenNoWordsProvided() {
+    fun testNoAutomaticFallback_whenNoWordsProvided() {
         val moments = AutoZoomPlanner.plan(
             words = emptyList(),
             clipDurationMs = 12_000L,
             settings = ZoomSettings(mode = ZoomMode.AUTO, intensity = ZoomIntensity.NORMAL)
         )
 
-        assertTrue("Expected fallback evenly-spaced moments", moments.isNotEmpty())
-        moments.forEach { moment ->
+        assertTrue("Expected NO automatic zoom moments without transcript words", moments.isEmpty())
+    }
+
+    @Test
+    fun testExplicitEvenlySpacedFallback_usesClipIdSeedForVariedPatterns() {
+        val settings = ZoomSettings(
+            mode = ZoomMode.AUTO,
+            intensity = ZoomIntensity.LOTS,
+            strength = com.example.domain.model.ZoomStrength.MEDIUM
+        )
+        val momentsClipA = AutoZoomPlanner.planFallbackMoments(
+            clipDurationMs = 20_000L,
+            settings = settings,
+            softCapScale = 1.6f,
+            clipId = "clip_alpha_001"
+        )
+        val momentsClipB = AutoZoomPlanner.planFallbackMoments(
+            clipDurationMs = 20_000L,
+            settings = settings,
+            softCapScale = 1.6f,
+            clipId = "clip_beta_999"
+        )
+
+        assertTrue("Expected evenly spaced moments for clip A", momentsClipA.isNotEmpty())
+        assertTrue("Expected evenly spaced moments for clip B", momentsClipB.isNotEmpty())
+        momentsClipA.forEach { moment ->
             assertTrue(moment.startMs >= 400L)
-            assertTrue(moment.endMs <= 12_000L - 500L)
+            assertTrue(moment.endMs <= 20_000L - 500L)
         }
+        val sigA = momentsClipA.map { Triple(it.type, it.focusX, it.focusY) }
+        val sigB = momentsClipB.map { Triple(it.type, it.focusX, it.focusY) }
+        assertTrue("Different clip IDs should produce varied fallback patterns", sigA != sigB)
+    }
+
+    @Test
+    fun testStrengthSettingAndMinimumScales() {
+        val words = listOf(
+            Word("crazy!", 950L, 1300L),
+            Word("stop!", 4500L, 4900L),
+            Word("calm", 11_500L, 11_900L)
+        )
+        val subtle = AutoZoomPlanner.plan(
+            words = words,
+            clipDurationMs = 18_000L,
+            settings = ZoomSettings(mode = ZoomMode.AUTO, intensity = ZoomIntensity.NORMAL, strength = com.example.domain.model.ZoomStrength.SUBTLE),
+            softCapScale = 1.6f
+        )
+        val medium = AutoZoomPlanner.plan(
+            words = words,
+            clipDurationMs = 18_000L,
+            settings = ZoomSettings(mode = ZoomMode.AUTO, intensity = ZoomIntensity.NORMAL, strength = com.example.domain.model.ZoomStrength.MEDIUM),
+            softCapScale = 1.6f
+        )
+        val strong = AutoZoomPlanner.plan(
+            words = words,
+            clipDurationMs = 18_000L,
+            settings = ZoomSettings(mode = ZoomMode.AUTO, intensity = ZoomIntensity.NORMAL, strength = com.example.domain.model.ZoomStrength.STRONG),
+            softCapScale = 1.6f
+        )
+
+        val medZoomIn = medium.first { it.type == ZoomType.ZOOM_IN }
+        assertTrue("ZOOM_IN medium should reach at least 1.25x, got ${medZoomIn.toScale}", medZoomIn.toScale >= 1.25f)
+
+        val medPunch = medium.firstOrNull { it.type == ZoomType.PUNCH }
+        if (medPunch != null) {
+            assertTrue("PUNCH medium should reach at least 1.30x, got ${medPunch.toScale}", medPunch.toScale >= 1.30f)
+            assertTrue("PUNCH should have a visible hold/settle >= 550ms", medPunch.holdMs >= 550L)
+        }
+
+        val medSlowPush = medium.firstOrNull { it.type == ZoomType.SLOW_PUSH }
+        if (medSlowPush != null) {
+            assertTrue("SLOW_PUSH should reach at least 1.12x, got ${medSlowPush.toScale}", medSlowPush.toScale >= 1.12f)
+        }
+
+        assertTrue(subtle.maxOf { it.toScale } < medium.maxOf { it.toScale })
+        assertTrue(strong.maxOf { it.toScale } > medium.maxOf { it.toScale })
     }
 
     @Test

@@ -252,12 +252,14 @@ object SharpnessTestFrameSaver {
                 }
             }
         } catch (e: Exception) {
-            e.printStackTrace()
+            AppErrorReporter.report("SharpnessTestFrameSaver.retrieveFullResolutionFrame", e, AppErrorSeverity.WARNING, showBanner = false)
             null
         } finally {
             try {
                 retriever?.release()
-            } catch (_: Exception) {}
+            } catch (e: Exception) {
+                AppErrorReporter.report("SharpnessTestFrameSaver.releaseRetriever", e, AppErrorSeverity.WARNING, showBanner = false)
+            }
         }
     }
 
@@ -326,8 +328,11 @@ object SharpnessTestFrameSaver {
                         bmp.recycle()
                         drawn = true
                     }
-                } catch (_: Exception) {}
+                } catch (e: Exception) {
+                    AppErrorReporter.report("SharpnessTestFrameSaver.drawBackgroundImage", e, AppErrorSeverity.WARNING, showBanner = false)
+                }
                 if (!drawn) {
+                    AppErrorReporter.reportNotice("SharpnessTestFrameSaver.drawBackgroundImage", "Background image unavailable; using solid dark fallback in test frame")
                     canvas.drawColor(0xFF14161B.toInt())
                 }
             }

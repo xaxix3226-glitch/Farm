@@ -20,7 +20,7 @@ class WhisperProviderTest {
     }
 
     @Test
-    fun whisperProvider_simulatedTranscription_producesMonotonicWords() = runBlocking {
+    fun whisperProvider_withoutContextOrModel_throwsInsteadOfReturningMockWords() = runBlocking {
         val provider = WhisperProvider()
         val range = ClipAudioRange(
             sourceUri = "content://media/sample_video.mp4",
@@ -28,34 +28,23 @@ class WhisperProviderTest {
             endMs = 5000L
         )
 
-        var progressReported = 0f
-        val words = provider.transcribe(range) { prog ->
-            progressReported = prog
+        var thrown: Throwable? = null
+        try {
+            provider.transcribe(range)
+        } catch (t: Throwable) {
+            thrown = t
         }
 
-        assertTrue("Words list should not be empty", words.isNotEmpty())
-        assertTrue("Progress should reach 1.0f", progressReported >= 1.0f)
-
-        // Verify monotonic timestamps
-        for (i in 0 until words.size - 1) {
-            val curr = words[i]
-            val next = words[i + 1]
-            assertTrue("Word end time must be >= start time: $curr", curr.endMs >= curr.startMs)
-            assertTrue("Timings must be non-overlapping and monotonic: $curr vs $next", next.startMs >= curr.startMs)
-        }
-
-        // Diagnostics check
-        val diag = provider.lastDiagnostics
-        assertNotNull("Diagnostics should be recorded", diag)
-        assertEquals(words.size, diag?.wordCount)
+        assertTrue(
+            "Expected IllegalStateException when transcribing without Context/model, got $thrown",
+            thrown is IllegalStateException
+        )
     }
 
     @Test
     fun whisperNative_reportsLibraryStatus() {
-        // In JVM test environment, whisper .so might not be loaded, which is handled gracefully
         assertNotNull("WhisperNative object should exist", WhisperNative)
         if (!WhisperNative.isNativeLoaded) {
-            // Expected in local host JVM tests without NDK compiled libraries
             assertFalse(WhisperNative.isNativeLoaded)
         }
     }

@@ -148,11 +148,9 @@ class CaptionGrouperTest {
     }
 
     @Test
-    fun testSingleWordGrouping_mergesWeakAndTinyWordsIntoNext() {
+    fun testSingleWordGrouping_oneWordPerGroup() {
         val singleWordTemplate = BuiltInTemplates.SINGLE_WORD_CALM
 
-        // "This is a great test"
-        // "is" and "a" are weak / under 3 letters, so they should merge into "great"
         val words = listOf(
             Word("This", 0L, 300L),
             Word("is", 350L, 450L),
@@ -162,35 +160,29 @@ class CaptionGrouperTest {
         )
 
         val groups = CaptionGrouper.group(words, singleWordTemplate, ManualBreaks(), syncMs = 0)
-        
-        // Group 1: "This"
-        // Group 2: "is a great" (tiny/weak words merged forward)
-        // Group 3: "moment"
-        assertEquals(3, groups.size)
-        assertEquals("This", groups[0].text)
-        assertEquals("is a great", groups[1].text)
-        assertEquals("moment", groups[2].text)
+
+        assertEquals(5, groups.size)
+        assertEquals(listOf("This", "is", "a", "great", "moment"), groups.map { it.text })
+        assertTrue(groups.all { it.words.size == 1 })
     }
 
     @Test
-    fun testSingleWordGrouping_timingAndMinimumDuration() {
+    fun testSingleWordGrouping_timingAndNonOverlap() {
         val singleWordTemplate = BuiltInTemplates.SINGLE_WORD_CALM
 
         val words = listOf(
-            Word("First", 100L, 200L),  // duration 100ms < 250ms
-            Word("Second", 500L, 850L)  // 350ms
+            Word("First", 100L, 200L),
+            Word("Second", 500L, 850L)
         )
 
         val groups = CaptionGrouper.group(words, singleWordTemplate, ManualBreaks(), syncMs = 0)
 
-        // All groups must stay on screen at least 250 ms
-        for (g in groups) {
-            val duration = g.endMs - g.startMs
-            assertTrue("Group '${g.text}' duration $duration ms must be >= 250 ms", duration >= 250L)
-        }
-
-        // Starts 40 ms before first word (100 - 40 = 60 ms)
-        assertEquals(60L, groups[0].startMs)
+        assertEquals(2, groups.size)
+        // Starts at the word's own start time so word is never visible before its start
+        assertEquals(100L, groups[0].startMs)
+        assertEquals(500L, groups[1].startMs)
+        assertTrue(groups[0].endMs < groups[1].startMs)
+        assertTrue((groups[0].endMs - groups[0].startMs) >= 250L)
     }
 
     @Test
@@ -206,5 +198,6 @@ class CaptionGrouperTest {
 
         assertEquals(g0.startMs + 50L, g50.startMs)
         assertEquals(g0.endMs + 50L, g50.endMs)
+        assertEquals(50L, g50.syncMs)
     }
 }

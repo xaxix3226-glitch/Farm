@@ -141,6 +141,7 @@ import com.example.domain.model.ZoomType
 import com.example.domain.model.isUpToDate
 import com.example.domain.zoom.ZoomMath
 import com.example.ui.MainViewModel
+import com.example.ui.components.TranscriptionSettingsSheet
 import com.example.ui.components.VideoPlayerView
 import com.example.ui.components.ZoomStrip
 import com.example.ui.theme.AccentYellow
@@ -178,6 +179,10 @@ fun FixEditorScreen(
 
     val selectedWordIndices by viewModel.selectedWordIndices.collectAsState()
     val copiedStyle by viewModel.copiedWordStyle.collectAsState()
+    val clipTranscriptionState by viewModel.clipTranscriptionState.collectAsState()
+    val pendingTranscriptionRequest by viewModel.pendingTranscriptionRequest.collectAsState()
+    val networkStatus by viewModel.networkStatus.collectAsState()
+    val micDictationState by viewModel.micDictationState.collectAsState()
 
     val initialTab by viewModel.fixEditorInitialTab.collectAsState()
     var isPreviewZoomEnabled by remember { mutableStateOf(true) }
@@ -626,6 +631,31 @@ fun FixEditorScreen(
             containerColor = SurfaceDark
         )
     }
+
+    if (pendingTranscriptionRequest?.action == MainViewModel.PendingTranscriptionAction.TRANSCRIBE_ACTIVE_CLIP) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        TranscriptionSettingsSheet(
+            modelManager = viewModel.whisperModelManager,
+            customWords = currentJob.settings.customWords,
+            onCustomWordsChange = { viewModel.setCustomWords(it) },
+            onDownloadModel = { viewModel.downloadWhisperModel(it) },
+            onDeleteModel = { viewModel.deleteWhisperModel(it) },
+            onSelectModel = { viewModel.selectWhisperModel(it) },
+            onDismiss = { viewModel.dismissPendingTranscription() },
+            sheetState = sheetState,
+            promptNotice = "Choose Online (mobile data or Wi-Fi) or On-device Whisper before transcribing.",
+            onContinuePendingAction = { viewModel.confirmPendingTranscription() },
+            transcriptionMode = currentJob.settings.captionSettings.mode,
+            onSelectTranscriptionMode = { viewModel.setTranscriptionMode(it) },
+            allowMobileData = currentJob.settings.captionSettings.allowMobileData,
+            onToggleAllowMobileData = { viewModel.setAllowMobileData(it) },
+            networkStatus = networkStatus,
+            micDictationState = micDictationState,
+            onStartMicDictation = { viewModel.startMicDictation(appendToCustomWords = true) },
+            onStopMicDictation = { viewModel.stopMicDictation() },
+            onDismissMicStatus = { viewModel.dismissMicDictationStatus() }
+        )
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -693,9 +723,22 @@ private fun FixCaptionsPanel(
                 }
             }
 
-            // Word Selection Actions
+            // Word Selection & Re-transcribe Actions
             if (activeSubTab == 0) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(
+                        onClick = {
+                            viewModel.clearClipTranscriptionError()
+                            viewModel.requestTranscriptionChooser(
+                                MainViewModel.PendingTranscriptionAction.TRANSCRIBE_ACTIVE_CLIP,
+                                clip.id
+                            )
+                        },
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                        modifier = Modifier.height(26.dp).testTag("fix_retranscribe_button")
+                    ) {
+                        Text("Re-transcribe", fontSize = 10.sp, color = AccentYellow, fontWeight = FontWeight.Bold)
+                    }
                     TextButton(
                         onClick = { viewModel.selectAllWords(clip.words.size) },
                         contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
@@ -721,6 +764,62 @@ private fun FixCaptionsPanel(
                     }
                 }
             }
+        }
+
+        val txState by viewModel.clipTranscriptionState.collectAsState()
+        when (val s = txState) {
+            is MainViewModel.ClipTranscriptionState.Running -> {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 6.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(SurfaceVariantDark)
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = AccentYellow)
+                    Text(
+                        text = "Transcribing (${s.modeLabel}) ${(s.progress * 100).toInt()}%",
+                        fontSize = 11.sp,
+                        color = TextPrimary
+                    )
+                }
+            }
+            is MainViewModel.ClipTranscriptionState.Error -> {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 6.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(SurfaceVariantDark)
+                        .border(1.dp, ErrorRed.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
+                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                        .testTag("fix_transcription_error_banner"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = s.message,
+                        fontSize = 11.sp,
+                        color = ErrorRed,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(
+                        onClick = { viewModel.transcribeClipById(clip.id, clearTranscriptHash = true) },
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentYellow, contentColor = Color.Black),
+                        shape = RoundedCornerShape(6.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.height(30.dp).testTag("fix_transcription_retry_button")
+                    ) {
+                        Text("Retry", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+            else -> Unit
         }
 
         if (activeSubTab == 0) {
@@ -1061,6 +1160,10 @@ private fun WordEditingToolbar(
         Spacer(modifier = Modifier.height(6.dp))
 
         // ENTRY ANIMATIONS ROW
+        val firstSelectedWordStyle = selectedIndices.firstOrNull()?.let { clip.words.getOrNull(it)?.style }
+        val selectedWordAnim = firstSelectedWordStyle?.entryAnimation
+        val selectedWordSpeed = firstSelectedWordStyle?.animationSpeed ?: AnimationSpeed.NORMAL
+
         LazyRow(
             horizontalArrangement = Arrangement.spacedBy(4.dp),
             modifier = Modifier.fillMaxWidth()
@@ -1075,17 +1178,54 @@ private fun WordEditingToolbar(
                 EntryAnimation.ZOOM_IN to "Zoom"
             )
             items(anims) { (anim, label) ->
+                val isSel = (selectedWordAnim == anim) || (selectedWordAnim == EntryAnimation.NONE && anim == null)
                 Box(
                     modifier = Modifier
-                        .background(SurfaceDark, RoundedCornerShape(6.dp))
+                        .background(if (isSel) SurfaceHighlight else SurfaceDark, RoundedCornerShape(6.dp))
+                        .then(if (isSel) Modifier.border(1.dp, AccentYellow, RoundedCornerShape(6.dp)) else Modifier)
                         .clickable {
                             viewModel.applyStyleToSelectedWords(clip.id) { current ->
-                                (current ?: WordStyle()).copy(entryAnimation = anim)
+                                (current ?: WordStyle()).copy(entryAnimation = anim ?: EntryAnimation.NONE)
                             }
                         }
-                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                        .padding(horizontal = 6.dp, vertical = 3.dp)
                 ) {
-                    Text(label, fontSize = 9.sp, color = TextPrimary)
+                    Text(
+                        label,
+                        fontSize = 9.sp,
+                        fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal,
+                        color = if (isSel) AccentYellow else TextPrimary
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(4.dp))
+
+        // WORD ANIMATION SPEED ROW
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            AnimationSpeed.entries.forEach { spd ->
+                val isSel = selectedWordSpeed == spd
+                Box(
+                    modifier = Modifier
+                        .background(if (isSel) SurfaceHighlight else SurfaceDark, RoundedCornerShape(6.dp))
+                        .then(if (isSel) Modifier.border(1.dp, AccentYellow, RoundedCornerShape(6.dp)) else Modifier)
+                        .clickable {
+                            viewModel.applyStyleToSelectedWords(clip.id) { current ->
+                                (current ?: WordStyle()).copy(animationSpeed = spd)
+                            }
+                        }
+                        .padding(horizontal = 8.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        spd.label,
+                        fontSize = 9.sp,
+                        fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal,
+                        color = if (isSel) AccentYellow else TextSecondary
+                    )
                 }
             }
         }
@@ -1317,7 +1457,11 @@ private fun FixZoomPanel(
                         }
                     }
 
-                    // STRENGTH SLIDER (1.05x to 2.20x, with soft cap warning)
+                    // STRENGTH SLIDER (enforces 1.12x visible floor; warns if below softCap)
+                    val effectiveCap = maxOf(com.example.domain.zoom.AutoZoomPlanner.MIN_VISIBLE_ZOOM_SCALE, softCapScale)
+                    val isZoomOutType = activeMoment.type == ZoomType.ZOOM_OUT || activeMoment.type == ZoomType.PULL_BACK
+                    val activeScaleValue = if (isZoomOutType) activeMoment.fromScale else activeMoment.toScale
+                    val clampedScale = activeScaleValue.coerceIn(com.example.domain.zoom.AutoZoomPlanner.MIN_VISIBLE_ZOOM_SCALE, effectiveCap)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1325,45 +1469,43 @@ private fun FixZoomPanel(
                     ) {
                         Text("Strength", fontSize = 10.sp, color = TextSecondary)
                         Text(
-                            text = "${String.format(Locale.US, "%.2fx", activeMoment.toScale)} · cap ${String.format(Locale.US, "%.1fx", softCapScale)}",
+                            text = "${String.format(Locale.US, "%.2fx", clampedScale)} · cap ${String.format(Locale.US, "%.1fx", effectiveCap)}",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             color = AccentYellow
                         )
                     }
                     Slider(
-                        value = activeMoment.toScale,
+                        value = clampedScale,
                         onValueChange = {
                             viewModel.updateMomentScale(clip.id, activeMoment.id, it)
                         },
-                        valueRange = 1.05f..2.20f,
+                        valueRange = com.example.domain.zoom.AutoZoomPlanner.MIN_VISIBLE_ZOOM_SCALE..maxOf(1.125f, effectiveCap),
                         colors = SliderDefaults.colors(thumbColor = AccentYellow, activeTrackColor = AccentYellow),
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(20.dp)
                     )
-                    if (activeMoment.toScale > softCapScale + 0.01f) {
+                    if (softCapScale < com.example.domain.zoom.AutoZoomPlanner.MIN_VISIBLE_ZOOM_SCALE || activeScaleValue >= effectiveCap - 0.01f) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(6.dp))
-                                .background(AccentYellow.copy(alpha = 0.14f))
-                                .padding(horizontal = 8.dp, vertical = 3.dp)
-                                .testTag("zoom_soft_warning"),
+                                .background(SurfaceDark)
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                                .testTag("zoom_cap_info"),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.WarningAmber,
-                                contentDescription = null,
-                                tint = AccentYellow,
-                                modifier = Modifier.size(13.dp)
-                            )
                             Text(
-                                text = "This zoom will look soft",
+                                text = if (softCapScale < com.example.domain.zoom.AutoZoomPlanner.MIN_VISIBLE_ZOOM_SCALE) {
+                                    "Zooming stretches pixels beyond crisp limits — switch to Fit Blur or Split for sharper zoom"
+                                } else {
+                                    "Capped at ${String.format(Locale.US, "%.1fx", effectiveCap)} to stay sharp"
+                                },
                                 fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = AccentYellow
+                                fontWeight = FontWeight.Medium,
+                                color = TextSecondary
                             )
                         }
                     }

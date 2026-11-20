@@ -46,6 +46,7 @@ import androidx.navigation.compose.rememberNavController
 import com.example.domain.model.QueueJobStatus
 import com.example.domain.model.WizardStep
 import com.example.export.ExportState
+import com.example.ui.components.ErrorBannerHost
 import com.example.ui.components.QueueMiniBar
 import com.example.ui.components.WizardNavBottomBar
 import com.example.ui.components.WizardStepBar
@@ -54,14 +55,17 @@ import com.example.ui.screens.CaptionsScreen
 import com.example.ui.screens.ClipScreen
 import com.example.ui.screens.EditModeWrapper
 import com.example.ui.screens.FixEditorScreen
+import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.ImportScreen
 import com.example.ui.screens.JobScreen
 import com.example.ui.screens.LayoutScreen
+import com.example.ui.screens.MyExportsScreen
 import com.example.ui.screens.OutputScreen
 import com.example.ui.screens.QueueScreen
 import com.example.ui.screens.ReviewGridScreen
 import com.example.ui.screens.ReviewPlayerScreen
 import com.example.ui.screens.SelfTestScreen
+import com.example.ui.screens.SettingsDiagnosticsScreen
 import com.example.ui.screens.ZoomScreen
 import com.example.ui.theme.Accent
 import com.example.ui.theme.AppMotion
@@ -82,12 +86,16 @@ fun ClipFarmApp(
     val job by viewModel.currentJob.collectAsState()
     val parityMessage by viewModel.paritySavedMessage.collectAsState()
     val isSelfTestOpen by viewModel.isSelfTestOpen.collectAsState()
+    val isHomeOpen by viewModel.isHomeOpen.collectAsState()
+    val isMyExportsOpen by viewModel.isMyExportsOpen.collectAsState()
+    val isSettingsDiagnosticsOpen by viewModel.isSettingsDiagnosticsOpen.collectAsState()
     val isQueueScreenOpen by viewModel.isQueueScreenOpen.collectAsState()
     val selectedQueueJobId by viewModel.selectedQueueJobId.collectAsState()
     val editingJobStep by viewModel.editingJobStep.collectAsState()
     val queueJobs by viewModel.queueJobs.collectAsState()
     val exportState by viewModel.exportState.collectAsState()
     val selectedImportVideo by viewModel.selectedImportVideo.collectAsState()
+    val isPreparingQueue by viewModel.isPreparingQueue.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
     val animationsEnabled = AppMotion.rememberAnimationsEnabled()
     var lastExportToastKey by remember { mutableStateOf("IDLE") }
@@ -157,6 +165,8 @@ fun ClipFarmApp(
             .fillMaxSize()
             .background(Ground)
     ) {
+        ErrorBannerHost()
+
         Box(modifier = Modifier.weight(1f)) {
             when {
                 // 0a-1. JOB STEP EDIT MODE (revisits any wizard step for an existing job)
@@ -174,10 +184,25 @@ fun ClipFarmApp(
                     QueueScreen(viewModel = viewModel)
                 }
 
-                // 0b. SELF-TEST & DIAGNOSTICS SCREEN (Hidden Debug Entry)
+                // 0b. SELF-TEST & DIAGNOSTICS SCREEN
                 isSelfTestOpen -> {
                     BackHandler { viewModel.closeSelfTest() }
                     SelfTestScreen(viewModel = viewModel)
+                }
+
+                // 0c. MY EXPORTS SCREEN
+                isMyExportsOpen -> {
+                    MyExportsScreen(viewModel = viewModel)
+                }
+
+                // 0d. SETTINGS & DIAGNOSTICS SCREEN
+                isSettingsDiagnosticsOpen -> {
+                    SettingsDiagnosticsScreen(viewModel = viewModel)
+                }
+
+                // 0e. HOME SCREEN
+                isHomeOpen -> {
+                    HomeScreen(viewModel = viewModel)
                 }
 
                 // 1. CAPTION STUDIO STAGE
@@ -189,9 +214,6 @@ fun ClipFarmApp(
                 job != null && job!!.inReviewStage -> {
                     val currentJob = job!!
                     when {
-                        currentJob.reviewOpenFixEditor -> {
-                            FixEditorScreen(viewModel = viewModel)
-                        }
                         currentJob.reviewActiveClipId != null -> {
                             ReviewPlayerScreen(viewModel = viewModel, clipId = currentJob.reviewActiveClipId!!)
                         }
@@ -218,9 +240,9 @@ fun ClipFarmApp(
                     LaunchedEffect(currentStep) {
                         lastStepNumber = stepNumber
                         val currentRoute = navController.currentBackStackEntry?.destination?.route
-                        if (currentRoute != currentStep.id) {
+                        if (navController.graph.findNode(currentStep.id) != null && currentRoute != currentStep.id) {
                             navController.navigate(currentStep.id) {
-                                popUpTo(WizardStep.IMPORT.id) {
+                                popUpTo(navController.graph.startDestinationId) {
                                     saveState = true
                                 }
                                 launchSingleTop = true
@@ -229,8 +251,12 @@ fun ClipFarmApp(
                         }
                     }
 
-                    BackHandler(enabled = currentStep != WizardStep.IMPORT) {
-                        viewModel.prevStep()
+                    BackHandler(enabled = !isPreparingQueue) {
+                        if (currentStep == WizardStep.IMPORT) {
+                            viewModel.autosaveAndReturnHome()
+                        } else {
+                            viewModel.prevStep()
+                        }
                     }
 
                     val isNextEnabled = when (currentStep) {
@@ -250,7 +276,16 @@ fun ClipFarmApp(
                                 title = currentStep.title,
                                 stepIndex = stepNumber,
                                 totalSteps = 6,
-                                onBack = if (currentStep != WizardStep.IMPORT) { { viewModel.prevStep() } } else null,
+                                onBack = if (!isPreparingQueue) {
+                                    {
+                                        if (currentStep == WizardStep.IMPORT) {
+                                            viewModel.autosaveAndReturnHome()
+                                        } else {
+                                            viewModel.prevStep()
+                                        }
+                                    }
+                                } else null,
+                                onClose = { viewModel.autosaveAndReturnHome() },
                                 onTitleClick = { viewModel.openSelfTest() },
                                 onTitleLongClick = if (currentStep == WizardStep.OUTPUT) {
                                     { viewModel.saveSharpnessTestFrame() }
@@ -331,7 +366,7 @@ fun ClipFarmApp(
                         ) {
                             NavHost(
                                 navController = navController,
-                                startDestination = WizardStep.IMPORT.id,
+                                startDestination = remember { currentStep.id },
                                 enterTransition = { AppMotion.wizardEnter(forward = isForward, animated = animationsEnabled) },
                                 exitTransition = { AppMotion.wizardExit(forward = isForward, animated = animationsEnabled) },
                                 popEnterTransition = { AppMotion.wizardEnter(forward = false, animated = animationsEnabled) },

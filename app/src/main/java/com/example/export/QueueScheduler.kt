@@ -34,10 +34,10 @@ object QueueScheduler {
         return (cal.timeInMillis - nowMs).coerceAtLeast(0L)
     }
 
-    fun buildConstraints(settings: QueueSettings): Constraints {
+    fun buildConstraints(settings: QueueSettings, requiresOnline: Boolean = false): Constraints {
         val networkType = when (settings.runWhen) {
             RunConstraint.WIFI_ONLY, RunConstraint.WIFI_AND_CHARGING -> NetworkType.UNMETERED
-            else -> NetworkType.NOT_REQUIRED
+            else -> if (requiresOnline) NetworkType.CONNECTED else NetworkType.NOT_REQUIRED
         }
         val requiresCharging = when (settings.runWhen) {
             RunConstraint.CHARGING_ONLY, RunConstraint.WIFI_AND_CHARGING -> true
@@ -55,10 +55,16 @@ object QueueScheduler {
         if (!repo.hasRunnableJobs()) return
 
         val settings = repo.settings.value
+        val needsOnline = repo.jobs.value.any { job ->
+            val cs = job.settings.captionSettings
+            val needsSpeech = cs.enabled || job.settings.zoomSettings.mode == com.example.domain.model.ZoomMode.AUTO
+            needsSpeech && cs.mode == com.example.domain.model.TranscriptionMode.ONLINE_CLOUD &&
+                cs.allowMobileData
+        }
         val delayMs = if (respectScheduleDelay) computeInitialDelayMs(settings) else 0L
 
         val requestBuilder = OneTimeWorkRequestBuilder<QueueWorker>()
-            .setConstraints(buildConstraints(settings))
+            .setConstraints(buildConstraints(settings, requiresOnline = needsOnline))
             .addTag(UNIQUE_WORK_NAME)
 
         if (delayMs > 0L) {

@@ -14,7 +14,8 @@ data class CaptionGroup(
     val words: List<Word>,
     val startMs: Long,
     val endMs: Long,
-    val lines: List<CaptionLine> = emptyList()
+    val lines: List<CaptionLine> = emptyList(),
+    val syncMs: Long = 0L
 ) {
     val text: String get() = words.joinToString(" ") { it.text }
 }
@@ -38,11 +39,6 @@ object CaptionGrouper {
         return clean in WEAK_WORDS
     }
 
-    private fun isSingleWordWeakOrTiny(word: Word): Boolean {
-        val clean = word.text.lowercase().replace(Regex("[^a-z0-9]"), "")
-        return clean.length < 3 || clean in SINGLE_WORD_WEAK
-    }
-
     fun isEmphasisWord(text: String): Boolean {
         if (text.any { it.isDigit() }) return true
         val clean = text.lowercase().replace(Regex("[^a-z0-9]"), "")
@@ -59,6 +55,8 @@ object CaptionGrouper {
 
     /**
      * Pure, deterministic caption grouping engine used by preview AND export.
+     * Applies [syncMs] once to every group's [startMs] and [endMs], and stores [syncMs]
+     * on the group so [CaptionTimeline] shifts raw [Word] times strictly once.
      */
     fun group(
         words: List<Word>,
@@ -72,10 +70,10 @@ object CaptionGrouper {
 
         val effectiveGroupMode = groupModeOverride ?: template.groupMode
         if (effectiveGroupMode == CaptionGroupMode.SINGLE_WORD || template.maxWords == 1) {
-            return groupSingleWord(words, manualBreaks, syncMs)
+            return groupSingleWord(words, syncMs)
         }
 
-        val maxWordsPerGroup = template.maxWords.coerceIn(2, 6)
+        val maxWordsPerGroup = template.maxWords.coerceIn(2, 7)
         val maxLines = template.maxLines.coerceIn(1, 3)
         val maxCharsPerLine = if (is916) 16 else 28
         val maxCharsPerGroup = maxCharsPerLine * maxLines
@@ -186,51 +184,42 @@ object CaptionGrouper {
         }
 
         // 4. Calculate timing: starts 60 ms BEFORE first word, ends at last word's end plus 150 ms hold,
-        // never before start + 400 ms, never after next group start
-        val preliminaryGroups = mutableListOf<CaptionGroup>()
+        // minimum 400 ms duration when space permits, and strictly non-overlapping with the next group.
+        val rawStarts = LongArray(mergedDurationChunks.size)
+        val rawEnds = LongArray(mergedDurationChunks.size)
         for (gIdx in mergedDurationChunks.indices) {
             val cWords = mergedDurationChunks[gIdx]
             val firstW = cWords.first()
             val lastW = cWords.last()
 
-            val rawStart = firstW.startMs - 60L
-            val rawEnd = lastW.endMs + 150L
-            val minEnd = rawStart + 400L
-            val computedEnd = maxOf(rawEnd, minEnd)
-
-            preliminaryGroups.add(
-                CaptionGroup(
-                    words = cWords,
-                    startMs = rawStart,
-                    endMs = computedEnd
-                )
-            )
+            val shiftedStart = (firstW.startMs - 60L + syncMs).coerceAtLeast(0L)
+            rawStarts[gIdx] = if (gIdx == 0) {
+                shiftedStart
+            } else {
+                maxOf(shiftedStart, rawStarts[gIdx - 1] + 1L)
+            }
+            val desiredEnd = maxOf(lastW.endMs + 150L + syncMs, rawStarts[gIdx] + 400L)
+            rawEnds[gIdx] = desiredEnd
         }
 
-        // Clamp each group's endMs so it never overlaps the next group's startMs
         val timedGroups = mutableListOf<CaptionGroup>()
-        for (gIdx in preliminaryGroups.indices) {
-            val current = preliminaryGroups[gIdx]
-            val nextGroupStart = preliminaryGroups.getOrNull(gIdx + 1)?.startMs
-            val clampedEnd = if (nextGroupStart != null) {
-                minOf(current.endMs, nextGroupStart)
+        for (gIdx in mergedDurationChunks.indices) {
+            val cWords = mergedDurationChunks[gIdx]
+            val shiftedStart = rawStarts[gIdx]
+            val shiftedEnd = if (gIdx < mergedDurationChunks.lastIndex) {
+                minOf(rawEnds[gIdx], rawStarts[gIdx + 1] - 1L).coerceAtLeast(shiftedStart)
             } else {
-                current.endMs
+                rawEnds[gIdx]
             }
 
-            // Shift with global syncMs (-300 to +300 ms)
-            val shiftedStart = (current.startMs + syncMs).coerceAtLeast(0L)
-            val shiftedEnd = (clampedEnd + syncMs).coerceAtLeast(shiftedStart + 350L)
-
-            // Format lines (at most maxLines, maxCharsPerLine)
-            val lines = formatLines(current.words, maxCharsPerLine, maxLines)
-
+            val lines = formatLines(cWords, maxCharsPerLine, maxLines)
             timedGroups.add(
                 CaptionGroup(
-                    words = current.words,
+                    words = cWords,
                     startMs = shiftedStart,
                     endMs = shiftedEnd,
-                    lines = lines
+                    lines = lines,
+                    syncMs = syncMs
                 )
             )
         }
@@ -238,87 +227,45 @@ object CaptionGrouper {
         return timedGroups
     }
 
+    /**
+     * Strict SINGLE_WORD grouping: each spoken word is its own single-word group starting
+     * at its own shifted start time so no word is ever visible before its start time and
+     * at most one word is visible at any timestamp.
+     */
     private fun groupSingleWord(
         words: List<Word>,
-        manualBreaks: ManualBreaks,
         syncMs: Long
     ): List<CaptionGroup> {
         if (words.isEmpty()) return emptyList()
 
-        // 1. One word on screen at a time, but merge words under 3 letters and weak words
-        // into the NEXT word so tiny words never flash
-        val mergedChunks = mutableListOf<MutableList<Word>>()
-        var pendingPrefix = mutableListOf<Word>()
+        val starts = LongArray(words.size)
+        for (i in words.indices) {
+            val shifted = (words[i].startMs + syncMs).coerceAtLeast(0L)
+            starts[i] = if (i == 0) {
+                shifted
+            } else {
+                maxOf(shifted, starts[i - 1] + 1L)
+            }
+        }
 
+        val timedGroups = mutableListOf<CaptionGroup>()
         for (i in words.indices) {
             val word = words[i]
-            val isLast = i == words.lastIndex
-            val forcedBreak = i in manualBreaks.forcedBreaks
-
-            if (forcedBreak && pendingPrefix.isNotEmpty()) {
-                mergedChunks.add(pendingPrefix)
-                pendingPrefix = mutableListOf()
-            }
-
-            if (isSingleWordWeakOrTiny(word) && !isLast && !forcedBreak) {
-                pendingPrefix.add(word)
+            val gStart = starts[i]
+            val desiredEnd = maxOf(word.endMs + syncMs + 200L, gStart + 250L)
+            val gEnd = if (i < words.lastIndex) {
+                minOf(desiredEnd, starts[i + 1] - 1L).coerceAtLeast(gStart)
             } else {
-                val chunk = mutableListOf<Word>()
-                chunk.addAll(pendingPrefix)
-                chunk.add(word)
-                pendingPrefix.clear()
-                mergedChunks.add(chunk)
+                desiredEnd
             }
-        }
-        if (pendingPrefix.isNotEmpty()) {
-            if (mergedChunks.isNotEmpty()) {
-                mergedChunks.last().addAll(pendingPrefix)
-            } else {
-                mergedChunks.add(pendingPrefix)
-            }
-        }
-
-        // 2. Each group stays on screen at least 250 ms (merge with the next otherwise)
-        val minDurationChunks = mutableListOf<MutableList<Word>>()
-        var mIdx = 0
-        while (mIdx < mergedChunks.size) {
-            val chunk = mergedChunks[mIdx]
-            val duration = chunk.last().endMs - chunk.first().startMs
-            if (duration < 250L && mIdx < mergedChunks.lastIndex) {
-                val next = mergedChunks[mIdx + 1]
-                val combined = mutableListOf<Word>()
-                combined.addAll(chunk)
-                combined.addAll(next)
-                minDurationChunks.add(combined)
-                mIdx += 2
-            } else {
-                minDurationChunks.add(chunk)
-                mIdx++
-            }
-        }
-
-        // 3. A group starts 40 ms before its first word and ends when the next group starts
-        val timedGroups = mutableListOf<CaptionGroup>()
-        for (gIdx in minDurationChunks.indices) {
-            val cWords = minDurationChunks[gIdx]
-            val rawStart = cWords.first().startMs - 40L
-            val rawEnd = if (gIdx < minDurationChunks.lastIndex) {
-                minDurationChunks[gIdx + 1].first().startMs - 40L
-            } else {
-                cWords.last().endMs + 200L
-            }
-            val minEnd = rawStart + 250L
-            val clampedEnd = maxOf(rawEnd, minEnd)
-
-            val shiftedStart = (rawStart + syncMs).coerceAtLeast(0L)
-            val shiftedEnd = (clampedEnd + syncMs).coerceAtLeast(shiftedStart + 250L)
 
             timedGroups.add(
                 CaptionGroup(
-                    words = cWords,
-                    startMs = shiftedStart,
-                    endMs = shiftedEnd,
-                    lines = listOf(CaptionLine(words = cWords, text = cWords.joinToString(" ") { it.text }))
+                    words = listOf(word),
+                    startMs = gStart,
+                    endMs = gEnd,
+                    lines = listOf(CaptionLine(words = listOf(word), text = word.text)),
+                    syncMs = syncMs
                 )
             )
         }
@@ -354,6 +301,6 @@ object CaptionGrouper {
     }
 
     fun findActiveGroup(groups: List<CaptionGroup>, timeMs: Long): CaptionGroup? {
-        return groups.find { timeMs in it.startMs..it.endMs }
+        return groups.lastOrNull { timeMs in it.startMs..it.endMs }
     }
 }

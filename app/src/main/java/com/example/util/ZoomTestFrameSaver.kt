@@ -132,7 +132,7 @@ object ZoomTestFrameSaver {
             }
             itemUri
         } catch (e: Exception) {
-            e.printStackTrace()
+            AppErrorReporter.report("ZoomTestFrameSaver.saveZoomTestFrame", e, AppErrorSeverity.ERROR, showBanner = true)
             null
         } finally {
             bitmap.recycle()

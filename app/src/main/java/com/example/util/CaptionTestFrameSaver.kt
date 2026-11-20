@@ -76,7 +76,7 @@ object CaptionTestFrameSaver {
             }
             itemUri
         } catch (e: Exception) {
-            e.printStackTrace()
+            AppErrorReporter.report("CaptionTestFrameSaver.saveTestFrame", e, AppErrorSeverity.ERROR, showBanner = true)
             null
         } finally {
             bitmap.recycle()

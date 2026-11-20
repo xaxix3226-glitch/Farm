@@ -98,7 +98,11 @@ object SrtExporter {
                     put(MediaStore.Files.FileColumns.IS_PENDING, 1)
                 }
                 val collection = MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-                val uri = context.contentResolver.insert(collection, values) ?: return null
+                val uri = context.contentResolver.insert(collection, values)
+                if (uri == null) {
+                    AppErrorReporter.reportNotice("SrtExporter.saveSrtNextToVideo", "Could not create SRT file '$fileName' in Movies/Clip Farm")
+                    return null
+                }
                 context.contentResolver.openOutputStream(uri)?.use { out ->
                     out.write(srtContent.toByteArray(Charsets.UTF_8))
                 }
@@ -118,7 +122,7 @@ object SrtExporter {
                 Uri.fromFile(outFile)
             }
         } catch (e: Exception) {
-            e.printStackTrace()
+            AppErrorReporter.report("SrtExporter.saveSrtNextToVideo", e, AppErrorSeverity.ERROR, showBanner = true)
             null
         }
     }

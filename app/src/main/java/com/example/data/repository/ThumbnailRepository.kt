@@ -9,6 +9,9 @@ import android.graphics.Paint
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.util.LruCache
+import com.example.util.AppErrorReporter
+import com.example.util.AppErrorSeverity
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -78,14 +81,19 @@ class ThumbnailRepository(private val context: Context) {
                 memoryCache.put(cacheKey, frame)
                 return@withContext frame
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (oom: OutOfMemoryError) {
             clear()
+            AppErrorReporter.report("ThumbnailRepository", oom, "Out of memory decoding thumbnail", severity = AppErrorSeverity.WARNING, showBanner = false)
         } catch (e: Exception) {
-            // Fallback for mock/sample clips or unreadable frames
+            AppErrorReporter.report("ThumbnailRepository", e, "Failed extracting frame thumbnail: ${e.localizedMessage}", severity = AppErrorSeverity.WARNING, showBanner = false)
         } finally {
             try {
                 retriever?.release()
-            } catch (ignored: Exception) { }
+            } catch (e: Exception) {
+                AppErrorReporter.report("ThumbnailRepository", e, "Failed releasing MediaMetadataRetriever", severity = AppErrorSeverity.WARNING, showBanner = false)
+            }
         }
 
         // Return a stylized placeholder frame with time badge

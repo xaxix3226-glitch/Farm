@@ -26,6 +26,8 @@ import com.example.domain.model.JobSettings
 import com.example.domain.model.computeClipSettingsHash
 import com.example.domain.transcription.WhisperModelManager
 import com.example.domain.transcription.WhisperProvider
+import com.example.util.AppErrorReporter
+import com.example.util.AppErrorSeverity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -59,7 +61,9 @@ class ClipExportService : Service() {
     private val thumbnailRepository by lazy { ThumbnailRepository(applicationContext) }
     private val whisperModelManager by lazy { WhisperModelManager(applicationContext) }
     private val whisperProvider by lazy { WhisperProvider(applicationContext, whisperModelManager) }
-    private val renderEngine by lazy { ClipRenderEngine(applicationContext, whisperProvider, thumbnailRepository) }
+    private val networkMonitor by lazy { com.example.util.NetworkMonitor(applicationContext) }
+    private val cloudTranscriptionProvider by lazy { com.example.domain.transcription.CloudTranscriptionProvider(applicationContext, networkMonitor) }
+    private val renderEngine by lazy { ClipRenderEngine(applicationContext, whisperProvider, thumbnailRepository, cloudTranscriptionProvider) }
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
     private var batteryReceiver: BroadcastReceiver? = null
@@ -114,7 +118,11 @@ class ClipExportService : Service() {
 
     private fun unregisterBatteryReceiver() {
         batteryReceiver?.let {
-            try { unregisterReceiver(it) } catch (_: Exception) {}
+            try {
+                unregisterReceiver(it)
+            } catch (e: Exception) {
+                AppErrorReporter.report("ClipExportService.unregisterBatteryReceiver", e, AppErrorSeverity.WARNING, showBanner = false)
+            }
         }
         batteryReceiver = null
     }
@@ -131,11 +139,15 @@ class ClipExportService : Service() {
         val notification = buildProgressNotification("Starting export...", 0)
         try {
             startForegroundServiceCompat(notification)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Throwable) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
-                _exportState.value = ExportState.Idle
+                AppErrorReporter.report("ClipExportService.startForeground", e, AppErrorSeverity.ERROR, showBanner = true)
+                _exportState.value = ExportState.Error("Cannot start foreground export: ${e.message ?: "restricted"}")
                 return
             }
+            AppErrorReporter.report("ClipExportService.startForeground", e, AppErrorSeverity.WARNING, showBanner = false)
         }
 
         exportJob = serviceScope.launch {
@@ -195,9 +207,21 @@ class ClipExportService : Service() {
                             ).also { updateClipInRepository(it) }
                         } catch (ce: CancellationException) {
                             throw ce
-                        } catch (e: Exception) {
-                            e.printStackTrace()
-                            clip
+                        } catch (e: Throwable) {
+                            AppErrorReporter.report("ClipExportService.prepareClip", e, AppErrorSeverity.ERROR, showBanner = true)
+                            val reason = e.message ?: "Transcription or preparation failed"
+                            val failedClip = clip.copy(status = ClipStatus.FAILED, failureReason = reason)
+                            updateClipInRepository(failedClip)
+                            results.add(
+                                ExportResult(
+                                    clipId = failedClip.id,
+                                    title = failedClip.title,
+                                    durationMs = failedClip.endMs - failedClip.startMs,
+                                    isSuccess = false,
+                                    errorMessage = reason
+                                )
+                            )
+                            continue
                         }
 
                         // PHASE 2: RENDERING (single Media3 Transformer pass per output)
@@ -209,6 +233,8 @@ class ClipExportService : Service() {
                                 sourceName = sourceName,
                                 clip = preparedClip,
                                 settings = settings,
+                                sourceWidth = sourceW,
+                                sourceHeight = sourceH,
                                 sourceFrameRate = sourceFps,
                                 onProgress = { outputTitle, percent ->
                                     val overall = ((clipIndex * 100) + percent) / totalClips
@@ -227,7 +253,12 @@ class ClipExportService : Service() {
                             )
 
                             val settingsHash = computeClipSettingsHash(preparedClip, settings)
-                            val snapshotJson = try { json.encodeToString(preparedClip) } catch (_: Exception) { null }
+                            val snapshotJson = try {
+                                json.encodeToString(preparedClip)
+                            } catch (e: Exception) {
+                                AppErrorReporter.report("ClipExportService.snapshotJson", e, AppErrorSeverity.WARNING, showBanner = false)
+                                null
+                            }
                             val doneClip = com.example.domain.job.JobDependencyMap.stampAllCompletedHashes(
                                 clip = preparedClip.copy(
                                     status = ClipStatus.DONE,
@@ -252,7 +283,7 @@ class ClipExportService : Service() {
                         } catch (ce: CancellationException) {
                             throw ce
                         } catch (e: Throwable) {
-                            e.printStackTrace()
+                            AppErrorReporter.report("ClipExportService.renderClipOutputs", e, AppErrorSeverity.ERROR, showBanner = true)
                             val reason = e.message ?: "Render failed"
                             val failedClip = preparedClip.copy(status = ClipStatus.FAILED, failureReason = reason)
                             updateClipInRepository(failedClip)
@@ -298,23 +329,38 @@ class ClipExportService : Service() {
         val notification = buildProgressNotification("Re-rendering ${clip.title}...", 0)
         try {
             startForegroundServiceCompat(notification)
-        } catch (_: Throwable) {}
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Throwable) {
+            AppErrorReporter.report("ClipExportService.updateSingleClip.foreground", e, AppErrorSeverity.WARNING, showBanner = false)
+        }
 
         exportJob = serviceScope.launch {
             globalRenderMutex.withLock {
                 updateClipStatus(clip.id, ClipStatus.RENDERING)
 
                 val existingUrisByLabel = clip.outputs.associate { out ->
-                    out.label to runCatching { Uri.parse(out.uriString) }.getOrNull()
+                    val parsed = try {
+                        Uri.parse(out.uriString)
+                    } catch (e: Exception) {
+                        AppErrorReporter.report("ClipExportService.parseOutputUri", e, AppErrorSeverity.WARNING, showBanner = false)
+                        null
+                    }
+                    out.label to parsed
                 }
 
-                val sourceFps = jobRepository.currentJob.value?.sourceFrameRate ?: 30f
+                val jobSnapshot = jobRepository.currentJob.value
+                val sourceW = jobSnapshot?.sourceWidth ?: 1920
+                val sourceH = jobSnapshot?.sourceHeight ?: 1080
+                val sourceFps = jobSnapshot?.sourceFrameRate ?: 30f
                 try {
                     val updatedOutputs = renderEngine.renderClipOutputs(
                         sourceUriString = sourceUriString,
                         sourceName = sourceName,
                         clip = clip,
                         settings = settings,
+                        sourceWidth = sourceW,
+                        sourceHeight = sourceH,
                         sourceFrameRate = sourceFps,
                         existingUrisByLabel = existingUrisByLabel,
                         onProgress = { _, p ->
@@ -333,7 +379,12 @@ class ClipExportService : Service() {
                     )
 
                     val settingsHash = computeClipSettingsHash(clip, settings)
-                    val snapshotJson = try { json.encodeToString(clip) } catch (_: Exception) { null }
+                    val snapshotJson = try {
+                        json.encodeToString(clip)
+                    } catch (e: Exception) {
+                        AppErrorReporter.report("ClipExportService.updateSingleClip.snapshotJson", e, AppErrorSeverity.WARNING, showBanner = false)
+                        null
+                    }
                     val updatedClip = clip.copy(
                         status = ClipStatus.DONE,
                         failureReason = null,
@@ -358,8 +409,10 @@ class ClipExportService : Service() {
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (e: Throwable) {
-                    updateClipStatus(clip.id, ClipStatus.FAILED, e.message ?: "Render failed")
-                    _exportState.value = ExportState.Idle
+                    AppErrorReporter.report("ClipExportService.updateSingleClip", e, AppErrorSeverity.ERROR, showBanner = true)
+                    val reason = e.message ?: "Render failed"
+                    updateClipStatus(clip.id, ClipStatus.FAILED, reason)
+                    _exportState.value = ExportState.Error(reason)
                 } finally {
                     stopForeground(STOP_FOREGROUND_DETACH)
                 }

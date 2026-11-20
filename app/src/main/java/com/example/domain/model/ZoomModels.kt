@@ -16,6 +16,13 @@ enum class ZoomIntensity(val label: String, val minIntervalMs: Long) {
 }
 
 @Serializable
+enum class ZoomStrength(val label: String, val targetScale: Float) {
+    SUBTLE("Subtle", 1.12f),
+    MEDIUM("Medium", 1.25f),
+    STRONG("Strong", 1.40f)
+}
+
+@Serializable
 enum class ZoomOutputOption(val label: String) {
     ZOOMED("Zoomed"),
     PLAIN("Plain"),
@@ -24,11 +31,11 @@ enum class ZoomOutputOption(val label: String) {
 
 @Serializable
 enum class ZoomType(val label: String) {
-    ZOOM_IN("Zoom In"),
-    ZOOM_OUT("Zoom Out"),
-    SLOW_PUSH("Slow Push"),
+    ZOOM_IN("Zoom in"),
+    ZOOM_OUT("Zoom out"),
+    SLOW_PUSH("Slow push"),
     PUNCH("Punch"),
-    PULL_BACK("Pull Back")
+    PULL_BACK("Pull back")
 }
 
 @Serializable
@@ -56,6 +63,7 @@ data class ZoomMoment(
 data class ZoomSettings(
     val mode: ZoomMode = ZoomMode.AUTO,
     val intensity: ZoomIntensity = ZoomIntensity.NORMAL,
+    val strength: ZoomStrength = ZoomStrength.MEDIUM,
     val output: ZoomOutputOption = ZoomOutputOption.ZOOMED,
     val textCardsEnabled: Boolean = false, // Cards ALWAYS default to OFF in wizard
     val textCardsPace: String = "Normal" // "Few", "Normal", "Lots"

@@ -2,10 +2,13 @@ package com.example.export
 
 import android.content.ContentValues
 import android.content.Context
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.util.Log
 import androidx.annotation.OptIn
 import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
@@ -13,6 +16,7 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.OverlayEffect
+import androidx.media3.effect.Presentation
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.Effects
@@ -31,18 +35,25 @@ import com.example.domain.model.AspectRatio
 import com.example.domain.model.Background
 import com.example.domain.model.Clip
 import com.example.domain.model.EncodingQualityPreset
+import com.example.domain.model.ExportDetails
+import com.example.domain.model.ExportDiagnosticSample
 import com.example.domain.model.JobSettings
 import com.example.domain.model.Layout
 import com.example.domain.model.RenderedOutput
 import com.example.domain.model.ScalerQuality
+import com.example.domain.model.TranscriptionMode
 import com.example.domain.model.ZoomMode
 import com.example.domain.model.ZoomOutputOption
 import com.example.domain.transcription.AudioExtractor
 import com.example.domain.transcription.ClipAudioRange
+import com.example.domain.transcription.CloudTranscriptionProvider
 import com.example.domain.transcription.SentenceSnapper
 import com.example.domain.transcription.WhisperProvider
 import com.example.domain.zoom.AutoZoomPlanner
+import com.example.util.AppErrorReporter
+import com.example.util.AppErrorSeverity
 import com.example.util.DevicePerformance
+import com.example.util.PictureAreaDetector
 import com.example.util.SrtExporter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -63,8 +74,17 @@ import kotlin.coroutines.resumeWithException
 class ClipRenderEngine(
     private val context: Context,
     private val whisperProvider: WhisperProvider,
-    private val thumbnailRepository: ThumbnailRepository
+    private val thumbnailRepository: ThumbnailRepository,
+    private val cloudTranscriptionProvider: CloudTranscriptionProvider? = null
 ) {
+
+    companion object {
+        private const val TAG = "ClipRenderEngine"
+    }
+
+    private class CollapsedPictureException(
+        val failedDiagnostics: List<ExportDiagnosticSample>
+    ) : RuntimeException("Verified export had collapsed picture (near-zero frame variance)")
 
     /**
      * Prepares a single clip sequentially:
@@ -89,7 +109,7 @@ class ClipRenderEngine(
 
         val needsSpeech = settings.captionSettings.enabled || settings.zoomSettings.mode == ZoomMode.AUTO
         val transcriptChanged = prepared.transcriptHash != expectedTranscriptHash || prepared.sourceHash != expectedSourceHash
-        val needsTranscription = needsSpeech && (prepared.words.isEmpty() || transcriptChanged)
+        val needsTranscription = needsSpeech && transcriptChanged
 
         if (needsTranscription) {
             onPhase("TRANSCRIBING", 0)
@@ -97,10 +117,19 @@ class ClipRenderEngine(
             val rawPaddedEnd = prepared.endMs + SentenceSnapper.PADDING_MS
             val paddedEnd = if (sourceDurationMs > 0L) rawPaddedEnd.coerceAtMost(sourceDurationMs) else rawPaddedEnd
 
-            val transcribed = whisperProvider.transcribe(
-                clipAudioRange = ClipAudioRange(sourceUriString, paddedStart, paddedEnd),
-                onProgress = { p -> onPhase("TRANSCRIBING", (p * 100).toInt().coerceIn(0, 100)) }
-            )
+            val transcribed = if (settings.captionSettings.mode == TranscriptionMode.ONLINE_CLOUD && cloudTranscriptionProvider != null) {
+                cloudTranscriptionProvider.transcribeOnline(
+                    clipAudioRange = ClipAudioRange(sourceUriString, paddedStart, paddedEnd),
+                    customWords = settings.customWords,
+                    allowMobileData = settings.captionSettings.allowMobileData,
+                    onProgress = { p -> onPhase("TRANSCRIBING", (p * 100).toInt().coerceIn(0, 100)) }
+                )
+            } else {
+                whisperProvider.transcribe(
+                    clipAudioRange = ClipAudioRange(sourceUriString, paddedStart, paddedEnd),
+                    onProgress = { p -> onPhase("TRANSCRIBING", (p * 100).toInt().coerceIn(0, 100)) }
+                )
+            }
             val tagged = SentenceSnapper.tagWordsForClipBounds(
                 wordsRelativeToPaddedStart = transcribed,
                 paddedStartMs = paddedStart,
@@ -160,7 +189,11 @@ class ClipRenderEngine(
         try {
             val midMs = prepared.startMs + clipDurationMs / 2
             thumbnailRepository.getFrameAt(sourceUriString, midMs)
-        } catch (_: Exception) {}
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            AppErrorReporter.report("ClipRenderEngine.prepareClip.thumbnail", e, AppErrorSeverity.WARNING, showBanner = false)
+        }
 
         prepared = prepared.copy(
             planHash = expectedPlanHash
@@ -180,6 +213,8 @@ class ClipRenderEngine(
         sourceName: String,
         clip: Clip,
         settings: JobSettings,
+        sourceWidth: Int = 1920,
+        sourceHeight: Int = 1080,
         sourceFrameRate: Float = 30f,
         existingUrisByLabel: Map<String, Uri?> = emptyMap(),
         onProgress: (outputTitle: String, percent: Int) -> Unit
@@ -206,11 +241,29 @@ class ClipRenderEngine(
                 )
                 val lufs = LoudnessMeter.measureIntegratedLufs(pcm, 16000)
                 LoudnessMeter.computeNormalizationGainLinear(lufs)
-            } catch (_: Throwable) {
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                AppErrorReporter.report("ClipRenderEngine.loudness", t, AppErrorSeverity.WARNING, showBanner = false)
+                AppErrorReporter.reportNotice(
+                    "ClipRenderEngine.loudnessFallback",
+                    "Loudness measurement failed; using unnormalized audio for ${clip.title}"
+                )
                 1.0f
             }
         } else {
             1.0f
+        }
+
+        val sampleTimeMs = ((clip.startMs + clip.endMs) / 2L).coerceAtLeast(0L)
+        val initialPictureArea = withContext(Dispatchers.IO) {
+            PictureAreaDetector.detectPictureArea(
+                context = context,
+                sourceUriString = sourceUriString,
+                sampleTimeMs = sampleTimeMs,
+                sourceWidth = sourceWidth,
+                sourceHeight = sourceHeight
+            )
         }
 
         val renderedOutputs = mutableListOf<RenderedOutput>()
@@ -224,7 +277,10 @@ class ClipRenderEngine(
                 label = label,
                 clip = clip,
                 settings = settings,
+                sourceWidth = sourceWidth,
+                sourceHeight = sourceHeight,
                 sourceFrameRate = sourceFrameRate,
+                initialPictureArea = initialPictureArea,
                 applyZoom = withZoom,
                 normalizationGain = normalizationGain,
                 existingUri = existingUri,
@@ -249,12 +305,19 @@ class ClipRenderEngine(
         label: String,
         clip: Clip,
         settings: JobSettings,
+        sourceWidth: Int,
+        sourceHeight: Int,
         sourceFrameRate: Float,
+        initialPictureArea: com.example.util.PictureArea,
         applyZoom: Boolean,
         normalizationGain: Float,
         existingUri: Uri?,
         onProgress: (Int) -> Unit
     ): RenderedOutput {
+        val primaryDiagnostics = ExportDiagnostics()
+        val forceBasicFraming = settings.basicFramingSafe
+        val initialPathLabel = if (forceBasicFraming) "Basic framing (safe)" else "LayoutGlEffect"
+
         return try {
             renderSinglePass(
                 sourceUriString = sourceUriString,
@@ -262,17 +325,53 @@ class ClipRenderEngine(
                 label = label,
                 clip = clip,
                 settings = settings,
+                sourceWidth = sourceWidth,
+                sourceHeight = sourceHeight,
                 sourceFrameRate = sourceFrameRate,
+                initialPictureArea = initialPictureArea,
                 applyZoom = applyZoom,
                 normalizationGain = normalizationGain,
                 existingUri = existingUri,
                 isSafeMode = false,
+                useBasicFraming = forceBasicFraming,
+                diagnostics = primaryDiagnostics,
+                failedRenderDiagnostics = null,
+                fallbackNotice = null,
+                renderPathLabel = initialPathLabel,
                 onProgress = onProgress
             )
         } catch (ce: CancellationException) {
             throw ce
+        } catch (collapsed: CollapsedPictureException) {
+            System.gc()
+            val notice = "Used basic framing because the layout effect failed"
+            Log.w(TAG, "Re-rendering clip ${clip.id} on path 'Basic framing (fallback)' ($notice)")
+            AppErrorReporter.reportNotice("ClipRenderEngine.basicFramingFallback", notice)
+            renderSinglePass(
+                sourceUriString = sourceUriString,
+                outputFileName = outputFileName,
+                label = label,
+                clip = clip,
+                settings = settings,
+                sourceWidth = sourceWidth,
+                sourceHeight = sourceHeight,
+                sourceFrameRate = sourceFrameRate,
+                initialPictureArea = initialPictureArea,
+                applyZoom = false,
+                normalizationGain = normalizationGain,
+                existingUri = existingUri,
+                isSafeMode = false,
+                useBasicFraming = true,
+                diagnostics = ExportDiagnostics(),
+                failedRenderDiagnostics = collapsed.failedDiagnostics,
+                fallbackNotice = notice,
+                renderPathLabel = "Basic framing (fallback)",
+                onProgress = onProgress
+            )
         } catch (firstError: Throwable) {
-            firstError.printStackTrace()
+            AppErrorReporter.report("ClipRenderEngine.primaryRender", firstError, AppErrorSeverity.WARNING, showBanner = false)
+            val safeNotice = "Export switched to 720p Safe Mode after error: ${firstError.message ?: "render failed"}"
+            AppErrorReporter.reportNotice("ClipRenderEngine.safeModeFallback", safeNotice)
             System.gc()
 
             // Safe Mode retry: 720p Standard H.264, simpler Fill layout if Blur failed, no zoom
@@ -286,17 +385,26 @@ class ClipRenderEngine(
                     settings.layout
                 }
             )
+            val safePathLabel = if (forceBasicFraming) "Basic framing (safe)" else "LayoutGlEffect (Safe Mode)"
             renderSinglePass(
                 sourceUriString = sourceUriString,
                 outputFileName = outputFileName,
                 label = label,
                 clip = clip,
                 settings = safeSettings,
+                sourceWidth = sourceWidth,
+                sourceHeight = sourceHeight,
                 sourceFrameRate = sourceFrameRate,
+                initialPictureArea = initialPictureArea,
                 applyZoom = false,
                 normalizationGain = normalizationGain,
                 existingUri = existingUri,
                 isSafeMode = true,
+                useBasicFraming = forceBasicFraming,
+                diagnostics = ExportDiagnostics(),
+                failedRenderDiagnostics = primaryDiagnostics.lastSamples(5).takeIf { it.isNotEmpty() },
+                fallbackNotice = safeNotice,
+                renderPathLabel = safePathLabel,
                 onProgress = onProgress
             )
         }
@@ -308,11 +416,19 @@ class ClipRenderEngine(
         label: String,
         clip: Clip,
         settings: JobSettings,
+        sourceWidth: Int,
+        sourceHeight: Int,
         sourceFrameRate: Float,
+        initialPictureArea: com.example.util.PictureArea,
         applyZoom: Boolean,
         normalizationGain: Float,
         existingUri: Uri?,
         isSafeMode: Boolean,
+        useBasicFraming: Boolean,
+        diagnostics: ExportDiagnostics,
+        failedRenderDiagnostics: List<ExportDiagnosticSample>?,
+        fallbackNotice: String?,
+        renderPathLabel: String,
         onProgress: (Int) -> Unit
     ): RenderedOutput {
         val durationMs = (clip.endMs - clip.startMs).coerceAtLeast(1000L)
@@ -321,8 +437,8 @@ class ClipRenderEngine(
 
         val (outW, outH) = SharpnessMeter.outputDimensions(settings.resolution, settings.aspect)
 
-        val activeLayout = if (isSafeMode) Layout.Fill() else (clip.layoutOverride ?: settings.layout)
-        val effectiveZoomMoments = if (applyZoom && !isSafeMode && activeLayout !is Layout.Split) {
+        val activeLayout = if (isSafeMode || useBasicFraming) Layout.Fill() else (clip.layoutOverride ?: settings.layout)
+        val effectiveZoomMoments = if (applyZoom && !isSafeMode && !useBasicFraming && activeLayout !is Layout.Split) {
             clip.zoomMoments
         } else {
             null
@@ -338,22 +454,51 @@ class ClipRenderEngine(
         val resolvedScaler = if (isSafeMode) {
             ScalerQuality.STANDARD
         } else {
-            DevicePerformance.resolveScalerQuality(context, settings.performanceMode).quality
+            val res = DevicePerformance.resolveScalerQuality(context, settings.performanceMode)
+            res.autoDowngradeNotice?.let { notice ->
+                AppErrorReporter.reportNotice("ClipRenderEngine.scalerDowngrade", notice)
+            }
+            res.quality
         }
 
+        var configuredSrcW = 0
+        var configuredSrcH = 0
+        var glFallbackUsed = false
+
         val videoEffects = mutableListOf<Effect>()
-        videoEffects.add(
-            LayoutGlEffect(
-                layout = activeLayout,
-                outputWidth = outW,
-                outputHeight = outH,
-                aspect = settings.aspect,
-                zoomMoments = effectiveZoomMoments,
-                scalerQuality = resolvedScaler,
-                sharpeningMode = settings.sharpeningMode,
-                sharpeningCustomPct = settings.sharpeningCustomPct
+        if (useBasicFraming) {
+            Log.i(TAG, "Configuring render path '$renderPathLabel' using Media3 Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP (${outW}x${outH})")
+            videoEffects.add(
+                Presentation.createForWidthAndHeight(
+                    outW,
+                    outH,
+                    Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP
+                )
             )
-        )
+        } else {
+            Log.i(TAG, "Configuring render path '$renderPathLabel' using LayoutGlEffect (${outW}x${outH})")
+            videoEffects.add(
+                LayoutGlEffect(
+                    layout = activeLayout,
+                    outputWidth = outW,
+                    outputHeight = outH,
+                    aspect = settings.aspect,
+                    zoomMoments = effectiveZoomMoments,
+                    scalerQuality = resolvedScaler,
+                    sharpeningMode = settings.sharpeningMode,
+                    sharpeningCustomPct = settings.sharpeningCustomPct,
+                    onFallback = { reason ->
+                        glFallbackUsed = true
+                        AppErrorReporter.reportNotice("ClipRenderEngine.layoutGlEffect", reason)
+                    },
+                    onInputConfigured = { w, h ->
+                        configuredSrcW = w
+                        configuredSrcH = h
+                    },
+                    diagnostics = diagnostics
+                )
+            )
+        }
 
         if (audioSettings.videoFadeInBlack || audioSettings.videoFadeOutBlack) {
             videoEffects.add(
@@ -406,7 +551,22 @@ class ClipRenderEngine(
                 .setEffects(Effects(listOf<AudioProcessor>(audioProcessor), videoEffects))
                 .build()
 
-            runTransformerOnMain(
+            val effectivePreset = if (isSafeMode) EncodingQualityPreset.STANDARD else settings.encodingQuality
+            val effectiveUseHevc = if (isSafeMode) false else settings.useHevc
+            val requestedMime = if (isSafeMode) {
+                MimeTypes.VIDEO_H264
+            } else {
+                EncodingConfigHelper.resolveVideoMimeType(effectivePreset, effectiveUseHevc)
+            }
+            val targetBitrateBps = EncodingConfigHelper.computeTargetBitrateBps(
+                preset = effectivePreset,
+                outW = outW,
+                outH = outH,
+                frameRate = sourceFrameRate,
+                useHevc = effectiveUseHevc
+            )
+
+            val transformerResult = runTransformerOnMain(
                 editedMediaItem = editedMediaItem,
                 outputFile = tempOutputFile,
                 settings = settings,
@@ -421,8 +581,115 @@ class ClipRenderEngine(
                 throw IllegalStateException("Transformer produced an empty output file")
             }
 
+            val hasVideoFades = audioSettings.videoFadeInBlack || audioSettings.videoFadeOutBlack
+            val verification = withContext(Dispatchers.IO) {
+                OutputPictureVerifier.verifyOutputFile(
+                    outputFile = tempOutputFile,
+                    expectedDurationMs = durationMs,
+                    hasVideoFades = hasVideoFades
+                )
+            }
+            Log.i(
+                TAG,
+                "Post-export verification: path='$renderPathLabel' collapsed=${verification.isCollapsed} decoded=${verification.decodedFrameCount} maxVar=${verification.maxVariance}"
+            )
+            if (!useBasicFraming && verification.isCollapsed) {
+                Log.w(TAG, "Collapsed picture detected after '$renderPathLabel'; switching to Media3 basic framing fallback")
+                throw CollapsedPictureException(diagnostics.lastSamples(5))
+            }
+
+            val actualSrcW = if (configuredSrcW > 0) configuredSrcW else sourceWidth.coerceAtLeast(1)
+            val actualSrcH = if (configuredSrcH > 0) configuredSrcH else sourceHeight.coerceAtLeast(1)
+            val pictureArea = if (actualSrcW == sourceWidth && actualSrcH == sourceHeight) {
+                initialPictureArea
+            } else {
+                withContext(Dispatchers.IO) {
+                    PictureAreaDetector.detectPictureArea(
+                        context = context,
+                        sourceUriString = sourceUriString,
+                        sampleTimeMs = ((clip.startMs + clip.endMs) / 2L).coerceAtLeast(0L),
+                        sourceWidth = actualSrcW,
+                        sourceHeight = actualSrcH
+                    )
+                }
+            }
+
+            val finalLayout = if (glFallbackUsed || useBasicFraming) Layout.Fill() else activeLayout
+            val maxZoomUsed = if (useBasicFraming || effectiveZoomMoments.isNullOrEmpty() || finalLayout is Layout.Split) {
+                1.0f
+            } else {
+                SharpnessMeter.maxZoomScaleInMoments(effectiveZoomMoments)
+            }
+            val effectiveUpscale = SharpnessMeter.effectiveUpscale(
+                layout = finalLayout,
+                zoomMoments = if (useBasicFraming) emptyList() else effectiveZoomMoments.orEmpty(),
+                srcW = actualSrcW,
+                srcH = actualSrcH,
+                outW = outW,
+                outH = outH
+            )
+            val sharpenStrength = if (!useBasicFraming && resolvedScaler == ScalerQuality.HIGH) {
+                SharpnessMeter.computeUnsharpStrength(
+                    upscaleFactor = effectiveUpscale,
+                    sharpeningMode = settings.sharpeningMode,
+                    customStrengthPct = settings.sharpeningCustomPct
+                )
+            } else {
+                0f
+            }
+            val sharpeningLabel = if (useBasicFraming) {
+                "Off (Basic framing)"
+            } else if (resolvedScaler == ScalerQuality.HIGH) {
+                if (settings.sharpeningMode == com.example.domain.model.SharpeningMode.CUSTOM) {
+                    "Custom ${settings.sharpeningCustomPct.toInt()}%"
+                } else {
+                    settings.sharpeningMode.label
+                }
+            } else {
+                "Off (Standard scaler)"
+            }
+
+            val probedOutput = withContext(Dispatchers.IO) {
+                probeRenderedFileVideoInfo(tempOutputFile)
+            }
+            val actualMime = probedOutput.mimeType?.takeIf { it.isNotBlank() } ?: requestedMime
+            val actualEncoder = transformerResult.videoEncoderName?.takeIf { it.isNotBlank() }
+                ?: DevicePerformance.resolveVideoEncoderName(actualMime)
+                ?: "System default"
+            val actualFps = probedOutput.frameRate?.takeIf { it > 1f } ?: sourceFrameRate
+
+            val recordedSamples = (failedRenderDiagnostics ?: diagnostics.lastSamples(5)).takeLast(5)
+            val details = ExportDetails(
+                sourceWidth = actualSrcW,
+                sourceHeight = actualSrcH,
+                pictureWidth = pictureArea.width,
+                pictureHeight = pictureArea.height,
+                blackBarsDetected = pictureArea.blackBarsDetected,
+                outputWidth = outW,
+                outputHeight = outH,
+                layoutMode = if (useBasicFraming) renderPathLabel else formatLayoutModeLabel(finalLayout, isSafeMode),
+                maxZoomUsed = maxZoomUsed,
+                effectiveUpscaleFactor = effectiveUpscale,
+                scalerUsed = if (useBasicFraming) "Media3 Presentation" else resolvedScaler.label,
+                sharpeningStrength = sharpenStrength,
+                sharpeningModeLabel = sharpeningLabel,
+                encoderName = actualEncoder,
+                mimeType = actualMime,
+                targetBitrateBps = targetBitrateBps,
+                frameRate = actualFps,
+                renderPath = renderPathLabel,
+                fallbackNotice = fallbackNotice,
+                diagnosticSamples = recordedSamples
+            )
+
             val finalUri = withContext(Dispatchers.IO) {
-                saveOrUpdateGallery(tempOutputFile, outputFileName, existingUri) ?: Uri.fromFile(tempOutputFile)
+                saveOrUpdateGallery(tempOutputFile, outputFileName, existingUri) ?: run {
+                    AppErrorReporter.reportNotice(
+                        "ClipRenderEngine.galleryFallback",
+                        "Could not save '$outputFileName' to Movies/Clip Farm; saved to app cache"
+                    )
+                    Uri.fromFile(tempOutputFile)
+                }
             }
 
             onProgress(100)
@@ -430,7 +697,8 @@ class ClipRenderEngine(
                 label = label,
                 uriString = finalUri.toString(),
                 filePath = tempOutputFile.absolutePath,
-                createdAt = System.currentTimeMillis()
+                createdAt = System.currentTimeMillis(),
+                exportDetails = details
             )
         } catch (t: Throwable) {
             if (tempOutputFile.exists()) {
@@ -451,10 +719,10 @@ class ClipRenderEngine(
         sourceFrameRate: Float,
         isSafeMode: Boolean,
         onProgress: (Int) -> Unit
-    ) = withContext(Dispatchers.Main) {
+    ): TransformerExportResult = withContext(Dispatchers.Main) {
         var transformerRef: Transformer? = null
         try {
-            suspendCancellableCoroutine<Unit> { cont ->
+            suspendCancellableCoroutine<TransformerExportResult> { cont ->
                 val effectiveMime = if (isSafeMode) {
                     MimeTypes.VIDEO_H264
                 } else {
@@ -475,7 +743,7 @@ class ClipRenderEngine(
                     .addListener(
                         object : Transformer.Listener {
                             override fun onCompleted(composition: Composition, exportResult: TransformerExportResult) {
-                                if (cont.isActive) cont.resume(Unit)
+                                if (cont.isActive) cont.resume(exportResult)
                             }
 
                             override fun onError(
@@ -495,7 +763,9 @@ class ClipRenderEngine(
                 cont.invokeOnCancellation {
                     try {
                         transformer.cancel()
-                    } catch (_: Throwable) {}
+                    } catch (t: Throwable) {
+                        AppErrorReporter.report("ClipRenderEngine.transformerCancel", t, AppErrorSeverity.WARNING, showBanner = false)
+                    }
                 }
 
                 // Poll progress cleanly on main looper without blocking callback
@@ -509,7 +779,9 @@ class ClipRenderEngine(
                             if (state == Transformer.PROGRESS_STATE_AVAILABLE) {
                                 onProgress(progressHolder.progress.coerceIn(0, 99))
                             }
-                        } catch (_: Throwable) {}
+                        } catch (t: Throwable) {
+                            AppErrorReporter.report("ClipRenderEngine.transformerGetProgress", t, AppErrorSeverity.WARNING, showBanner = false)
+                        }
                         if (cont.isActive) {
                             mainHandler.postDelayed(this, 160L)
                         }
@@ -520,7 +792,9 @@ class ClipRenderEngine(
         } catch (ce: CancellationException) {
             try {
                 transformerRef?.cancel()
-            } catch (_: Throwable) {}
+            } catch (t: Throwable) {
+                AppErrorReporter.report("ClipRenderEngine.transformerCancelOnException", t, AppErrorSeverity.WARNING, showBanner = false)
+            }
             throw ce
         }
     }
@@ -534,7 +808,9 @@ class ClipRenderEngine(
                     }
                 }
                 return existingUri
-            } catch (_: Exception) {}
+            } catch (e: Exception) {
+                AppErrorReporter.report("ClipRenderEngine.overwriteGalleryUri", e, AppErrorSeverity.WARNING, showBanner = false)
+            }
         }
 
         val contentValues = ContentValues().apply {
@@ -568,9 +844,72 @@ class ClipRenderEngine(
             }
             itemUri
         } catch (e: Exception) {
-            e.printStackTrace()
-            try { context.contentResolver.delete(itemUri, null, null) } catch (_: Exception) {}
+            AppErrorReporter.report("ClipRenderEngine.saveOrUpdateGallery", e, AppErrorSeverity.WARNING, showBanner = false)
+            try {
+                context.contentResolver.delete(itemUri, null, null)
+            } catch (delErr: Exception) {
+                AppErrorReporter.report("ClipRenderEngine.cleanupGalleryUri", delErr, AppErrorSeverity.WARNING, showBanner = false)
+            }
             null
         }
+    }
+
+    private data class ProbedOutputVideo(
+        val mimeType: String? = null,
+        val frameRate: Float? = null
+    )
+
+    private fun probeRenderedFileVideoInfo(file: File): ProbedOutputVideo {
+        var extractor: MediaExtractor? = null
+        return try {
+            extractor = MediaExtractor()
+            extractor.setDataSource(file.absolutePath)
+            var foundMime: String? = null
+            var foundFps: Float? = null
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
+                if (mime.startsWith("video/")) {
+                    foundMime = mime
+                    if (fmt.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+                        foundFps = try {
+                            fmt.getInteger(MediaFormat.KEY_FRAME_RATE).toFloat()
+                        } catch (e: Exception) {
+                            try {
+                                fmt.getFloat(MediaFormat.KEY_FRAME_RATE)
+                            } catch (e2: Exception) {
+                                AppErrorReporter.report("ClipRenderEngine.probeFrameRate", e2, AppErrorSeverity.WARNING, showBanner = false)
+                                null
+                            }
+                        }
+                    }
+                    break
+                }
+            }
+            ProbedOutputVideo(mimeType = foundMime, frameRate = foundFps)
+        } catch (t: Throwable) {
+            AppErrorReporter.report("ClipRenderEngine.probeRenderedFile", t, AppErrorSeverity.WARNING, showBanner = false)
+            ProbedOutputVideo()
+        } finally {
+            try {
+                extractor?.release()
+            } catch (t: Throwable) {
+                AppErrorReporter.report("ClipRenderEngine.probeReleaseExtractor", t, AppErrorSeverity.WARNING, showBanner = false)
+            }
+        }
+    }
+
+    private fun formatLayoutModeLabel(layout: Layout, isSafeMode: Boolean): String {
+        val base = when (layout) {
+            is Layout.Fill -> "Fill"
+            is Layout.Fit -> when (layout.background) {
+                is Background.Blur -> "Fit (Blur)"
+                is Background.Color -> "Fit (Solid)"
+                is Background.Gradient -> "Fit (Gradient)"
+                is Background.Image -> "Fit (Image)"
+            }
+            is Layout.Split -> "Split"
+        }
+        return if (isSafeMode) "$base (Safe Mode)" else base
     }
 }

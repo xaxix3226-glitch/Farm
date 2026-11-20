@@ -10,6 +10,8 @@ import android.media.MediaFormat
 import android.os.IBinder
 import com.example.domain.model.Clip
 import com.example.domain.model.JobSettings
+import com.example.util.AppErrorReporter
+import com.example.util.AppErrorSeverity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -138,7 +140,7 @@ class ExportManager(private val context: Context) {
                 }
             }
         } catch (e: Exception) {
-            e.printStackTrace()
+            AppErrorReporter.report("ExportManager.is1440pEncoderSupported", e, AppErrorSeverity.WARNING, showBanner = false)
         }
         return false
     }
@@ -147,7 +149,9 @@ class ExportManager(private val context: Context) {
         if (isBound) {
             try {
                 context.unbindService(serviceConnection)
-            } catch (e: Exception) { }
+            } catch (e: Exception) {
+                AppErrorReporter.report("ExportManager.release", e, AppErrorSeverity.WARNING, showBanner = false)
+            }
             isBound = false
         }
     }

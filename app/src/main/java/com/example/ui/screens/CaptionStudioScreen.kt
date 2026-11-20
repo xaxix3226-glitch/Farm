@@ -75,6 +75,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -114,9 +115,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.domain.caption.BuiltInTemplates
+import com.example.domain.caption.CaptionGrouper
 import com.example.domain.caption.CaptionRenderer
 import com.example.domain.layout.SharpnessMeter
 import com.example.domain.layout.SharpnessTipAction
+import com.example.util.AppErrorReporter
+import com.example.util.AppErrorSeverity
 import com.example.domain.model.ActiveWordMode
 import com.example.domain.model.AnimationSpeed
 import com.example.domain.model.AspectRatio
@@ -134,9 +138,12 @@ import com.example.domain.model.TextCardStyle
 import com.example.domain.model.UserSavedTemplate
 import com.example.domain.model.VideoWindow
 import com.example.domain.model.Word
+import com.example.domain.model.WordEntryAnimation
+import com.example.domain.model.WordRevealMode
 import com.example.domain.model.WordStyle
 import com.example.domain.model.ZoomMoment
 import com.example.domain.model.ZoomType
+import com.example.domain.model.TranscriptionMode
 import com.example.domain.model.isUpToDate
 import com.example.domain.transcription.SentenceSnapper
 import com.example.export.FadeVideoEffect
@@ -145,6 +152,7 @@ import com.example.ui.components.DesignSystemSlider
 import com.example.ui.components.FontPickerBottomSheet
 import com.example.ui.components.SharpnessBadge
 import com.example.ui.components.SyncStrip
+import com.example.ui.components.TranscriptionSettingsSheet
 import com.example.ui.components.VideoPlayerView
 import com.example.ui.components.ZoomStrip
 import com.example.ui.theme.Accent
@@ -186,6 +194,12 @@ fun CaptionStudioScreen(
     val currentPositionMs by viewModel.clipPlayer.currentPositionMs.collectAsState()
     val isExporting by viewModel.isStudioExporting.collectAsState()
     val exportProgress by viewModel.studioExportProgress.collectAsState()
+    val isTranscribingClip by viewModel.isTranscribingClip.collectAsState()
+    val transcriptionStatusMessage by viewModel.transcriptionStatusMessage.collectAsState()
+    val clipTranscriptionState by viewModel.clipTranscriptionState.collectAsState()
+    val pendingTranscriptionRequest by viewModel.pendingTranscriptionRequest.collectAsState()
+    val networkStatus by viewModel.networkStatus.collectAsState()
+    val micDictationState by viewModel.micDictationState.collectAsState()
 
     val currentJob = job ?: return
     val activeClip = currentJob.clips.find { it.id == currentJob.activeClipId } ?: currentJob.clips.firstOrNull() ?: return
@@ -253,7 +267,9 @@ fun CaptionStudioScreen(
     }
 
     BackHandler {
-        viewModel.closeStudio()
+        if (!isExporting) {
+            viewModel.closeStudio()
+        }
     }
 
     BoxWithConstraints(
@@ -268,7 +284,7 @@ fun CaptionStudioScreen(
             modifier = Modifier.fillMaxSize(),
             verticalArrangement = Arrangement.SpaceBetween
         ) {
-            // TOP BAR: Undo / Redo / Reset / Apply to All switch / Export button
+            // TOP HEADER: Back + "Review" title + Export button
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -276,15 +292,80 @@ fun CaptionStudioScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     IconButton(
                         onClick = { viewModel.closeStudio() },
-                        modifier = Modifier.size(34.dp)
+                        enabled = !isExporting,
+                        modifier = Modifier.size(36.dp)
                     ) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = TextPrimary, modifier = Modifier.size(18.dp))
+                        Icon(
+                            Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Back",
+                            tint = if (isExporting) TextSecondary.copy(alpha = 0.4f) else TextPrimary,
+                            modifier = Modifier.size(20.dp)
+                        )
                     }
+                    Text(
+                        text = "Review",
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = TextPrimary,
+                        modifier = Modifier.testTag("studio_screen_title")
+                    )
+                }
 
-                    // Undo
+                // EXPORT BUTTON (Renders clips one at a time, then opens Result player)
+                Button(
+                    onClick = { viewModel.exportFromStudio() },
+                    enabled = !isExporting,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = OnAccent),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    modifier = Modifier.height(36.dp).testTag("studio_export_button")
+                ) {
+                    if (isExporting) {
+                        CircularProgressIndicator(
+                            progress = { exportProgress.coerceIn(0, 100) / 100f },
+                            color = OnAccent,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier
+                                .size(16.dp)
+                                .testTag("studio_export_circular_progress")
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("Exporting ${exportProgress}%", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    } else {
+                        Text("Export", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+
+            if (isExporting) {
+                LinearProgressIndicator(
+                    progress = { exportProgress.coerceIn(0, 100) / 100f },
+                    color = Accent,
+                    trackColor = Raised,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 2.dp)
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .testTag("studio_export_linear_progress")
+                )
+            }
+
+            // TOOLBAR: Undo / Redo / Reset / All clips switch
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     IconButton(
                         onClick = { viewModel.undo(activeClip.id) },
                         enabled = canUndo,
@@ -293,7 +374,6 @@ fun CaptionStudioScreen(
                         Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "Undo", tint = if (canUndo) TextPrimary else TextSecondary.copy(alpha = 0.4f), modifier = Modifier.size(18.dp))
                     }
 
-                    // Redo
                     IconButton(
                         onClick = { viewModel.redo(activeClip.id) },
                         enabled = canRedo,
@@ -302,7 +382,6 @@ fun CaptionStudioScreen(
                         Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = "Redo", tint = if (canRedo) TextPrimary else TextSecondary.copy(alpha = 0.4f), modifier = Modifier.size(18.dp))
                     }
 
-                    // Reset to template
                     Text(
                         text = "Reset",
                         fontSize = 12.sp,
@@ -315,52 +394,24 @@ fun CaptionStudioScreen(
                     )
                 }
 
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    // Apply to all clips toggle
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(
-                            text = "All clips",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = if (applyToAll) Accent else TextSecondary
-                        )
-                        Switch(
-                            checked = applyToAll,
-                            onCheckedChange = { viewModel.toggleStudioApplyToAll(it) },
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = Ground,
-                                checkedTrackColor = Accent,
-                                uncheckedThumbColor = TextSecondary,
-                                uncheckedTrackColor = Raised
-                            ),
-                            modifier = Modifier.size(24.dp)
-                        )
-                    }
-
-                    // EXPORT BUTTON (Renders clips one at a time, then opens Review player)
-                    Button(
-                        onClick = { viewModel.exportFromStudio() },
-                        enabled = !isExporting,
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = OnAccent),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                        modifier = Modifier.height(36.dp).testTag("studio_export_button")
-                    ) {
-                        if (isExporting) {
-                            CircularProgressIndicator(
-                                progress = { exportProgress.coerceIn(0, 100) / 100f },
-                                color = OnAccent,
-                                strokeWidth = 2.dp,
-                                modifier = Modifier
-                                    .size(16.dp)
-                                    .testTag("studio_export_circular_progress")
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text("Exporting ${exportProgress}%", fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                        } else {
-                            Text("Export", fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "All clips",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (applyToAll) Accent else TextSecondary
+                    )
+                    Switch(
+                        checked = applyToAll,
+                        onCheckedChange = { viewModel.toggleStudioApplyToAll(it) },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Ground,
+                            checkedTrackColor = Accent,
+                            uncheckedThumbColor = TextSecondary,
+                            uncheckedTrackColor = Raised
+                        ),
+                        modifier = Modifier.size(24.dp)
+                    )
                 }
             }
 
@@ -387,6 +438,90 @@ fun CaptionStudioScreen(
                             fontSize = 13.sp,
                             fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
                             color = if (isSelected) Accent else TextPrimary
+                        )
+                    }
+                }
+            }
+
+            val hasClipWords = activeClip.words.any { !it.outsideClip }
+            val studioTxError = clipTranscriptionState as? MainViewModel.ClipTranscriptionState.Error
+            if (!hasClipWords || studioTxError != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 2.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Surface)
+                        .border(
+                            1.dp,
+                            if (studioTxError != null) ErrorRed.copy(alpha = 0.6f) else DividerColor,
+                            RoundedCornerShape(12.dp)
+                        )
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                        .testTag("studio_no_captions_banner"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Subtitles,
+                        contentDescription = null,
+                        tint = if (studioTxError != null) ErrorRed else AccentYellow,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = studioTxError?.message
+                            ?: transcriptionStatusMessage?.takeIf { it.isNotBlank() }
+                            ?: "No captions generated yet",
+                        fontSize = 12.sp,
+                        color = if (studioTxError != null) ErrorRed else TextSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("studio_transcription_status_text")
+                    )
+                    if (studioTxError != null) {
+                        Button(
+                            onClick = { viewModel.transcribeClipById(activeClip.id, clearTranscriptHash = true) },
+                            enabled = !isTranscribingClip,
+                            colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = OnAccent),
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier
+                                .height(36.dp)
+                                .testTag("studio_transcription_retry_button")
+                        ) {
+                            Text("Retry", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    Button(
+                        onClick = {
+                            viewModel.clearClipTranscriptionError()
+                            viewModel.requestTranscriptionChooser(
+                                MainViewModel.PendingTranscriptionAction.TRANSCRIBE_ACTIVE_CLIP,
+                                activeClip.id
+                            )
+                        },
+                        enabled = !isTranscribingClip,
+                        colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = OnAccent),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier
+                            .height(36.dp)
+                            .testTag("studio_generate_captions_button")
+                    ) {
+                        if (isTranscribingClip) {
+                            CircularProgressIndicator(
+                                color = OnAccent,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                        }
+                        Text(
+                            text = if (studioTxError != null) "Engine" else "Generate captions",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
                         )
                     }
                 }
@@ -470,16 +605,10 @@ fun CaptionStudioScreen(
 
                         if (canvasW > 0 && canvasH > 0 && (currentJob.settings.captionSettings.enabled || activeClip.hookTitle.enabled)) {
                             val template = BuiltInTemplates.getById(currentJob.settings.captionSettings.templateId)
-                            val words = if (activeClip.words.isNotEmpty()) activeClip.words else listOf(
-                                Word("Short", 0L, 250L),
-                                Word("clips", 260L, 550L),
-                                Word("hit", 560L, 850L),
-                                Word("harder", 860L, 1200L)
-                            )
                             CaptionRenderer.drawCaptions(
                                 context = context,
                                 canvas = drawContext.canvas.nativeCanvas,
-                                words = words,
+                                words = activeClip.words,
                                 template = template,
                                 settings = currentJob.settings.captionSettings,
                                 timeMs = relativePlayheadMs,
@@ -628,14 +757,32 @@ fun CaptionStudioScreen(
                     ) { tabIdx ->
                         when (tabIdx) {
                             0 -> {
-                                val clipSampleWords = remember(activeClip.id, activeClip.words) {
-                                    val firstWords = activeClip.words.filter { !it.outsideClip }.take(4).map { it.text }
-                                    if (firstWords.isNotEmpty()) firstWords else listOf("Short", "clips", "hit", "harder")
+                                val currentTpl = remember(currentJob.settings.captionSettings.templateId) {
+                                    BuiltInTemplates.getById(currentJob.settings.captionSettings.templateId)
+                                }
+                                val previewWords = remember(
+                                    activeClip.id,
+                                    activeClip.words,
+                                    activeClip.manualBreaks,
+                                    currentJob.settings.aspect,
+                                    currentTpl.id
+                                ) {
+                                    val insideWords = activeClip.words.filter { !it.outsideClip }
+                                    val firstGroup = CaptionGrouper.group(
+                                        words = insideWords,
+                                        template = currentTpl,
+                                        manualBreaks = activeClip.manualBreaks,
+                                        syncMs = currentJob.settings.captionSettings.syncMs,
+                                        is916 = currentJob.settings.aspect.isPortraitOrSquare
+                                    ).firstOrNull()
+                                    val wordsList = firstGroup?.words?.map { it.text }
+                                        ?: insideWords.take(4).map { it.text }
+                                    if (wordsList.isEmpty()) listOf("Aa") else wordsList
                                 }
                                 StudioTemplateTab(
                                     currentTemplateId = currentJob.settings.captionSettings.templateId,
                                     userTemplates = currentJob.userSavedTemplates,
-                                    sampleWords = clipSampleWords,
+                                    previewWords = previewWords,
                                     onSelectTemplate = { viewModel.setCaptionTemplate(it) },
                                     onSelectUserTemplate = { ut ->
                                         viewModel.setCaptionTemplate(ut.baseTemplateId)
@@ -662,10 +809,16 @@ fun CaptionStudioScreen(
                                 overrides = activeOverrides,
                                 onUpdate = { viewModel.updateStudioOverrides(it) }
                             )
-                            5 -> StudioAnimationTab(
-                                overrides = activeOverrides,
-                                onUpdate = { viewModel.updateStudioOverrides(it) }
-                            )
+                            5 -> {
+                                val currentTpl = remember(currentJob.settings.captionSettings.templateId) {
+                                    BuiltInTemplates.getById(currentJob.settings.captionSettings.templateId)
+                                }
+                                StudioAnimationTab(
+                                    template = currentTpl,
+                                    overrides = activeOverrides,
+                                    onUpdate = { viewModel.updateStudioOverrides(it) }
+                                )
+                            }
                             6 -> StudioPositionTab(
                                 overrides = activeOverrides,
                                 onUpdate = { viewModel.updateStudioOverrides(it) }
@@ -756,6 +909,31 @@ fun CaptionStudioScreen(
             containerColor = Surface
         )
     }
+
+    if (pendingTranscriptionRequest?.action == MainViewModel.PendingTranscriptionAction.TRANSCRIBE_ACTIVE_CLIP) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        TranscriptionSettingsSheet(
+            modelManager = viewModel.whisperModelManager,
+            customWords = currentJob.settings.customWords,
+            onCustomWordsChange = { viewModel.setCustomWords(it) },
+            onDownloadModel = { viewModel.downloadWhisperModel(it) },
+            onDeleteModel = { viewModel.deleteWhisperModel(it) },
+            onSelectModel = { viewModel.selectWhisperModel(it) },
+            onDismiss = { viewModel.dismissPendingTranscription() },
+            sheetState = sheetState,
+            promptNotice = "Choose Online (mobile data or Wi-Fi) or On-device Whisper before transcribing.",
+            onContinuePendingAction = { viewModel.confirmPendingTranscription() },
+            transcriptionMode = currentJob.settings.captionSettings.mode,
+            onSelectTranscriptionMode = { viewModel.setTranscriptionMode(it) },
+            allowMobileData = currentJob.settings.captionSettings.allowMobileData,
+            onToggleAllowMobileData = { viewModel.setAllowMobileData(it) },
+            networkStatus = networkStatus,
+            micDictationState = micDictationState,
+            onStartMicDictation = { viewModel.startMicDictation(appendToCustomWords = true) },
+            onStopMicDictation = { viewModel.stopMicDictation() },
+            onDismissMicStatus = { viewModel.dismissMicDictationStatus() }
+        )
+    }
 }
 
 // -------------------------------------------------------------
@@ -765,7 +943,7 @@ fun CaptionStudioScreen(
 private fun StudioTemplateTab(
     currentTemplateId: String,
     userTemplates: List<UserSavedTemplate>,
-    sampleWords: List<String>,
+    previewWords: List<String>,
     onSelectTemplate: (String) -> Unit,
     onSelectUserTemplate: (UserSavedTemplate) -> Unit,
     onSaveAsTemplate: () -> Unit,
@@ -804,7 +982,7 @@ private fun StudioTemplateTab(
                 val isSelected = tpl.id == currentTemplateId
                 TemplatePreviewCard(
                     template = tpl,
-                    sampleWords = sampleWords,
+                    previewWords = previewWords,
                     isSelected = isSelected,
                     onClick = { onSelectTemplate(tpl.id) }
                 )
@@ -880,22 +1058,23 @@ private fun StudioTemplateTab(
 @Composable
 private fun TemplatePreviewCard(
     template: CaptionTemplate,
-    sampleWords: List<String>,
+    previewWords: List<String>,
     isSelected: Boolean,
     onClick: () -> Unit
 ) {
+    val safeWords = previewWords.ifEmpty { listOf("Aa") }
     val context = androidx.compose.ui.platform.LocalContext.current
     val infiniteTransition = rememberInfiniteTransition(label = "template_preview_${template.id}")
     val animProgress by infiniteTransition.animateFloat(
         initialValue = 0f,
-        targetValue = sampleWords.size.toFloat(),
+        targetValue = safeWords.size.toFloat(),
         animationSpec = infiniteRepeatable(
-            animation = tween(sampleWords.size * 700, easing = LinearEasing),
+            animation = tween(safeWords.size * 700, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
         label = "active_word_loop"
     )
-    val activeIdx = animProgress.toInt().coerceIn(0, sampleWords.lastIndex.coerceAtLeast(0))
+    val activeIdx = animProgress.toInt().coerceIn(0, safeWords.lastIndex.coerceAtLeast(0))
 
     val typeface = remember(template.fontRef) {
         FontRepository.resolve(context, template.fontRef)
@@ -903,7 +1082,14 @@ private fun TemplatePreviewCard(
     val typographicKeyTypeface = remember {
         try {
             FontRepository.resolve(context, "playfair_display_bold_italic")
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            AppErrorReporter.report(
+                source = "CaptionStudioScreen",
+                throwable = e,
+                userMessage = "Could not load typographic preview font: ${e.localizedMessage}",
+                severity = AppErrorSeverity.WARNING,
+                showBanner = false
+            )
             android.graphics.Typeface.SERIF
         }
     }
@@ -955,8 +1141,8 @@ private fun TemplatePreviewCard(
                 }
 
                 if (template.groupMode == CaptionGroupMode.SINGLE_WORD) {
-                    val rawWord = sampleWords.getOrNull(activeIdx) ?: sampleWords.firstOrNull() ?: "Clip"
-                    val wordText = if (template.allCaps) rawWord.uppercase() else rawWord.lowercase()
+                    val rawWord = safeWords.getOrNull(activeIdx) ?: safeWords.firstOrNull() ?: "Aa"
+                    val wordText = if (template.allCaps) rawWord.uppercase() else if (rawWord == "Aa") "Aa" else rawWord.lowercase()
                     val textW = textPaint.measureText(wordText)
                     val curX = (canvasW - textW) / 2f
                     val baselineY = canvasH / 2f + baseFontSize * 0.35f
@@ -984,20 +1170,26 @@ private fun TemplatePreviewCard(
                         this.color = 0xFFFFD400.toInt()
                         this.setShadowLayer(4f, 2f, 2f, android.graphics.Color.BLACK)
                     }
-                    val w1 = "short"
-                    val w2 = "CLIPS"
-                    val space = 6f
-                    val w1W = smallPaint.measureText(w1)
-                    val w2W = keyPaint.measureText(w2)
-                    val totalW = w1W + space + w2W
-                    val curX = (canvasW - totalW) / 2f
-                    val baselineY = canvasH / 2f + baseFontSize * 0.35f
-
-                    drawContext.canvas.nativeCanvas.drawText(w1, curX, baselineY, smallPaint)
-                    drawContext.canvas.nativeCanvas.drawText(w2, curX + w1W + space, baselineY, keyPaint)
+                    val w1 = safeWords.getOrNull(0) ?: "Aa"
+                    val w2 = safeWords.getOrNull(1)?.uppercase() ?: ""
+                    if (w2.isBlank()) {
+                        val totalW = keyPaint.measureText(w1)
+                        val curX = (canvasW - totalW) / 2f
+                        val baselineY = canvasH / 2f + baseFontSize * 0.35f
+                        drawContext.canvas.nativeCanvas.drawText(w1, curX, baselineY, keyPaint)
+                    } else {
+                        val space = 6f
+                        val w1W = smallPaint.measureText(w1)
+                        val w2W = keyPaint.measureText(w2)
+                        val totalW = w1W + space + w2W
+                        val curX = (canvasW - totalW) / 2f
+                        val baselineY = canvasH / 2f + baseFontSize * 0.35f
+                        drawContext.canvas.nativeCanvas.drawText(w1, curX, baselineY, smallPaint)
+                        drawContext.canvas.nativeCanvas.drawText(w2, curX + w1W + space, baselineY, keyPaint)
+                    }
                 } else {
-                    val processedWords = sampleWords.map { w ->
-                        if (template.allCaps) w.uppercase() else w
+                    val processedWords = safeWords.map { w ->
+                        if (template.allCaps && w != "Aa") w.uppercase() else w
                     }
 
                     val spaceW = textPaint.measureText(" ")
@@ -1070,13 +1262,20 @@ private fun TemplatePreviewCard(
 
         Spacer(Modifier.height(6.dp))
 
-        Text(
-            text = template.name,
-            fontSize = 12.sp,
-            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-            color = if (isSelected) Accent else TextSecondary,
-            maxLines = 1
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = template.name,
+                fontSize = 12.sp,
+                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                color = if (isSelected) Accent else TextSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
     }
 }
 
@@ -1383,13 +1582,82 @@ private fun StudioBoxTab(
 // -------------------------------------------------------------
 @Composable
 private fun StudioAnimationTab(
+    template: CaptionTemplate,
     overrides: CaptionStyleOverrides,
     onUpdate: ((CaptionStyleOverrides) -> CaptionStyleOverrides) -> Unit
 ) {
+    val activeReveal = overrides.wordReveal ?: template.wordReveal
+    val activeWordEntry = overrides.wordEntry ?: template.wordEntry
+    val activeGroupEntry = overrides.entryAnimation ?: template.groupEntry
+    val activeSpeed = overrides.animationSpeed ?: AnimationSpeed.NORMAL
+
     Column(
-        modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        Text("Reveal", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = TextSecondary)
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf(
+                WordRevealMode.ALL_AT_ONCE to "All at once",
+                WordRevealMode.WORD_BY_WORD to "Word by word"
+            ).forEach { (mode, label) ->
+                val isSel = activeReveal == mode
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (isSel) Raised else Ground)
+                        .then(if (isSel) Modifier.border(1.5.dp, Accent, RoundedCornerShape(8.dp)) else Modifier)
+                        .clickable { onUpdate { it.copy(wordReveal = mode) } }
+                        .padding(vertical = 8.dp)
+                        .testTag("studio_reveal_${mode.name.lowercase()}"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        label,
+                        fontSize = 12.sp,
+                        fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
+                        color = if (isSel) Accent else TextPrimary
+                    )
+                }
+            }
+        }
+
+        Text("Word Animation", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = TextSecondary)
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            listOf(
+                WordEntryAnimation.NONE to "None",
+                WordEntryAnimation.FADE to "Fade",
+                WordEntryAnimation.POP to "Pop",
+                WordEntryAnimation.SLIDE_UP to "Slide",
+                WordEntryAnimation.BOUNCE to "Bounce",
+                WordEntryAnimation.WIPE to "Wipe"
+            ).forEach { (anim, label) ->
+                val isSel = activeWordEntry == anim
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (isSel) Raised else Ground)
+                        .then(if (isSel) Modifier.border(1.5.dp, Accent, RoundedCornerShape(8.dp)) else Modifier)
+                        .clickable { onUpdate { it.copy(wordEntry = anim) } }
+                        .padding(vertical = 8.dp)
+                        .testTag("studio_word_anim_${anim.name.lowercase()}"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        label,
+                        fontSize = 11.sp,
+                        fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
+                        color = if (isSel) Accent else TextPrimary,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+
         Text("Group Entry Animation", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = TextSecondary)
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             listOf(
@@ -1399,7 +1667,7 @@ private fun StudioAnimationTab(
                 GroupEntryAnimation.SLIDE_UP to "Slide",
                 GroupEntryAnimation.BOUNCE to "Bounce"
             ).forEach { (anim, label) ->
-                val isSel = overrides.entryAnimation == anim || (overrides.entryAnimation == null && anim == GroupEntryAnimation.FADE)
+                val isSel = activeGroupEntry == anim
                 Box(
                     modifier = Modifier
                         .weight(1f)
@@ -1407,7 +1675,8 @@ private fun StudioAnimationTab(
                         .background(if (isSel) Raised else Ground)
                         .then(if (isSel) Modifier.border(1.5.dp, Accent, RoundedCornerShape(8.dp)) else Modifier)
                         .clickable { onUpdate { it.copy(entryAnimation = anim) } }
-                        .padding(vertical = 8.dp),
+                        .padding(vertical = 8.dp)
+                        .testTag("studio_group_anim_${anim.name.lowercase()}"),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(label, fontSize = 12.sp, fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium, color = if (isSel) Accent else TextPrimary)
@@ -1418,7 +1687,7 @@ private fun StudioAnimationTab(
         Text("Animation Speed", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = TextSecondary)
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             AnimationSpeed.entries.forEach { spd ->
-                val isSel = overrides.animationSpeed == spd || (overrides.animationSpeed == null && spd == AnimationSpeed.NORMAL)
+                val isSel = activeSpeed == spd
                 Box(
                     modifier = Modifier
                         .weight(1f)
@@ -1426,7 +1695,8 @@ private fun StudioAnimationTab(
                         .background(if (isSel) Raised else Ground)
                         .then(if (isSel) Modifier.border(1.5.dp, Accent, RoundedCornerShape(8.dp)) else Modifier)
                         .clickable { onUpdate { it.copy(animationSpeed = spd) } }
-                        .padding(vertical = 8.dp),
+                        .padding(vertical = 8.dp)
+                        .testTag("studio_anim_speed_${spd.name.lowercase()}"),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(spd.label, fontSize = 12.sp, fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium, color = if (isSel) Accent else TextPrimary)
@@ -1559,7 +1829,7 @@ private fun StudioWordsTab(
             }
         }
 
-        // Transcript Export Actions: Export SRT + Copy transcript
+        // Transcript Export & Re-transcribe Actions
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1567,22 +1837,38 @@ private fun StudioWordsTab(
             OutlinedButton(
                 onClick = { viewModel.exportClipSrt(clip.id) },
                 shape = RoundedCornerShape(8.dp),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                modifier = Modifier.weight(1f).height(40.dp).testTag("studio_export_srt_button")
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                modifier = Modifier.weight(1f).height(42.dp).testTag("studio_export_srt_button")
             ) {
-                Icon(Icons.Default.Subtitles, contentDescription = null, tint = Accent, modifier = Modifier.size(15.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("Export SRT", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                Icon(Icons.Default.Subtitles, contentDescription = null, tint = Accent, modifier = Modifier.size(14.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Export SRT", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary, maxLines = 1)
             }
             OutlinedButton(
                 onClick = { viewModel.copyClipTranscript(clip.id) },
                 shape = RoundedCornerShape(8.dp),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                modifier = Modifier.weight(1f).height(40.dp).testTag("studio_copy_transcript_button")
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                modifier = Modifier.weight(1f).height(42.dp).testTag("studio_copy_transcript_button")
             ) {
-                Icon(Icons.Default.ContentCopy, contentDescription = null, tint = Accent, modifier = Modifier.size(15.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("Copy transcript", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                Icon(Icons.Default.ContentCopy, contentDescription = null, tint = Accent, modifier = Modifier.size(14.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Copy", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary, maxLines = 1)
+            }
+            OutlinedButton(
+                onClick = {
+                    viewModel.clearClipTranscriptionError()
+                    viewModel.requestTranscriptionChooser(
+                        MainViewModel.PendingTranscriptionAction.TRANSCRIBE_ACTIVE_CLIP,
+                        clip.id
+                    )
+                },
+                shape = RoundedCornerShape(8.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                modifier = Modifier.weight(1f).height(42.dp).testTag("studio_retranscribe_button")
+            ) {
+                Icon(Icons.Default.Refresh, contentDescription = null, tint = Accent, modifier = Modifier.size(14.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Re-transcribe", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary, maxLines = 1)
             }
         }
 
@@ -1697,6 +1983,68 @@ private fun StudioWordsTab(
                     Text("Delete", fontSize = 12.sp)
                 }
             }
+
+            // Per-word entry animation & speed controls for selected words
+            val firstSelectedStyle = clip.words.getOrNull(selectedIndices.first())?.style
+            val currentWordAnim = firstSelectedStyle?.entryAnimation ?: com.example.domain.model.EntryAnimation.NONE
+            val currentWordSpeed = firstSelectedStyle?.animationSpeed ?: AnimationSpeed.NORMAL
+
+            Text("Selected Word Animation", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = TextSecondary)
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                val wordAnims = listOf(
+                    com.example.domain.model.EntryAnimation.NONE to "None",
+                    com.example.domain.model.EntryAnimation.POP_IN to "Pop",
+                    com.example.domain.model.EntryAnimation.BOUNCE to "Bounce",
+                    com.example.domain.model.EntryAnimation.SHAKE to "Shake",
+                    com.example.domain.model.EntryAnimation.FADE to "Fade",
+                    com.example.domain.model.EntryAnimation.SLIDE_UP to "Slide",
+                    com.example.domain.model.EntryAnimation.ZOOM_IN to "Zoom"
+                )
+                items(wordAnims) { (anim, label) ->
+                    val isSel = currentWordAnim == anim
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (isSel) Raised else Ground)
+                            .then(if (isSel) Modifier.border(1.dp, Accent, RoundedCornerShape(6.dp)) else Modifier)
+                            .clickable {
+                                viewModel.applyStyleToSelectedWords(clip.id) { current ->
+                                    (current ?: WordStyle()).copy(entryAnimation = anim)
+                                }
+                            }
+                            .padding(horizontal = 8.dp, vertical = 5.dp)
+                            .testTag("studio_word_style_anim_${anim.name.lowercase()}")
+                    ) {
+                        Text(label, fontSize = 11.sp, color = if (isSel) Accent else TextPrimary, fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal)
+                    }
+                }
+            }
+
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                AnimationSpeed.entries.forEach { spd ->
+                    val isSel = currentWordSpeed == spd
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (isSel) Raised else Ground)
+                            .then(if (isSel) Modifier.border(1.dp, Accent, RoundedCornerShape(6.dp)) else Modifier)
+                            .clickable {
+                                viewModel.applyStyleToSelectedWords(clip.id) { current ->
+                                    (current ?: WordStyle()).copy(animationSpeed = spd)
+                                }
+                            }
+                            .padding(vertical = 5.dp)
+                            .testTag("studio_word_style_speed_${spd.name.lowercase()}"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(spd.label, fontSize = 11.sp, color = if (isSel) Accent else TextPrimary, fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal)
+                    }
+                }
+            }
         }
     }
 
@@ -1794,38 +2142,41 @@ private fun StudioZoomTab(
         }
 
         if (activeMoment != null) {
+            val effectiveCap = maxOf(com.example.domain.zoom.AutoZoomPlanner.MIN_VISIBLE_ZOOM_SCALE, softCapScale)
+            val isZoomOutType = activeMoment.type == com.example.domain.model.ZoomType.ZOOM_OUT ||
+                activeMoment.type == com.example.domain.model.ZoomType.PULL_BACK
+            val activeScaleValue = if (isZoomOutType) activeMoment.fromScale else activeMoment.toScale
+            val clampedScale = activeScaleValue.coerceIn(com.example.domain.zoom.AutoZoomPlanner.MIN_VISIBLE_ZOOM_SCALE, effectiveCap)
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 DesignSystemSlider(
                     label = "Strength (${activeMoment.type.label})",
-                    value = activeMoment.toScale,
+                    value = clampedScale,
                     onValueChange = { scale ->
                         viewModel.updateMomentScale(clip.id, activeMoment.id, scale)
                     },
-                    valueRange = 1.05f..2.20f,
-                    valueText = String.format(Locale.US, "%.2fx", activeMoment.toScale)
+                    valueRange = com.example.domain.zoom.AutoZoomPlanner.MIN_VISIBLE_ZOOM_SCALE..maxOf(1.125f, effectiveCap),
+                    valueText = "${String.format(Locale.US, "%.2fx", clampedScale)} · cap ${String.format(Locale.US, "%.1fx", effectiveCap)}"
                 )
-                if (activeMoment.toScale > softCapScale + 0.01f) {
+                if (softCapScale < com.example.domain.zoom.AutoZoomPlanner.MIN_VISIBLE_ZOOM_SCALE || activeScaleValue >= effectiveCap - 0.01f) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(8.dp))
-                            .background(AccentYellow.copy(alpha = 0.14f))
-                            .padding(horizontal = 8.dp, vertical = 4.dp)
-                            .testTag("zoom_soft_warning"),
+                            .background(Raised)
+                            .padding(horizontal = 8.dp, vertical = 6.dp)
+                            .testTag("zoom_cap_info"),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.WarningAmber,
-                            contentDescription = null,
-                            tint = AccentYellow,
-                            modifier = Modifier.size(14.dp)
-                        )
                         Text(
-                            text = "This zoom will look soft",
+                            text = if (softCapScale < com.example.domain.zoom.AutoZoomPlanner.MIN_VISIBLE_ZOOM_SCALE) {
+                                "Zooming at current framing reduces sharpness — switch to Fit Blur or Split for sharper zoom"
+                            } else {
+                                "Capped at ${String.format(Locale.US, "%.1fx", effectiveCap)} to preserve sharpness"
+                            },
                             fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = AccentYellow
+                            fontWeight = FontWeight.Medium,
+                            color = TextSecondary
                         )
                     }
                 }

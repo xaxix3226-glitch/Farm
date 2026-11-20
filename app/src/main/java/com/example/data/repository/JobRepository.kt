@@ -6,6 +6,8 @@ import com.example.domain.model.ClipStatus
 import com.example.domain.model.Job
 import com.example.domain.model.JobSettings
 import com.example.domain.model.WizardStep
+import com.example.util.AppErrorReporter
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job as CoroutineJob
@@ -15,8 +17,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.util.UUID
 
 class JobRepository(private val context: Context) {
     private val json = Json {
@@ -26,14 +30,34 @@ class JobRepository(private val context: Context) {
     }
 
     private val jobFile = File(context.filesDir, "last_job.json")
+    private val projectsFile = File(context.filesDir, "projects.json")
     private val scope = CoroutineScope(Dispatchers.IO)
     private var autosaveJob: CoroutineJob? = null
+    private val lock = Any()
 
     private val _currentJob = MutableStateFlow<Job?>(null)
     val currentJob: StateFlow<Job?> = _currentJob.asStateFlow()
 
+    private val _recentProjects = MutableStateFlow<List<Job>>(emptyList())
+    val recentProjects: StateFlow<List<Job>> = _recentProjects.asStateFlow()
+
     init {
         loadPersistedJob()
+        loadRecentProjects()
+    }
+
+    private fun sanitizeLoadedJob(loaded: Job): Job {
+        val sanitizedClips = loaded.clips.map { clip ->
+            if (clip.status == ClipStatus.PREPARING || clip.status == ClipStatus.RENDERING) {
+                clip.copy(status = ClipStatus.DRAFT, failureReason = null)
+            } else {
+                clip
+            }
+        }
+        val resolvedName = loaded.name.ifBlank {
+            loaded.sourceName.substringBeforeLast(".").ifBlank { "Untitled Project" }
+        }
+        return loaded.copy(name = resolvedName, clips = sanitizedClips)
     }
 
     private fun loadPersistedJob() {
@@ -42,58 +66,245 @@ class JobRepository(private val context: Context) {
                 val content = jobFile.readText()
                 if (content.isNotBlank()) {
                     val loaded = json.decodeFromString<Job>(content)
-                    // If app or process was killed during export: reset any unfinished clip to DRAFT
-                    // so on resume it restarts that clip from scratch without corrupted state
-                    val sanitizedClips = loaded.clips.map { clip ->
-                        if (clip.status == ClipStatus.PREPARING || clip.status == ClipStatus.RENDERING) {
-                            clip.copy(status = ClipStatus.DRAFT, failureReason = null)
-                        } else {
-                            clip
-                        }
-                    }
-                    val sanitizedJob = loaded.copy(clips = sanitizedClips)
-                    _currentJob.value = sanitizedJob
+                    _currentJob.value = sanitizeLoadedJob(loaded)
                 }
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
-            e.printStackTrace()
+            AppErrorReporter.report("JobRepository", e, "Failed to load saved project: ${e.localizedMessage}")
             _currentJob.value = null
         }
     }
 
+    private fun loadRecentProjects() {
+        try {
+            val loadedList = if (projectsFile.exists()) {
+                val content = projectsFile.readText()
+                if (content.isNotBlank()) {
+                    json.decodeFromString<List<Job>>(content).map { sanitizeLoadedJob(it) }
+                } else emptyList()
+            } else emptyList()
+
+            val current = _currentJob.value
+            val merged = if (current != null && loadedList.none { it.id == current.id }) {
+                listOf(current) + loadedList
+            } else {
+                loadedList
+            }
+            _recentProjects.value = merged.sortedByDescending { it.lastEditedAt }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            AppErrorReporter.report("JobRepository", e, "Failed to load recent projects: ${e.localizedMessage}")
+            _recentProjects.value = listOfNotNull(_currentJob.value)
+        }
+    }
+
     fun updateJob(job: Job) {
-        _currentJob.value = job
-        scheduleAutosave(job)
+        val normalized = job.copy(
+            name = job.name.ifBlank {
+                job.sourceName.substringBeforeLast(".").ifBlank { "Untitled Project" }
+            },
+            lastEditedAt = System.currentTimeMillis()
+        )
+        _currentJob.value = normalized
+        upsertProjectInMemory(normalized)
+        scheduleAutosave(normalized)
+    }
+
+    private fun upsertProjectInMemory(job: Job) {
+        synchronized(lock) {
+            val filtered = _recentProjects.value.filterNot { it.id == job.id }
+            _recentProjects.value = (listOf(job) + filtered).sortedByDescending { it.lastEditedAt }
+        }
     }
 
     private fun scheduleAutosave(job: Job) {
         autosaveJob?.cancel()
         autosaveJob = scope.launch {
-            delay(500) // 500ms debounce
+            delay(500)
             saveToDisk(job)
         }
     }
 
     suspend fun saveImmediately(job: Job) {
         withContext(Dispatchers.IO) {
-            saveToDisk(job)
+            val normalized = job.copy(
+                name = job.name.ifBlank {
+                    job.sourceName.substringBeforeLast(".").ifBlank { "Untitled Project" }
+                },
+                lastEditedAt = System.currentTimeMillis()
+            )
+            upsertProjectInMemory(normalized)
+            saveToDisk(normalized)
         }
     }
 
     private fun saveToDisk(job: Job) {
+        synchronized(lock) {
+            try {
+                jobFile.writeText(json.encodeToString(job))
+                projectsFile.writeText(json.encodeToString(_recentProjects.value))
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                AppErrorReporter.report("JobRepository", e, "Failed to save project to disk: ${e.localizedMessage}")
+            }
+        }
+    }
+
+    private fun saveProjectsListOnlyLocked() {
         try {
-            val serialized = json.encodeToString(job)
-            jobFile.writeText(serialized)
+            projectsFile.writeText(json.encodeToString(_recentProjects.value))
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
-            e.printStackTrace()
+            AppErrorReporter.report("JobRepository", e, "Failed to save project list: ${e.localizedMessage}")
         }
     }
 
     fun clearJob() {
         _currentJob.value = null
         scope.launch {
-            if (jobFile.exists()) {
-                jobFile.delete()
+            synchronized(lock) {
+                if (jobFile.exists()) {
+                    jobFile.delete()
+                }
+            }
+        }
+    }
+
+    fun isProjectFinished(job: Job): Boolean {
+        return job.inReviewStage &&
+            job.clips.isNotEmpty() &&
+            job.clips.all { c ->
+                c.status == ClipStatus.DONE &&
+                    !c.outdated &&
+                    c.outputs.any { !it.fileDeleted }
+            }
+    }
+
+    fun mostRecentUnfinishedJob(): Job? {
+        return _recentProjects.value
+            .sortedByDescending { it.lastEditedAt }
+            .firstOrNull { job -> job.sourceUri.isNotBlank() && !isProjectFinished(job) }
+    }
+
+    fun resumeProject(projectId: String): Job? {
+        val found = _recentProjects.value.find { it.id == projectId } ?: return null
+        _currentJob.value = found
+        scope.launch { saveToDisk(found) }
+        return found
+    }
+
+    fun renameProject(projectId: String, newName: String) {
+        val trimmed = newName.trim()
+        if (trimmed.isBlank()) return
+        synchronized(lock) {
+            val now = System.currentTimeMillis()
+            _recentProjects.value = _recentProjects.value.map { proj ->
+                if (proj.id == projectId) proj.copy(name = trimmed, lastEditedAt = now) else proj
+            }.sortedByDescending { it.lastEditedAt }
+            val cur = _currentJob.value
+            if (cur?.id == projectId) {
+                val updatedCur = cur.copy(name = trimmed, lastEditedAt = now)
+                _currentJob.value = updatedCur
+                saveToDisk(updatedCur)
+            } else {
+                saveProjectsListOnlyLocked()
+            }
+        }
+    }
+
+    fun duplicateProject(projectId: String): Job? {
+        val src = _recentProjects.value.find { it.id == projectId } ?: return null
+        val newId = UUID.randomUUID().toString()
+        val now = System.currentTimeMillis()
+        val copyClips = src.clips.mapIndexed { idx, c ->
+            c.copy(
+                id = "clip_${idx + 1}_${UUID.randomUUID().toString().take(4)}",
+                status = ClipStatus.DRAFT,
+                failureReason = null,
+                outputs = emptyList(),
+                renderHash = null,
+                renderedSettingsHash = null,
+                lastRenderedSnapshotJson = null,
+                outdated = false
+            )
+        }
+        val dup = src.copy(
+            id = newId,
+            name = "${src.name.ifBlank { src.sourceName.substringBeforeLast(".") }} (Copy)",
+            lastEditedAt = now,
+            clips = copyClips,
+            activeClipId = copyClips.firstOrNull()?.id.orEmpty(),
+            inReviewStage = false,
+            reviewActiveClipId = null,
+            reviewOpenFixEditor = false,
+            inStudioStage = false
+        )
+        synchronized(lock) {
+            _recentProjects.value = (listOf(dup) + _recentProjects.value).sortedByDescending { it.lastEditedAt }
+            saveProjectsListOnlyLocked()
+        }
+        return dup
+    }
+
+    /**
+     * Deletes a project from recent projects (and clears [currentJob] if active).
+     * Returns all exported output URI strings belonging to that project.
+     */
+    fun deleteProject(projectId: String): List<String> {
+        val target = _recentProjects.value.find { it.id == projectId }
+        val outputUris = target?.clips?.flatMap { c -> c.outputs.map { it.uriString } }?.distinct().orEmpty()
+        synchronized(lock) {
+            _recentProjects.value = _recentProjects.value.filterNot { it.id == projectId }
+            if (_currentJob.value?.id == projectId) {
+                _currentJob.value = null
+                if (jobFile.exists()) jobFile.delete()
+            }
+            saveProjectsListOnlyLocked()
+        }
+        return outputUris
+    }
+
+    /**
+     * Marks any clip whose RenderedOutput points to one of [deletedUris] as fileDeleted and outdated.
+     */
+    fun markOutputsDeletedByUri(deletedUris: Set<String>) {
+        if (deletedUris.isEmpty()) return
+        fun transformJob(job: Job): Job {
+            var changed = false
+            val newClips = job.clips.map { clip ->
+                val touchesClip = clip.outputs.any { it.uriString in deletedUris && !it.fileDeleted }
+                if (!touchesClip) {
+                    clip
+                } else {
+                    changed = true
+                    val updatedOuts = clip.outputs.map { out ->
+                        if (out.uriString in deletedUris) out.copy(fileDeleted = true) else out
+                    }
+                    clip.copy(
+                        outputs = updatedOuts,
+                        outdated = true,
+                        renderHash = null,
+                        renderedSettingsHash = null
+                    )
+                }
+            }
+            return if (changed) job.copy(clips = newClips) else job
+        }
+
+        synchronized(lock) {
+            _recentProjects.value = _recentProjects.value.map { transformJob(it) }
+            val cur = _currentJob.value
+            if (cur != null) {
+                val updatedCur = transformJob(cur)
+                _currentJob.value = updatedCur
+                saveToDisk(updatedCur)
+            } else {
+                saveProjectsListOnlyLocked()
             }
         }
     }
@@ -114,7 +325,10 @@ class JobRepository(private val context: Context) {
             startMs = 0L,
             endMs = (30_000L).coerceAtMost(durationMs)
         )
+        val projectName = sourceName.substringBeforeLast(".").ifBlank { "Untitled Project" }
         val newJob = Job(
+            name = projectName,
+            lastEditedAt = System.currentTimeMillis(),
             sourceUri = sourceUri,
             sourceName = sourceName,
             sourceDurationMs = durationMs,

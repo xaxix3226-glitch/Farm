@@ -29,6 +29,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
@@ -76,13 +77,16 @@ import com.example.domain.model.ClipStatus
 import com.example.domain.model.isUpToDate
 import com.example.ui.MainViewModel
 import com.example.ui.theme.Accent
+import com.example.ui.theme.Amber
 import com.example.ui.theme.DividerColor
+import com.example.ui.theme.ErrorRed
 import com.example.ui.theme.Ground
 import com.example.ui.theme.OnAccent
 import com.example.ui.theme.Raised
 import com.example.ui.theme.Surface
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import com.example.util.AppErrorReporter
 import com.example.util.TimeUtil
 import kotlinx.coroutines.launch
 
@@ -206,6 +210,7 @@ fun ReviewGridScreen(
                                 }
                                 context.startActivity(Intent.createChooser(shareIntent, "Share All Clips"))
                             } catch (e: Exception) {
+                                AppErrorReporter.report("ReviewGridScreen", e, userMessage = "Could not share all clips", showBanner = true)
                                 Toast.makeText(context, "Could not share all: ${e.message}", Toast.LENGTH_SHORT).show()
                             }
                         },
@@ -214,7 +219,7 @@ fun ReviewGridScreen(
                             contentColor = OnAccent
                         ),
                         shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                         modifier = Modifier.testTag("share_all_clips_button")
                     ) {
                         Icon(
@@ -226,6 +231,25 @@ fun ReviewGridScreen(
                         Spacer(modifier = Modifier.width(6.dp))
                         Text("Share All", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                     }
+                }
+
+                OutlinedButton(
+                    onClick = { viewModel.doneToHome() },
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = TextPrimary
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier.height(48.dp).testTag("review_done_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Check,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                        tint = Accent
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Done", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
         }
@@ -371,19 +395,21 @@ private fun ReviewClipCard(
 ) {
     val isDone = clip.status == ClipStatus.DONE && clip.outputs.isNotEmpty()
     val isFailed = clip.status == ClipStatus.FAILED
-    val isUpToDate = clip.isUpToDate(settings)
+    val hasDeletedFile = clip.outputs.any { it.fileDeleted }
+    val isUpToDate = clip.isUpToDate(settings) && !clip.outdated && !hasDeletedFile
 
     var thumbnailBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var showMenu by remember { mutableStateOf(false) }
 
-    LaunchedEffect(clip.id) {
-        val midMs = clip.startMs + (clip.endMs - clip.startMs) / 2
-        val renderedUri = clip.outputs.firstOrNull()?.uriString
+    LaunchedEffect(clip.id, hasDeletedFile) {
+        val renderedUri = clip.outputs.firstOrNull { !it.fileDeleted }?.uriString
         if (renderedUri != null) {
             thumbnailBitmap = getFrameAt(
                 renderedUri,
                 (clip.endMs - clip.startMs) / 2
             )
+        } else {
+            thumbnailBitmap = null
         }
     }
 
@@ -400,8 +426,12 @@ private fun ReviewClipCard(
             .aspectRatio(cardAspect)
             .testTag("review_clip_card_${clip.id}")
             .border(
-                width = if (isDone && !isUpToDate) 1.5.dp else 1.dp,
-                color = if (!isUpToDate && isDone) Accent else DividerColor,
+                width = if (isFailed || hasDeletedFile || (isDone && !isUpToDate)) 1.5.dp else 1.dp,
+                color = when {
+                    isFailed || hasDeletedFile -> ErrorRed
+                    !isUpToDate && isDone -> Accent
+                    else -> DividerColor
+                },
                 shape = RoundedCornerShape(16.dp)
             )
             .combinedClickable(
@@ -478,10 +508,19 @@ private fun ReviewClipCard(
                     isFailed -> {
                         Box(
                             modifier = Modifier
-                                .background(Raised, RoundedCornerShape(8.dp))
+                                .background(ErrorRed, RoundedCornerShape(8.dp))
                                 .padding(horizontal = 8.dp, vertical = 2.dp)
                         ) {
-                            Text("Failed", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TextSecondary)
+                            Text("FAILED", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = OnAccent)
+                        }
+                    }
+                    hasDeletedFile -> {
+                        Box(
+                            modifier = Modifier
+                                .background(ErrorRed, RoundedCornerShape(8.dp))
+                                .padding(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Text("File deleted", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = OnAccent)
                         }
                     }
                     isDone && isUpToDate -> {
@@ -497,10 +536,15 @@ private fun ReviewClipCard(
                         Box(
                             modifier = Modifier
                                 .background(Raised, RoundedCornerShape(8.dp))
-                                .border(1.5.dp, Accent, RoundedCornerShape(8.dp))
+                                .border(1.5.dp, Amber, RoundedCornerShape(8.dp))
                                 .padding(horizontal = 8.dp, vertical = 2.dp)
                         ) {
-                            Text("Modified", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Accent)
+                            Text(
+                                text = if (clip.outdated) "Out of date" else "Modified",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Amber
+                            )
                         }
                     }
                     else -> {
@@ -528,7 +572,7 @@ private fun ReviewClipCard(
                 }
             }
 
-            // Bottom title and outputs
+            // Bottom title and outputs / error details
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -543,11 +587,33 @@ private fun ReviewClipCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                Text(
-                    text = "${clip.outputs.size} output • ${if (isDone) "Rendered" else "Pending"}",
-                    fontSize = 13.sp,
-                    color = TextSecondary
-                )
+                when {
+                    isFailed && !clip.failureReason.isNullOrBlank() -> {
+                        Text(
+                            text = clip.failureReason,
+                            fontSize = 12.sp,
+                            color = ErrorRed,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    hasDeletedFile -> {
+                        Text(
+                            text = "File deleted • Out of date",
+                            fontSize = 12.sp,
+                            color = ErrorRed,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    else -> {
+                        Text(
+                            text = "${clip.outputs.size} output • ${if (isDone) "Rendered" else "Pending"}",
+                            fontSize = 13.sp,
+                            color = TextSecondary
+                        )
+                    }
+                }
             }
 
             // Context Menu

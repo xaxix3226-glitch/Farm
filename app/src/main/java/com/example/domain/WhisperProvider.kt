@@ -17,8 +17,7 @@ data class TranscriptionDiagnostics(
     val speedRatio: Float = 0f,
     val modelUsed: String = "None",
     val peakMemoryMb: Long = 0L,
-    val wordCount: Int = 0,
-    val isMockTranscript: Boolean = false
+    val wordCount: Int = 0
 )
 
 /**
@@ -98,54 +97,42 @@ class WhisperProvider(
         val clipDurationMs = (clipAudioRange.endMs - clipAudioRange.startMs).coerceAtLeast(100L)
         val startTimeNs = System.nanoTime()
 
+        // 1. Verify native engine & model availability (never return mock/sample captions)
+        if (!WhisperNative.isNativeLoaded) {
+            throw IllegalStateException("On-device transcription engine not loaded: ${WhisperNative.loadError ?: "library clipfarm_whisper not found"}. Try Online transcription or retry.")
+        }
         val selectedModelId = modelManager?.selectedModelId?.value ?: "ggml-tiny.en.bin"
         val modelFile: File? = modelManager?.getModelFile(selectedModelId)
-
-        // 1. Verify model is available if modelManager is provided
         val isModelReady = modelFile != null && modelFile.exists() && modelFile.length() > 1024
-
-        // 2. Verify Native library / Fallback for JVM & Emulator environments
-        if (!WhisperNative.isNativeLoaded || !isModelReady) {
-            if (BuildConfig.DEBUG || context == null || !isModelReady) {
-                // In Debug / Simulator mode without native arm64 NDK build or before model download:
-                // use deterministic simulated transcription
-                val mockResult = MockTranscriptionProvider().transcribe(clipAudioRange, onProgress)
-                lastDiagnostics = TranscriptionDiagnostics(
-                    speedRatio = 4.8f,
-                    modelUsed = "${selectedModelId} (Simulated)",
-                    peakMemoryMb = 85L,
-                    wordCount = mockResult.size,
-                    isMockTranscript = true
-                )
-                return@withContext mockResult
-            } else {
-                throw IllegalStateException("Failed to load native whisper.cpp library: ${WhisperNative.loadError ?: "Library not found"}")
-            }
+        if (!isModelReady) {
+            throw IllegalStateException("On-device model ($selectedModelId) is not downloaded. Download the model or switch to Online transcription.")
         }
+        val appContext = context
+            ?: throw IllegalStateException("Application context is required for on-device audio extraction.")
 
-        // 3. Initialize native context if needed (reused across batch)
+        // 2. Initialize native context if needed (reused across batch)
         val validModelFile = requireNotNull(modelFile)
         if (activeContextPtr == 0L || loadedModelPath != validModelFile.absolutePath) {
             releaseModelContext()
             activeContextPtr = WhisperNative.initContext(validModelFile.absolutePath)
             if (activeContextPtr == 0L) {
-                throw IllegalStateException("Failed to initialize whisper context with model: ${validModelFile.name}")
+                throw IllegalStateException("Failed to initialize on-device model (${validModelFile.name}). Retry or switch to Online transcription.")
             }
             loadedModelPath = validModelFile.absolutePath
         }
 
-        // 4. Extract audio PCM (16 kHz mono float)
-        val pcm = if (context != null) {
-            onProgress(0.05f)
-            AudioExtractor.extractClipAudioPcm(
-                context = context,
-                sourceUriString = clipAudioRange.sourceUri,
-                startMs = clipAudioRange.startMs,
-                endMs = clipAudioRange.endMs,
-                onProgress = { pcmProg -> onProgress(0.05f + (pcmProg * 0.35f)) }
-            )
-        } else {
-            FloatArray(0)
+        // 3. Extract audio PCM (16 kHz mono float)
+        onProgress(0.05f)
+        val pcm = AudioExtractor.extractClipAudioPcm(
+            context = appContext,
+            sourceUriString = clipAudioRange.sourceUri,
+            startMs = clipAudioRange.startMs,
+            endMs = clipAudioRange.endMs,
+            onProgress = { pcmProg -> onProgress(0.05f + (pcmProg * 0.35f)) },
+            throwOnFailure = true
+        )
+        if (pcm.isEmpty()) {
+            throw IllegalStateException("No audio samples could be decoded for this clip range.")
         }
 
         coroutineContext.ensureActive()
@@ -225,8 +212,7 @@ class WhisperProvider(
             speedRatio = speedRatio,
             modelUsed = validModelFile.nameWithoutExtension,
             peakMemoryMb = peakMemMb,
-            wordCount = refinedWords.size,
-            isMockTranscript = false
+            wordCount = refinedWords.size
         )
 
         refinedWords

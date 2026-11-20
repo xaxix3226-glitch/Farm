@@ -175,14 +175,14 @@ fun SelfTestScreen(
             Word("great", 600L, 950L)
         )
         val singleGroups = CaptionGrouper.group(rawWords, singleWordTmpl, ManualBreaks(), syncMs = 0)
-        val g1 = singleGroups.size == 2 && singleGroups[1].text == "is a great"
-        captionChecks.add(CheckResult("SINGLE_WORD merges weak & tiny words forward", g1))
+        val g1 = singleGroups.size == rawWords.size && singleGroups.all { it.words.size == 1 }
+        captionChecks.add(CheckResult("SINGLE_WORD creates one group per word", g1))
 
-        val g2 = singleGroups.all { (it.endMs - it.startMs) >= 250L }
-        captionChecks.add(CheckResult("SINGLE_WORD min group duration >= 250ms", g2))
+        val g2 = singleGroups.zipWithNext().all { (a, b) -> a.endMs < b.startMs }
+        captionChecks.add(CheckResult("SINGLE_WORD groups never overlap", g2))
 
-        val g3 = singleGroups[0].startMs == -40L || singleGroups[0].startMs == 0L
-        captionChecks.add(CheckResult("SINGLE_WORD starts 40ms before first word", g3))
+        val g3 = singleGroups.mapIndexed { idx, g -> g.startMs == rawWords[idx].startMs }.all { it }
+        captionChecks.add(CheckResult("SINGLE_WORD group starts at word start", g3))
         list.add(SuiteResult("Caption Grouper & SINGLE_WORD", captionChecks, System.currentTimeMillis() - t4Start))
 
         // 5. Keyword Picker

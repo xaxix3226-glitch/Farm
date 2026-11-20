@@ -251,27 +251,29 @@ fun JobScreen(
                     }
                 }
             } else if (!queuedJob.error.isNullOrBlank()) {
+                val isFailed = queuedJob.status == QueueJobStatus.FAILED
+                val bannerAccent = if (isFailed) ErrorRed else Amber
                 // THERMAL / LOW STORAGE / FAILURE BANNER
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(12.dp))
-                        .background(Amber.copy(alpha = 0.12f))
-                        .border(1.dp, Amber.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                        .background(bannerAccent.copy(alpha = 0.14f))
+                        .border(1.dp, bannerAccent.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
                         .padding(12.dp)
                         .testTag("job_error_banner"),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Icon(Icons.Default.WarningAmber, contentDescription = null, tint = Amber, modifier = Modifier.size(20.dp))
+                    Icon(Icons.Default.WarningAmber, contentDescription = null, tint = bannerAccent, modifier = Modifier.size(20.dp))
                     Text(
-                        text = queuedJob.error,
+                        text = if (isFailed) "FAILED: ${queuedJob.error}" else queuedJob.error,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium,
                         color = TextPrimary,
                         modifier = Modifier.weight(1f)
                     )
-                    if (queuedJob.status == QueueJobStatus.FAILED || queuedJob.status == QueueJobStatus.PAUSED) {
+                    if (isFailed || queuedJob.status == QueueJobStatus.PAUSED) {
                         OutlinedButton(
                             onClick = { viewModel.retryFailedQueueJob(queuedJob.id) },
                             shape = RoundedCornerShape(8.dp),
@@ -571,7 +573,7 @@ fun JobScreen(
                 ) {
                     Icon(Icons.Default.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Open Studio", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    Text("Edit and export", fontSize = 13.sp, fontWeight = FontWeight.Bold)
                 }
 
                 Button(
@@ -588,7 +590,7 @@ fun JobScreen(
                 ) {
                     Icon(Icons.Default.Movie, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Open Review", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    Text("View result", fontSize = 13.sp, fontWeight = FontWeight.Bold)
                 }
             }
         }

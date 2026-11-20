@@ -1,5 +1,9 @@
 package com.example.ui.components
 
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -21,12 +25,17 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Error
-import androidx.compose.material.icons.filled.NetworkCheck
-import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.SignalCellularAlt
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -39,30 +48,42 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.SheetState
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import com.example.domain.model.TranscriptionMode
 import com.example.domain.transcription.ModelDownloadState
 import com.example.domain.transcription.WhisperModelInfo
 import com.example.domain.transcription.WhisperModelManager
+import com.example.ui.MainViewModel
 import com.example.ui.theme.Accent
+import com.example.ui.theme.Amber
 import com.example.ui.theme.DividerColor
 import com.example.ui.theme.ErrorRed
+import com.example.ui.theme.Ground
 import com.example.ui.theme.OnAccent
 import com.example.ui.theme.Raised
 import com.example.ui.theme.Surface
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TextTertiary
+import com.example.util.NetworkStatus
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -76,14 +97,52 @@ fun TranscriptionSettingsSheet(
     onDismiss: () -> Unit,
     sheetState: SheetState,
     promptNotice: String? = null,
-    onContinuePendingAction: (() -> Unit)? = null
+    onContinuePendingAction: (() -> Unit)? = null,
+    transcriptionMode: TranscriptionMode = TranscriptionMode.ONLINE_CLOUD,
+    onSelectTranscriptionMode: (TranscriptionMode) -> Unit = {},
+    allowMobileData: Boolean = true,
+    onToggleAllowMobileData: (Boolean) -> Unit = {},
+    networkStatus: NetworkStatus = if (modelManager.isConnectedToWifi()) NetworkStatus.ONLINE_WIFI else if (modelManager.isOnline()) NetworkStatus.ONLINE_CELLULAR else NetworkStatus.OFFLINE,
+    micDictationState: MainViewModel.MicDictationState = MainViewModel.MicDictationState.Idle,
+    onStartMicDictation: () -> Unit = {},
+    onStopMicDictation: () -> Unit = {},
+    onDismissMicStatus: () -> Unit = {}
 ) {
+    val context = LocalContext.current
     val selectedModelId by modelManager.selectedModelId.collectAsState()
     val downloadState by modelManager.downloadState.collectAsState()
     val downloadingModelId by modelManager.downloadingModelId.collectAsState()
     val downloadedModelIds by modelManager.downloadedModelIds.collectAsState()
-    val isWifi = modelManager.isConnectedToWifi()
     val isSelectedDownloaded = downloadedModelIds.contains(selectedModelId)
+
+    var micPermissionError by remember { mutableStateOf<String?>(null) }
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            micPermissionError = null
+            onStartMicDictation()
+        } else {
+            micPermissionError = "Microphone permission denied. Allow mic access to dictate words online."
+        }
+    }
+
+    fun triggerMicAction() {
+        if (micDictationState is MainViewModel.MicDictationState.Listening) {
+            onStopMicDictation()
+            return
+        }
+        val hasPerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasPerm) {
+            micPermissionError = null
+            onStartMicDictation()
+        } else {
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -114,7 +173,7 @@ fun TranscriptionSettingsSheet(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "Whisper Transcription Engine",
+                        text = "Transcription & Network",
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold,
                         color = TextPrimary
@@ -157,61 +216,313 @@ fun TranscriptionSettingsSheet(
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            // Custom Words Box (names, brands, terms saved per job)
+            // Mode Selector: Online (Mobile data & Wi-Fi) vs On-Device
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Raised)
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Transcription Mode",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TextPrimary
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val isOnlineMode = transcriptionMode == TranscriptionMode.ONLINE_CLOUD
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (isOnlineMode) Surface else Ground)
+                            .border(
+                                width = if (isOnlineMode) 1.5.dp else 1.dp,
+                                color = if (isOnlineMode) Accent else DividerColor,
+                                shape = RoundedCornerShape(10.dp)
+                            )
+                            .clickable { onSelectTranscriptionMode(TranscriptionMode.ONLINE_CLOUD) }
+                            .padding(horizontal = 10.dp)
+                            .testTag("mode_online_cloud"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Cloud,
+                            contentDescription = null,
+                            tint = if (isOnlineMode) Accent else TextSecondary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Online",
+                            fontSize = 12.sp,
+                            fontWeight = if (isOnlineMode) FontWeight.Bold else FontWeight.Medium,
+                            color = if (isOnlineMode) Accent else TextPrimary
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (!isOnlineMode) Surface else Ground)
+                            .border(
+                                width = if (!isOnlineMode) 1.5.dp else 1.dp,
+                                color = if (!isOnlineMode) Accent else DividerColor,
+                                shape = RoundedCornerShape(10.dp)
+                            )
+                            .clickable { onSelectTranscriptionMode(TranscriptionMode.ON_DEVICE_WHISPER) }
+                            .padding(horizontal = 10.dp)
+                            .testTag("mode_on_device_whisper"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PhoneAndroid,
+                            contentDescription = null,
+                            tint = if (!isOnlineMode) Accent else TextSecondary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "On-device",
+                            fontSize = 12.sp,
+                            fontWeight = if (!isOnlineMode) FontWeight.Bold else FontWeight.Medium,
+                            color = if (!isOnlineMode) Accent else TextPrimary
+                        )
+                    }
+                }
+
+                // Allow Mobile Data Toggle
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text(
+                            text = "Use mobile data",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextPrimary
+                        )
+                        Text(
+                            text = "Allow cellular data for online transcripts, mic speech & downloads",
+                            fontSize = 11.sp,
+                            color = TextSecondary
+                        )
+                    }
+                    Switch(
+                        checked = allowMobileData,
+                        onCheckedChange = onToggleAllowMobileData,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Ground,
+                            checkedTrackColor = Accent,
+                            uncheckedThumbColor = TextSecondary,
+                            uncheckedTrackColor = Surface
+                        ),
+                        modifier = Modifier.testTag("allow_mobile_data_switch")
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // Live Network Status Banner
+            val statusIcon = when (networkStatus) {
+                NetworkStatus.ONLINE_WIFI -> Icons.Default.Wifi
+                NetworkStatus.ONLINE_CELLULAR -> Icons.Default.SignalCellularAlt
+                NetworkStatus.ONLINE_OTHER -> Icons.Default.Cloud
+                NetworkStatus.OFFLINE -> Icons.Default.CloudOff
+            }
+            val statusColor = when {
+                !networkStatus.isOnline -> ErrorRed
+                networkStatus.isCellular && !allowMobileData -> Amber
+                else -> Accent
+            }
+            val statusMessage = when {
+                !networkStatus.isOnline ->
+                    "You're offline. Connect to mobile data or Wi-Fi for online transcription, mic voice input, or downloads."
+                networkStatus.isCellular && allowMobileData ->
+                    "Mobile data connected — online transcripts, mic input & downloads will use cellular data."
+                networkStatus.isCellular && !allowMobileData ->
+                    "On mobile data (cellular disabled). Enable \"Use mobile data\" above or connect to Wi-Fi."
+                else ->
+                    "Wi-Fi connected — ready for online transcripts, mic input & model downloads."
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Raised)
+                    .padding(horizontal = 10.dp, vertical = 8.dp)
+                    .testTag("sheet_network_status_banner"),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(statusIcon, contentDescription = null, tint = statusColor, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = statusMessage,
+                    fontSize = 11.sp,
+                    color = if (networkStatus.isOnline) TextSecondary else ErrorRed,
+                    lineHeight = 15.sp
+                )
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // Custom Words Box with Online Mic Dictation Button
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(10.dp))
                     .background(Raised)
-                    .padding(10.dp)
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Text(
-                    text = "Custom Words (Names, Brands, Terms)",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = TextPrimary
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                OutlinedTextField(
-                    value = customWords,
-                    onValueChange = onCustomWordsChange,
-                    placeholder = { Text("e.g. Clip Farm, TikTok, Alex, OpenAI", fontSize = 12.sp, color = TextTertiary) },
-                    singleLine = true,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(52.dp)
-                        .testTag("sheet_custom_words_input"),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = TextPrimary,
-                        unfocusedTextColor = TextPrimary,
-                        focusedBorderColor = Accent,
-                        unfocusedBorderColor = DividerColor
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Custom Words (Names, Brands, Terms)",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = TextPrimary
                     )
-                )
+                    Text(
+                        text = "Mic requires online",
+                        fontSize = 10.sp,
+                        color = TextTertiary
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = customWords,
+                        onValueChange = onCustomWordsChange,
+                        placeholder = { Text("e.g. Clip Farm, TikTok, Alex", fontSize = 12.sp, color = TextTertiary) },
+                        singleLine = true,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(52.dp)
+                            .testTag("sheet_custom_words_input"),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = TextPrimary,
+                            unfocusedTextColor = TextPrimary,
+                            focusedBorderColor = Accent,
+                            unfocusedBorderColor = DividerColor
+                        )
+                    )
+
+                    val isListening = micDictationState is MainViewModel.MicDictationState.Listening
+                    val isProcessingMic = micDictationState is MainViewModel.MicDictationState.ProcessingOnline
+                    IconButton(
+                        onClick = { triggerMicAction() },
+                        enabled = !isProcessingMic,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (isListening) ErrorRed else Surface)
+                            .border(1.dp, if (isListening) ErrorRed else DividerColor, RoundedCornerShape(12.dp))
+                            .testTag("sheet_mic_dictate_button")
+                    ) {
+                        when {
+                            isProcessingMic -> CircularProgressIndicator(
+                                color = Accent,
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp
+                            )
+                            isListening -> Icon(
+                                imageVector = Icons.Default.Stop,
+                                contentDescription = "Stop microphone dictation",
+                                tint = OnAccent,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            else -> Icon(
+                                imageVector = Icons.Default.Mic,
+                                contentDescription = "Dictate custom words using online microphone",
+                                tint = Accent,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                }
+
+                if (micPermissionError != null) {
+                    Text(micPermissionError!!, fontSize = 11.sp, color = ErrorRed)
+                }
+
+                when (micDictationState) {
+                    is MainViewModel.MicDictationState.Listening -> {
+                        Text(
+                            text = micDictationState.prompt,
+                            fontSize = 11.sp,
+                            color = Accent,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                    is MainViewModel.MicDictationState.ProcessingOnline -> {
+                        Text(
+                            text = "Sending mic audio online (${networkStatus.label})...",
+                            fontSize = 11.sp,
+                            color = Accent
+                        )
+                    }
+                    is MainViewModel.MicDictationState.Error -> {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = micDictationState.message,
+                                fontSize = 11.sp,
+                                color = ErrorRed,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(
+                                onClick = onDismissMicStatus,
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(Icons.Default.Close, contentDescription = "Dismiss mic error", tint = TextSecondary, modifier = Modifier.size(14.dp))
+                            }
+                        }
+                    }
+                    is MainViewModel.MicDictationState.Success -> {
+                        Text(
+                            text = "Added from mic: ${micDictationState.text}",
+                            fontSize = 11.sp,
+                            color = Accent
+                        )
+                    }
+                    MainViewModel.MicDictationState.Idle -> Unit
+                }
             }
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // Wi-Fi recommendation note if on cellular
-            if (!isWifi) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(Raised)
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(Icons.Default.NetworkCheck, contentDescription = null, tint = Accent, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "Not on Wi-Fi. Wi-Fi is recommended for downloading Whisper models.",
-                        fontSize = 11.sp,
-                        color = TextSecondary
-                    )
-                }
-                Spacer(modifier = Modifier.height(10.dp))
-            }
+            Text(
+                text = "On-Device Whisper Models (Download via Mobile Data or Wi-Fi)",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = TextSecondary
+            )
+            Spacer(modifier = Modifier.height(6.dp))
 
             // Model choice cards
             modelManager.availableModels.forEach { model ->
@@ -237,10 +548,24 @@ fun TranscriptionSettingsSheet(
                 Spacer(modifier = Modifier.height(8.dp))
             }
 
-            // Optional Continue action when triggered as pre-queue download prompt
+            // Primary action when triggered as pre-transcription / pre-queue chooser
             if (onContinuePendingAction != null) {
                 Spacer(modifier = Modifier.height(4.dp))
-                if (isSelectedDownloaded) {
+                val canProceedOnline = transcriptionMode == TranscriptionMode.ONLINE_CLOUD &&
+                    networkStatus.isOnline && (!networkStatus.isCellular || allowMobileData)
+                if (canProceedOnline) {
+                    Button(
+                        onClick = onContinuePendingAction,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = OnAccent),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("continue_online_button")
+                    ) {
+                        Text("Transcribe online (${networkStatus.label})", fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                    }
+                } else if (isSelectedDownloaded && transcriptionMode == TranscriptionMode.ON_DEVICE_WHISPER) {
                     Button(
                         onClick = onContinuePendingAction,
                         shape = RoundedCornerShape(12.dp),
@@ -250,38 +575,131 @@ fun TranscriptionSettingsSheet(
                             .height(48.dp)
                             .testTag("continue_after_download_button")
                     ) {
-                        Text("Continue with downloaded model", fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                        Text("Transcribe on-device", fontSize = 14.sp, fontWeight = FontWeight.Bold)
                     }
-                } else {
-                    OutlinedButton(
-                        onClick = onContinuePendingAction,
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            containerColor = Raised,
-                            contentColor = TextPrimary
-                        ),
+                } else if (transcriptionMode == TranscriptionMode.ONLINE_CLOUD) {
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(48.dp)
-                            .testTag("continue_without_download_button")
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Raised)
+                            .border(1.dp, ErrorRed.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
+                            .padding(12.dp)
+                            .testTag("require_online_network_notice"),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text("Continue without downloading", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            text = if (networkStatus.isCellular && !allowMobileData) {
+                                "Cellular data is turned off for online transcripts. Enable \"Use mobile data\" above or switch to On-device."
+                            } else {
+                                "No internet connection for Online mode. Connect Wi-Fi/mobile data or switch to an On-device Whisper model."
+                            },
+                            fontSize = 12.sp,
+                            color = TextPrimary,
+                            lineHeight = 16.sp
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (networkStatus.isCellular && !allowMobileData) {
+                                Button(
+                                    onClick = { onToggleAllowMobileData(true) },
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = OnAccent),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("enable_mobile_data_button")
+                                ) {
+                                    Text("Use Mobile Data", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = { onSelectTranscriptionMode(TranscriptionMode.ON_DEVICE_WHISPER) },
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("switch_to_on_device_button")
+                            ) {
+                                Text("Use On-Device", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                            }
+                        }
+                    }
+                } else {
+                    val selectedDisplayName = modelManager.availableModels
+                        .find { it.id == selectedModelId }?.displayName ?: selectedModelId
+                    val isDownloadingSelected = downloadState is ModelDownloadState.Downloading ||
+                        downloadState is ModelDownloadState.Verifying
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Raised)
+                            .border(1.dp, Amber.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+                            .padding(12.dp)
+                            .testTag("require_model_download_notice"),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = if (isDownloadingSelected) {
+                                "Downloading $selectedDisplayName... Wait for download to finish or switch to Online mode."
+                            } else {
+                                "Download $selectedDisplayName above to transcribe on-device, or switch to Online mode."
+                            },
+                            fontSize = 12.sp,
+                            color = TextPrimary,
+                            lineHeight = 16.sp
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (!isDownloadingSelected) {
+                                Button(
+                                    onClick = { onDownloadModel(selectedModelId) },
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = OnAccent),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("quick_download_selected_model_button")
+                                ) {
+                                    Text("Download Model", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = { onSelectTranscriptionMode(TranscriptionMode.ONLINE_CLOUD) },
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("quick_switch_online_button")
+                            ) {
+                                Text("Switch to Online", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                            }
+                        }
                     }
                 }
                 Spacer(modifier = Modifier.height(6.dp))
             }
 
-            // Speed & Offline Note
+            // Engine Note
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(Icons.Default.Speed, contentDescription = null, tint = TextTertiary, modifier = Modifier.size(16.dp))
+                Icon(Icons.Default.Cloud, contentDescription = null, tint = TextTertiary, modifier = Modifier.size(16.dp))
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                    text = "Works offline once model weights are downloaded. Zero cloud uploads.",
+                    text = if (transcriptionMode == TranscriptionMode.ONLINE_CLOUD) {
+                        "Online mode transcribes speech over mobile data or Wi-Fi—no local model weights required."
+                    } else {
+                        "On-device mode downloads Whisper weights once over mobile data or Wi-Fi."
+                    },
                     fontSize = 11.sp,
                     color = TextTertiary
                 )
@@ -336,7 +754,7 @@ fun ModelSelectionCard(
 
                 if (isDownloaded) {
                     Text(
-                        text = "Ready offline • ${(modelSizeBytes / (1024 * 1024)).coerceAtLeast(1)} MB",
+                        text = "Downloaded • ${(modelSizeBytes / (1024 * 1024)).coerceAtLeast(1)} MB",
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Medium,
                         color = Accent
@@ -361,7 +779,6 @@ fun ModelSelectionCard(
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            // Action row or download progress
             when (downloadState) {
                 is ModelDownloadState.Downloading -> {
                     Column(modifier = Modifier.fillMaxWidth()) {

@@ -30,7 +30,8 @@ object AppMotion {
                 1.0f
             )
             scale > 0f
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            com.example.util.AppErrorReporter.report("AppMotion.areAnimationsEnabled", t, com.example.util.AppErrorSeverity.WARNING, showBanner = false)
             true
         }
     }

@@ -30,6 +30,7 @@ import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
@@ -41,8 +42,10 @@ import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.SignalCellularAlt
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.WarningAmber
+import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -95,6 +98,7 @@ import com.example.ui.theme.Raised
 import com.example.ui.theme.Surface
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import com.example.util.NetworkStatus
 
 @Composable
 fun QueueScreen(
@@ -105,6 +109,7 @@ fun QueueScreen(
     val queueSettings by viewModel.queueSettings.collectAsState()
     val showRunSettings by viewModel.isRunSettingsSheetOpen.collectAsState()
     val deviceVideos by viewModel.deviceVideos.collectAsState()
+    val networkStatus by viewModel.networkStatus.collectAsState()
 
     var confirmCancelJob by remember { mutableStateOf<QueuedJob?>(null) }
     var renameTargetJob by remember { mutableStateOf<QueuedJob?>(null) }
@@ -155,16 +160,28 @@ fun QueueScreen(
                             fontWeight = FontWeight.Bold,
                             color = TextPrimary
                         )
+                        val (netIcon, netTint) = when (networkStatus) {
+                            NetworkStatus.ONLINE_CELLULAR -> Icons.Default.SignalCellularAlt to Accent
+                            NetworkStatus.ONLINE_WIFI -> Icons.Default.Wifi to Accent
+                            NetworkStatus.ONLINE_OTHER -> Icons.Default.Cloud to Accent
+                            NetworkStatus.OFFLINE -> Icons.Default.CloudOff to Amber
+                        }
                         Row(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(Raised)
-                                .padding(horizontal = 8.dp, vertical = 2.dp),
+                                .padding(horizontal = 8.dp, vertical = 2.dp)
+                                .testTag("queue_network_status_pill"),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            Icon(Icons.Default.CloudOff, contentDescription = null, tint = Accent, modifier = Modifier.size(12.dp))
-                            Text("Works offline", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Accent)
+                            Icon(
+                                netIcon,
+                                contentDescription = "Network status: ${networkStatus.label}",
+                                tint = netTint,
+                                modifier = Modifier.size(12.dp)
+                            )
+                            Text(networkStatus.label, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = netTint)
                         }
                     }
                     Text(
@@ -679,18 +696,20 @@ private fun QueueJobCard(
                 }
             }
         } else if (!queuedJob.error.isNullOrBlank()) {
+            val isFailed = queuedJob.status == QueueJobStatus.FAILED
+            val bannerTint = if (isFailed) ErrorRed else Amber
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(10.dp))
-                    .background(Amber.copy(alpha = 0.14f))
+                    .background(bannerTint.copy(alpha = 0.14f))
                     .padding(horizontal = 10.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Icon(Icons.Default.WarningAmber, contentDescription = null, tint = Amber, modifier = Modifier.size(15.dp))
+                Icon(Icons.Default.WarningAmber, contentDescription = null, tint = bannerTint, modifier = Modifier.size(15.dp))
                 Text(
-                    text = queuedJob.error,
+                    text = if (isFailed) "FAILED: ${queuedJob.error}" else queuedJob.error,
                     fontSize = 12.sp,
                     color = TextPrimary
                 )
@@ -792,7 +811,7 @@ private fun QueueJobCard(
                     )
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        text = if (queuedJob.status == QueueJobStatus.READY_TO_REVIEW) "Open Studio" else "Open Review",
+                        text = if (queuedJob.status == QueueJobStatus.READY_TO_REVIEW) "Edit and export" else "View result",
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold
                     )

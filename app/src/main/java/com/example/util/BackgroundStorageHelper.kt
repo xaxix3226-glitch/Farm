@@ -78,7 +78,7 @@ object BackgroundStorageHelper {
                 wasDownscaled = wasDownscaled
             )
         } catch (e: Exception) {
-            e.printStackTrace()
+            AppErrorReporter.report("BackgroundStorageHelper.saveBackgroundImage", e, AppErrorSeverity.ERROR, showBanner = true)
             null
         }
     }
@@ -94,14 +94,17 @@ object BackgroundStorageHelper {
             } else {
                 try {
                     context.contentResolver.openInputStream(uri)?.use { true } ?: false
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    AppErrorReporter.report("BackgroundStorageHelper.resolveBackground", e, AppErrorSeverity.WARNING, showBanner = false)
                     false
                 }
             }
             if (exists) {
                 bg to null
             } else {
-                Background.Blur(0.6f) to "Background image not found; falling back to Blur"
+                val msg = "Background image not found; falling back to Blur"
+                AppErrorReporter.reportNotice("BackgroundStorageHelper.resolveBackground", msg)
+                Background.Blur(0.6f) to msg
             }
         } else {
             bg to null

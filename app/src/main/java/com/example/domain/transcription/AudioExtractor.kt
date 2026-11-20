@@ -5,6 +5,7 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -33,7 +34,8 @@ object AudioExtractor {
         sourceUriString: String,
         startMs: Long,
         endMs: Long,
-        onProgress: (Float) -> Unit = {}
+        onProgress: (Float) -> Unit = {},
+        throwOnFailure: Boolean = false
     ): FloatArray = withContext(Dispatchers.IO) {
         val durationMs = (endMs - startMs).coerceAtLeast(100L)
         val startUs = startMs * 1000L
@@ -63,6 +65,9 @@ object AudioExtractor {
             }
 
             if (audioTrackIndex == -1 || inputFormat == null) {
+                if (throwOnFailure) {
+                    throw IllegalStateException("No audio track found in the selected video.")
+                }
                 val sampleCount = ((durationMs * TARGET_SAMPLE_RATE) / 1000).toInt()
                 return@withContext FloatArray(sampleCount)
             }
@@ -171,7 +176,9 @@ object AudioExtractor {
                 try {
                     decoder.stop()
                     decoder.release()
-                } catch (ignored: Exception) {}
+                } catch (e: Exception) {
+                    com.example.util.AppErrorReporter.report("AudioExtractor.releaseDecoder", e, com.example.util.AppErrorSeverity.WARNING, showBanner = false)
+                }
             }
 
             return@withContext if (outputCount == outputSamples.size) {
@@ -179,16 +186,29 @@ object AudioExtractor {
             } else {
                 outputSamples.copyOf(outputCount)
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (oom: OutOfMemoryError) {
+            com.example.util.AppErrorReporter.report("AudioExtractor.extractClipAudioPcm", oom, com.example.util.AppErrorSeverity.ERROR, showBanner = false)
+            if (throwOnFailure) {
+                throw IllegalStateException("Not enough memory to decode audio for this clip.", oom)
+            }
             val sampleCount = ((durationMs * TARGET_SAMPLE_RATE) / 1000).toInt()
             return@withContext FloatArray(sampleCount)
         } catch (e: Exception) {
+            com.example.util.AppErrorReporter.report("AudioExtractor.extractClipAudioPcm", e, com.example.util.AppErrorSeverity.WARNING, showBanner = false)
+            if (throwOnFailure) {
+                if (e is IllegalStateException) throw e
+                throw IllegalStateException("Unable to read audio track: ${e.localizedMessage ?: "Unsupported or missing media"}", e)
+            }
             val sampleCount = ((durationMs * TARGET_SAMPLE_RATE) / 1000).toInt()
             return@withContext FloatArray(sampleCount)
         } finally {
             try {
                 extractor.release()
-            } catch (ignored: Exception) {}
+            } catch (e: Exception) {
+                com.example.util.AppErrorReporter.report("AudioExtractor.releaseExtractor", e, com.example.util.AppErrorSeverity.WARNING, showBanner = false)
+            }
         }
     }
 }

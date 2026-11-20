@@ -19,6 +19,8 @@ import androidx.media3.transformer.ExportResult as TransformerExportResult
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
 import com.example.ui.components.ClipRangeMath
+import com.example.util.AppErrorReporter
+import com.example.util.AppErrorSeverity
 import com.example.util.TimeUtil
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -100,6 +102,10 @@ class TrimmedClipExporter(private val context: Context) {
                 tempFile.delete()
                 galleryUri
             } else {
+                AppErrorReporter.reportNotice(
+                    "TrimmedClipExporter.galleryFallback",
+                    "Could not save trimmed clip to Movies/Clip Farm; saved to app cache"
+                )
                 Uri.fromFile(tempFile)
             }
 
@@ -114,6 +120,7 @@ class TrimmedClipExporter(private val context: Context) {
             if (tempFile.exists()) tempFile.delete()
             throw ce
         } catch (t: Throwable) {
+            AppErrorReporter.report("TrimmedClipExporter.exportTrimmedSegment", t, AppErrorSeverity.ERROR, showBanner = true)
             if (tempFile.exists()) tempFile.delete()
             TrimExportState.Error(t.message?.takeIf { it.isNotBlank() } ?: "Trim export failed.")
         }
@@ -162,7 +169,10 @@ class TrimmedClipExporter(private val context: Context) {
                     poller?.let { mainHandler.removeCallbacks(it) }
                     try {
                         transformer.cancel()
-                    } catch (_: Throwable) {}
+                    } catch (t: Throwable) {
+                        if (t is CancellationException) throw t
+                        AppErrorReporter.report("TrimmedClipExporter.cancelOnCoroutines", t, AppErrorSeverity.WARNING, showBanner = false)
+                    }
                 }
 
                 val progressHolder = ProgressHolder()
@@ -174,7 +184,9 @@ class TrimmedClipExporter(private val context: Context) {
                             if (progressState == Transformer.PROGRESS_STATE_AVAILABLE) {
                                 onProgress(progressHolder.progress.coerceIn(0, 99))
                             }
-                        } catch (_: Throwable) {}
+                        } catch (t: Throwable) {
+                            AppErrorReporter.report("TrimmedClipExporter.getProgress", t, AppErrorSeverity.WARNING, showBanner = false)
+                        }
                         if (cont.isActive) {
                             mainHandler.postDelayed(this, 160L)
                         }
@@ -186,7 +198,9 @@ class TrimmedClipExporter(private val context: Context) {
         } catch (ce: CancellationException) {
             try {
                 transformerRef?.cancel()
-            } catch (_: Throwable) {}
+            } catch (t: Throwable) {
+                AppErrorReporter.report("TrimmedClipExporter.cancelOnException", t, AppErrorSeverity.WARNING, showBanner = false)
+            }
             throw ce
         }
     }
@@ -209,7 +223,8 @@ class TrimmedClipExporter(private val context: Context) {
 
         val itemUri = try {
             context.contentResolver.insert(collectionUri, contentValues)
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            AppErrorReporter.report("TrimmedClipExporter.insertMediaStore", t, AppErrorSeverity.WARNING, showBanner = false)
             null
         } ?: return null
 
@@ -226,10 +241,13 @@ class TrimmedClipExporter(private val context: Context) {
                 context.contentResolver.update(itemUri, contentValues, null, null)
             }
             itemUri
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            AppErrorReporter.report("TrimmedClipExporter.writeMediaStore", t, AppErrorSeverity.WARNING, showBanner = false)
             try {
                 context.contentResolver.delete(itemUri, null, null)
-            } catch (_: Throwable) {}
+            } catch (delErr: Throwable) {
+                AppErrorReporter.report("TrimmedClipExporter.cleanupMediaStore", delErr, AppErrorSeverity.WARNING, showBanner = false)
+            }
             null
         }
     }

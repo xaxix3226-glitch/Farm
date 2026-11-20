@@ -78,6 +78,7 @@ object JobDependencyMap {
             append(sourceUri)
             append('|').append(clip.startMs)
             append('|').append(clip.endMs)
+            append('|').append(settings.captionSettings.mode)
             append('|').append(settings.captionSettings.quality)
             append('|').append(settings.customWords.trim())
         }
@@ -96,6 +97,7 @@ object JobDependencyMap {
             append(activeWords)
             append('|').append(settings.zoomSettings.mode)
             append('|').append(settings.zoomSettings.intensity)
+            append('|').append(settings.zoomSettings.strength)
             append('|').append(settings.zoomSettings.textCardsEnabled)
             append('|').append(settings.zoomSettings.textCardsPace)
         }
@@ -543,9 +545,13 @@ object JobDependencyMap {
                 if (!s.captionSettings.enabled) {
                     "Off"
                 } else {
-                    val qual = s.captionSettings.quality.replaceFirstChar { it.uppercase() }
+                    val modeTag = if (s.captionSettings.mode == com.example.domain.model.TranscriptionMode.ONLINE_CLOUD) {
+                        "Online"
+                    } else {
+                        s.captionSettings.quality.replaceFirstChar { it.uppercase() }
+                    }
                     val tpl = BuiltInTemplates.getById(s.captionSettings.templateId).name
-                    "On • $qual • $tpl"
+                    "On • $modeTag • $tpl"
                 }
             }
             JobStepType.LAYOUT -> {
@@ -692,7 +698,8 @@ object SourceProbeHelper {
                 }
                 else -> File(uriString).exists()
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            com.example.util.AppErrorReporter.report("SourceProbeHelper.isSourceReadable", t, com.example.util.AppErrorSeverity.WARNING, showBanner = false)
             false
         }
     }

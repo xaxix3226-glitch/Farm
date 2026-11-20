@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.opengl.GLES20
 import android.opengl.GLUtils
+import android.util.Log
 import androidx.annotation.OptIn
 import androidx.media3.common.util.GlProgram
 import androidx.media3.common.util.Size
@@ -23,11 +24,10 @@ import com.example.domain.model.SharpeningMode
 import com.example.domain.model.ZoomMoment
 import com.example.domain.model.ZoomState
 import com.example.domain.zoom.ZoomMath
+import com.example.util.AppErrorReporter
+import com.example.util.AppErrorSeverity
 import com.example.util.LayerType
 import com.example.util.layoutRects
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
-import java.nio.FloatBuffer
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -41,7 +41,11 @@ class LayoutGlEffect(
     private val scalerQuality: ScalerQuality = ScalerQuality.HIGH,
     private val sharpeningMode: SharpeningMode = SharpeningMode.AUTO,
     private val sharpeningCustomPct: Float = 100f,
-    private val onFallback: ((String) -> Unit)? = null
+    private val onFallback: ((String) -> Unit)? = null,
+    private val onInputConfigured: ((Int, Int) -> Unit)? = null,
+    private val diagnostics: ExportDiagnostics = ExportDiagnostics(),
+    private val bypassSoftCap: Boolean = false,
+    private val clipStartOffsetMs: Long = 0L
 ) : GlEffect {
 
     override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram {
@@ -57,9 +61,15 @@ class LayoutGlEffect(
                 scalerQuality = scalerQuality,
                 sharpeningMode = sharpeningMode,
                 sharpeningCustomPct = sharpeningCustomPct,
-                onFallback = onFallback
+                onFallback = onFallback,
+                onInputConfigured = onInputConfigured,
+                diagnostics = diagnostics,
+                bypassSoftCap = bypassSoftCap,
+                clipStartOffsetMs = clipStartOffsetMs
             )
         } catch (e: Throwable) {
+            Log.e("LayoutGlEffect", "LayoutShaderProgram init failed: ${e.message}", e)
+            AppErrorReporter.report("LayoutGlEffect.toGlShaderProgram", e, AppErrorSeverity.WARNING, showBanner = false)
             onFallback?.invoke("Fit background error; falling back to Fill")
             LayoutShaderProgram(
                 context = context,
@@ -72,7 +82,11 @@ class LayoutGlEffect(
                 scalerQuality = scalerQuality,
                 sharpeningMode = sharpeningMode,
                 sharpeningCustomPct = sharpeningCustomPct,
-                onFallback = null
+                onFallback = null,
+                onInputConfigured = onInputConfigured,
+                diagnostics = diagnostics,
+                bypassSoftCap = bypassSoftCap,
+                clipStartOffsetMs = clipStartOffsetMs
             )
         }
     }
@@ -90,30 +104,33 @@ private class LayoutShaderProgram(
     private val scalerQuality: ScalerQuality,
     private val sharpeningMode: SharpeningMode,
     private val sharpeningCustomPct: Float,
-    private val onFallback: ((String) -> Unit)?
+    private val onFallback: ((String) -> Unit)?,
+    private val onInputConfigured: ((Int, Int) -> Unit)?,
+    private val diagnostics: ExportDiagnostics,
+    private val bypassSoftCap: Boolean,
+    private val clipStartOffsetMs: Long
 ) : SingleFrameGlShaderProgram(useHdr) {
 
     private val glProgram: GlProgram
     private var inputW: Int = 1920
     private var inputH: Int = 1080
     private var bgImageTextureId: Int = 0
+    private var dummyTextureId: Int = 0
     private var lastBgImageUri: String? = null
 
-    private val vertexBuffer: FloatBuffer = ByteBuffer.allocateDirect(4 * 2 * 4)
-        .order(ByteOrder.nativeOrder())
-        .asFloatBuffer()
-        .apply {
-            put(floatArrayOf(-1.0f, -1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f))
-            position(0)
-        }
+    private val vertexCoords4d = floatArrayOf(
+        -1.0f, -1.0f, 0.0f, 1.0f,
+         1.0f, -1.0f, 0.0f, 1.0f,
+        -1.0f,  1.0f, 0.0f, 1.0f,
+         1.0f,  1.0f, 0.0f, 1.0f
+    )
 
-    private val texCoordBuffer: FloatBuffer = ByteBuffer.allocateDirect(4 * 2 * 4)
-        .order(ByteOrder.nativeOrder())
-        .asFloatBuffer()
-        .apply {
-            put(floatArrayOf(0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f))
-            position(0)
-        }
+    private val texCoords4d = floatArrayOf(
+        0.0f, 0.0f, 0.0f, 1.0f,
+        1.0f, 0.0f, 0.0f, 1.0f,
+        0.0f, 1.0f, 0.0f, 1.0f,
+        1.0f, 1.0f, 0.0f, 1.0f
+    )
 
     init {
         val vertexShader = """
@@ -317,6 +334,7 @@ private class LayoutShaderProgram(
     override fun configure(inputWidth: Int, inputHeight: Int): Size {
         this.inputW = inputWidth.coerceAtLeast(1)
         this.inputH = inputHeight.coerceAtLeast(1)
+        onInputConfigured?.invoke(this.inputW, this.inputH)
         return Size(outputWidth, outputHeight)
     }
 
@@ -324,6 +342,8 @@ private class LayoutShaderProgram(
         try {
             renderLayout(inputTexId, presentationTimeUs)
         } catch (e: Throwable) {
+            Log.e("LayoutGlEffect", "renderLayout failed: ${e.message}", e)
+            AppErrorReporter.report("LayoutGlEffect.drawFrame", e, AppErrorSeverity.WARNING, showBanner = false)
             onFallback?.invoke("Fit background render error; falling back to Fill")
             layout = Layout.Fill()
             renderLayout(inputTexId, presentationTimeUs)
@@ -333,29 +353,30 @@ private class LayoutShaderProgram(
     private fun renderLayout(inputTexId: Int, presentationTimeUs: Long) {
         glProgram.use()
 
-        val timeMs = presentationTimeUs / 1000L
-        val zoom = if (!zoomMoments.isNullOrEmpty() && layout !is Layout.Split) {
+        val timeMs = ((presentationTimeUs / 1000L) - clipStartOffsetMs).coerceAtLeast(0L)
+        val rawZoom = if (!zoomMoments.isNullOrEmpty() && layout !is Layout.Split) {
             ZoomMath.zoomStateAt(zoomMoments, timeMs)
         } else {
             ZoomState(1.0f, 0.5f, 0.5f)
         }
+        val rawSoftCap = SharpnessMeter.softZoomCapScale(layout, inputW, inputH, outputWidth, outputHeight)
+        val effectiveSoftCap = if (bypassSoftCap) 4.0f else maxOf(1.12f, rawSoftCap)
+        val cappedScale = rawZoom.scale.coerceIn(1.0f, effectiveSoftCap)
+        val (safeFocusX, safeFocusY) = ZoomMath.clampFocus(rawZoom.focusX, rawZoom.focusY, cappedScale)
+        val zoom = ZoomState(scale = cappedScale, focusX = safeFocusX, focusY = safeFocusY)
 
-        val aFramePosition = glProgram.getAttributeArrayLocationAndEnable("aFramePosition")
-        val aTexCoords = glProgram.getAttributeArrayLocationAndEnable("aTexCoords")
-
-        vertexBuffer.position(0)
-        GLES20.glVertexAttribPointer(aFramePosition, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
-
-        texCoordBuffer.position(0)
-        GLES20.glVertexAttribPointer(aTexCoords, 2, GLES20.GL_FLOAT, false, 0, texCoordBuffer)
+        glProgram.setBufferAttribute("aFramePosition", vertexCoords4d, 4)
+        glProgram.setBufferAttribute("aTexCoords", texCoords4d, 4)
 
         glProgram.setSamplerTexIdUniform("uTexture", inputTexId, /* texUnitIndex = */ 0)
 
-        // Enforce linear filtering without mipmap minification when upscaling
+        // Enforce linear filtering and edge clamping without mipmap minification when upscaling
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, inputTexId)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
 
         val calc = layoutRects(
             layout = layout,
@@ -389,8 +410,18 @@ private class LayoutShaderProgram(
         glProgram.setIntUniform("uScalerQuality", if (isHighQuality) 1 else 0)
         glProgram.setFloatUniform("uSharpenStrength", sharpenStrength)
 
+        var diagLayoutType = "Fill"
+        var diagLayoutMode = "Fill"
+        var diagUMode = 0
+        var diagUSrcRect: FloatArray? = null
+        var diagUFgDstRect: FloatArray? = null
+        var diagUBgSrcRect: FloatArray? = null
+
         when (val l = layout) {
             is Layout.Fill -> {
+                diagLayoutType = "Fill"
+                diagLayoutMode = "Fill"
+                diagUMode = 0
                 glProgram.setIntUniform("uMode", 0)
                 glProgram.setFloatUniform("uCornerRadius", 0f)
                 val fg = calc.layers.firstOrNull { it.type == LayerType.FOREGROUND }
@@ -404,10 +435,9 @@ private class LayoutShaderProgram(
                         ),
                         zoom
                     )
-                    glProgram.setFloatsUniform(
-                        "uSrcRect",
-                        floatArrayOf(composed.left, composed.top, composed.right, composed.bottom)
-                    )
+                    val srcArr = floatArrayOf(composed.left, composed.top, composed.right, composed.bottom)
+                    diagUSrcRect = srcArr
+                    glProgram.setFloatsUniform("uSrcRect", srcArr)
                 }
             }
 
@@ -419,20 +449,27 @@ private class LayoutShaderProgram(
                     is Background.Gradient -> 4
                     is Background.Image -> 5
                 }
+                diagLayoutType = "Fit"
+                diagLayoutMode = when (bg) {
+                    is Background.Color -> "Fit (Solid)"
+                    is Background.Blur -> "Fit (Blur)"
+                    is Background.Gradient -> "Fit (Gradient)"
+                    is Background.Image -> "Fit (Image)"
+                }
+                diagUMode = modeInt
                 glProgram.setIntUniform("uMode", modeInt)
 
                 val fg = calc.layers.firstOrNull { it.type == LayerType.FOREGROUND }
                 if (fg != null) {
                     glProgram.setFloatUniform("uCornerRadius", fg.cornerRadiusPx)
-                    glProgram.setFloatsUniform(
-                        "uFgDstRect",
-                        floatArrayOf(
-                            fg.dstLeft / dstWFloat,
-                            fg.dstTop / dstHFloat,
-                            fg.dstRight / dstWFloat,
-                            fg.dstBottom / dstHFloat
-                        )
+                    val fgDstArr = floatArrayOf(
+                        fg.dstLeft / dstWFloat,
+                        fg.dstTop / dstHFloat,
+                        fg.dstRight / dstWFloat,
+                        fg.dstBottom / dstHFloat
                     )
+                    diagUFgDstRect = fgDstArr
+                    glProgram.setFloatsUniform("uFgDstRect", fgDstArr)
                     val composed = SharpnessMeter.composeNormalizedSourceRect(
                         NormRect(
                             left = fg.srcLeft / srcWFloat,
@@ -442,10 +479,9 @@ private class LayoutShaderProgram(
                         ),
                         zoom
                     )
-                    glProgram.setFloatsUniform(
-                        "uSrcRect",
-                        floatArrayOf(composed.left, composed.top, composed.right, composed.bottom)
-                    )
+                    val srcArr = floatArrayOf(composed.left, composed.top, composed.right, composed.bottom)
+                    diagUSrcRect = srcArr
+                    glProgram.setFloatsUniform("uSrcRect", srcArr)
                 } else {
                     glProgram.setFloatUniform("uCornerRadius", 0f)
                 }
@@ -461,19 +497,18 @@ private class LayoutShaderProgram(
                     }
                     is Background.Blur -> {
                         val bgLayer = calc.layers.firstOrNull { it.type == LayerType.BACKGROUND_BLUR }
-                        if (bgLayer != null) {
-                            glProgram.setFloatsUniform(
-                                "uBgSrcRect",
-                                floatArrayOf(
-                                    bgLayer.srcLeft / srcWFloat,
-                                    bgLayer.srcTop / srcHFloat,
-                                    bgLayer.srcRight / srcWFloat,
-                                    bgLayer.srcBottom / srcHFloat
-                                )
+                        val bgSrcArr = if (bgLayer != null) {
+                            floatArrayOf(
+                                bgLayer.srcLeft / srcWFloat,
+                                bgLayer.srcTop / srcHFloat,
+                                bgLayer.srcRight / srcWFloat,
+                                bgLayer.srcBottom / srcHFloat
                             )
                         } else {
-                            glProgram.setFloatsUniform("uBgSrcRect", floatArrayOf(0f, 0f, 1f, 1f))
+                            floatArrayOf(0f, 0f, 1f, 1f)
                         }
+                        diagUBgSrcRect = bgSrcArr
+                        glProgram.setFloatsUniform("uBgSrcRect", bgSrcArr)
                         glProgram.setFloatUniform("uBlurStrength", bg.strength)
                     }
                     is Background.Gradient -> {
@@ -496,13 +531,15 @@ private class LayoutShaderProgram(
                     }
                     is Background.Image -> {
                         loadBgImageTexture(bg.uriString)
-                        glProgram.setSamplerTexIdUniform("uBgImageTexture", bgImageTextureId, 1)
                         glProgram.setFloatUniform("uBlurStrength", bg.blur)
                     }
                 }
             }
 
             is Layout.Split -> {
+                diagLayoutType = "Split"
+                diagLayoutMode = "Split"
+                diagUMode = 3
                 glProgram.setIntUniform("uMode", 3)
                 val layerA = calc.layers.firstOrNull { it.type == LayerType.SPLIT_A }
                 val layerB = calc.layers.firstOrNull { it.type == LayerType.SPLIT_B }
@@ -572,6 +609,36 @@ private class LayoutShaderProgram(
             }
         }
 
+        // GlProgram.bindAttributesAndUniforms() validates every active sampler2D uniform in fragment shader;
+        // bind a 1x1 transparent dummy texture on unit 1 when not using a real background image.
+        val resolvedBgTexId = if (diagUMode == 5 && bgImageTextureId != 0) bgImageTextureId else ensureDummyTexture()
+        glProgram.setSamplerTexIdUniform("uBgImageTexture", resolvedBgTexId, /* texUnitIndex = */ 1)
+
+        val frameIndex = diagnostics.nextFrameIndex()
+        if (frameIndex == 0L || frameIndex % 60L == 0L) {
+            val sample = diagnostics.recordFrame(
+                frameIndex = frameIndex,
+                inputW = inputW,
+                inputH = inputH,
+                outputW = outputWidth,
+                outputH = outputHeight,
+                layoutType = diagLayoutType,
+                layoutMode = diagLayoutMode,
+                uMode = diagUMode,
+                uSrcRect = diagUSrcRect,
+                uFgDstRect = diagUFgDstRect,
+                uBgSrcRect = diagUBgSrcRect,
+                zoomScale = zoom.scale,
+                zoomFocusX = zoom.focusX,
+                zoomFocusY = zoom.focusY,
+                sharpenStrength = sharpenStrength,
+                scalerQuality = scalerQuality.label,
+                presentationTimeUs = presentationTimeUs
+            )
+            Log.i("LayoutGlEffect", ExportDiagnostics.formatSampleLog(sample))
+        }
+
+        glProgram.bindAttributesAndUniforms()
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
     }
 
@@ -610,9 +677,49 @@ private class LayoutShaderProgram(
                 bitmap.recycle()
             }
         } catch (e: Exception) {
-            e.printStackTrace()
+            Log.e("LayoutGlEffect", "Failed to load background image: ${e.message}", e)
+            AppErrorReporter.report("LayoutGlEffect.loadBgImageTexture", e, AppErrorSeverity.WARNING, showBanner = false)
             onFallback?.invoke("Failed to load background image; falling back to Blur")
         }
+    }
+
+    private fun ensureDummyTexture(): Int {
+        if (dummyTextureId != 0) return dummyTextureId
+        val textures = IntArray(1)
+        GLES20.glGenTextures(1, textures, 0)
+        val texId = textures[0]
+        if (texId != 0) {
+            val pixel = java.nio.ByteBuffer.allocateDirect(4)
+                .order(java.nio.ByteOrder.nativeOrder())
+                .apply {
+                    put(0.toByte())
+                    put(0.toByte())
+                    put(0.toByte())
+                    put(0.toByte())
+                    flip()
+                }
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texId)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glTexImage2D(
+                GLES20.GL_TEXTURE_2D,
+                0,
+                GLES20.GL_RGBA,
+                1,
+                1,
+                0,
+                GLES20.GL_RGBA,
+                GLES20.GL_UNSIGNED_BYTE,
+                pixel
+            )
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            dummyTextureId = texId
+        }
+        return dummyTextureId
     }
 
     override fun release() {
@@ -623,6 +730,12 @@ private class LayoutShaderProgram(
                 GLES20.glDeleteTextures(1, intArrayOf(bgImageTextureId), 0)
                 bgImageTextureId = 0
             }
-        } catch (_: Exception) {}
+            if (dummyTextureId != 0) {
+                GLES20.glDeleteTextures(1, intArrayOf(dummyTextureId), 0)
+                dummyTextureId = 0
+            }
+        } catch (e: Exception) {
+            AppErrorReporter.report("LayoutGlEffect.release", e, AppErrorSeverity.WARNING, showBanner = false)
+        }
     }
 }

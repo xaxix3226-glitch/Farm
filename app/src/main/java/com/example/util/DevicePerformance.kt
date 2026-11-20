@@ -20,8 +20,8 @@ data class ScalerResolution(
  */
 object DevicePerformance {
 
-    private const val LOW_RAM_THRESHOLD_BYTES = 3L * 1024L * 1024L * 1024L // 3.0 GB
-    private const val MID_RAM_THRESHOLD_BYTES = 4L * 1024L * 1024L * 1024L // 4.0 GB
+    // 2.5 GB = 2.5 * 1024^3 bytes
+    private const val LOW_RAM_THRESHOLD_BYTES = 2_684_354_560L
 
     fun isWeakDevice(context: Context): Boolean {
         return try {
@@ -31,10 +31,9 @@ object DevicePerformance {
             val memInfo = ActivityManager.MemoryInfo()
             am.getMemoryInfo(memInfo)
             val totalRam = memInfo.totalMem
-            val cores = Runtime.getRuntime().availableProcessors()
-            totalRam in 1L until LOW_RAM_THRESHOLD_BYTES ||
-                (totalRam in 1L until MID_RAM_THRESHOLD_BYTES && cores <= 4)
-        } catch (_: Throwable) {
+            totalRam in 1L until LOW_RAM_THRESHOLD_BYTES
+        } catch (t: Throwable) {
+            AppErrorReporter.report("DevicePerformance.isWeakDevice", t, AppErrorSeverity.WARNING, showBanner = false)
             false
         }
     }
@@ -62,6 +61,27 @@ object DevicePerformance {
         }
     }
 
+    fun resolveVideoEncoderName(mimeType: String): String? {
+        return try {
+            val codecList = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+            val matching = codecList.codecInfos.filter { info ->
+                info.isEncoder && info.supportedTypes.any { it.equals(mimeType, ignoreCase = true) }
+            }
+            val hardwarePreferred = matching.firstOrNull { info ->
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    info.isHardwareAccelerated
+                } else {
+                    val lower = info.name.lowercase()
+                    !lower.startsWith("omx.google.") && !lower.startsWith("c2.android.")
+                }
+            }
+            (hardwarePreferred ?: matching.firstOrNull())?.name
+        } catch (t: Throwable) {
+            AppErrorReporter.report("DevicePerformance.resolveVideoEncoderName", t, AppErrorSeverity.WARNING, showBanner = false)
+            null
+        }
+    }
+
     fun isHardwareHevcEncoderAvailable(): Boolean {
         return try {
             val codecList = MediaCodecList(MediaCodecList.REGULAR_CODECS)
@@ -77,7 +97,8 @@ object DevicePerformance {
                     !name.startsWith("omx.google.") && !name.startsWith("c2.android.")
                 }
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            AppErrorReporter.report("DevicePerformance.isHardwareHevcEncoderAvailable", t, AppErrorSeverity.WARNING, showBanner = false)
             false
         }
     }
@@ -96,7 +117,8 @@ object DevicePerformance {
                     it.profile == MediaCodecInfo.CodecProfileLevel.AVCProfileHigh
                 }
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            AppErrorReporter.report("DevicePerformance.isH264HighProfileSupported", t, AppErrorSeverity.WARNING, showBanner = false)
             false
         }
     }

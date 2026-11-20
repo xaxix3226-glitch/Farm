@@ -71,7 +71,13 @@ object ZoomMath {
         for (moment in sorted) {
             // Push forward if overlapping with previous moment
             val safeStartMs = if (moment.startMs < prevEndMs) prevEndMs else moment.startMs
-            val fromScale = currentScale
+            val isZoomOutType = moment.type == com.example.domain.model.ZoomType.ZOOM_OUT ||
+                moment.type == com.example.domain.model.ZoomType.PULL_BACK
+            val fromScale = if (isZoomOutType && currentScale <= 1.01f && moment.fromScale > 1.01f) {
+                moment.fromScale.coerceAtLeast(1.12f)
+            } else {
+                currentScale
+            }
             val toScale = moment.toScale
 
             // End scale of this moment: if returnToStart, returns back to fromScale; otherwise stays at toScale

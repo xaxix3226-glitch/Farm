@@ -8,6 +8,8 @@ import android.graphics.Typeface
 import com.example.domain.model.HookTitle
 import com.example.domain.model.HookTitleDuration
 import com.example.domain.model.HookTitleStyle
+import com.example.util.AppErrorReporter
+import com.example.util.AppErrorSeverity
 import com.example.util.FontRepository
 
 /**
@@ -77,7 +79,8 @@ object HookTitleRenderer {
 
         val typeface = try {
             FontRepository.resolve(context, "inter_bold")
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            AppErrorReporter.report("HookTitleRenderer.resolveFont", t, AppErrorSeverity.WARNING, showBanner = false)
             Typeface.DEFAULT_BOLD
         }
         val is916 = frameH >= frameW

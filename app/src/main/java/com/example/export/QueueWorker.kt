@@ -28,6 +28,8 @@ import com.example.domain.model.QueuedJob
 import com.example.domain.model.computeClipSettingsHash
 import com.example.domain.transcription.WhisperModelManager
 import com.example.domain.transcription.WhisperProvider
+import com.example.util.AppErrorReporter
+import com.example.util.AppErrorSeverity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.encodeToString
@@ -54,8 +56,10 @@ class QueueWorker(
 
         val whisperModelManager = WhisperModelManager(applicationContext)
         val whisperProvider = WhisperProvider(applicationContext, whisperModelManager)
+        val networkMonitor = com.example.util.NetworkMonitor(applicationContext)
+        val cloudTranscriptionProvider = com.example.domain.transcription.CloudTranscriptionProvider(applicationContext, networkMonitor)
         val thumbnailRepo = ThumbnailRepository(applicationContext)
-        val renderEngine = ClipRenderEngine(applicationContext, whisperProvider, thumbnailRepo)
+        val renderEngine = ClipRenderEngine(applicationContext, whisperProvider, thumbnailRepo, cloudTranscriptionProvider)
 
         return try {
             ClipExportService.globalRenderMutex.withLock {
@@ -185,7 +189,13 @@ class QueueWorker(
 
                                 // Keep existing MediaStore URIs so DONE re-renders update in-place without duplicates
                                 val existingUrisByLabel = preparedClip.outputs.associate { out ->
-                                    out.label to runCatching { android.net.Uri.parse(out.uriString) }.getOrNull()
+                                    val parsed = try {
+                                        android.net.Uri.parse(out.uriString)
+                                    } catch (e: Exception) {
+                                        AppErrorReporter.report("QueueWorker.parseOutputUri", e, AppErrorSeverity.WARNING, showBanner = false)
+                                        null
+                                    }
+                                    out.label to parsed
                                 }
 
                                 val outputs = renderEngine.renderClipOutputs(
@@ -193,6 +203,8 @@ class QueueWorker(
                                     sourceName = nextJob.name,
                                     clip = preparedClip,
                                     settings = nextJob.settings,
+                                    sourceWidth = nextJob.sourceWidth,
+                                    sourceHeight = nextJob.sourceHeight,
                                     sourceFrameRate = nextJob.sourceFrameRate,
                                     existingUrisByLabel = existingUrisByLabel,
                                     onProgress = { outputTitle, pct ->
@@ -209,7 +221,12 @@ class QueueWorker(
                                 )
                                 repo.recordMeasuredSpeed(clipDurationMs, System.currentTimeMillis() - renderStartMs, isRender = true)
 
-                                val snapshotJson = try { json.encodeToString(preparedClip) } catch (_: Exception) { null }
+                                val snapshotJson = try {
+                                    json.encodeToString(preparedClip)
+                                } catch (e: Exception) {
+                                    AppErrorReporter.report("QueueWorker.snapshotJson", e, AppErrorSeverity.WARNING, showBanner = false)
+                                    null
+                                }
                                 val doneClip = com.example.domain.job.JobDependencyMap.stampAllCompletedHashes(
                                     clip = preparedClip.copy(
                                         status = ClipStatus.DONE,
@@ -237,7 +254,7 @@ class QueueWorker(
                             throw ce
                         } catch (t: Throwable) {
                             // Skip failed clip with clear reason and CONTINUE the queue!
-                            t.printStackTrace()
+                            AppErrorReporter.report("QueueWorker.processClip", t, AppErrorSeverity.ERROR, showBanner = true)
                             repo.cleanPartialTempFiles()
                             val reason = t.message?.take(120) ?: "Clip failed"
                             val failedClip = workingClips[idx].copy(
@@ -306,7 +323,7 @@ class QueueWorker(
             repo.recoverInterruptedJobs(cleanMediaStore = false)
             Result.retry()
         } catch (t: Throwable) {
-            t.printStackTrace()
+            AppErrorReporter.report("QueueWorker.doWork", t, AppErrorSeverity.ERROR, showBanner = true)
             repo.cleanPartialTempFiles()
             repo.recoverInterruptedJobs(cleanMediaStore = false)
             Result.retry()
@@ -323,7 +340,9 @@ class QueueWorker(
             if (availMb < 150L) {
                 return "Low storage (${availMb} MB free). Free space to continue."
             }
-        } catch (_: Throwable) {}
+        } catch (t: Throwable) {
+            AppErrorReporter.report("QueueWorker.checkEnvironmentHealth.storage", t, AppErrorSeverity.WARNING, showBanner = false)
+        }
 
         // 2. Battery check (< 10% and not charging -> pause)
         try {
@@ -339,7 +358,9 @@ class QueueWorker(
                     }
                 }
             }
-        } catch (_: Throwable) {}
+        } catch (t: Throwable) {
+            AppErrorReporter.report("QueueWorker.checkEnvironmentHealth.battery", t, AppErrorSeverity.WARNING, showBanner = false)
+        }
 
         // 3. Thermal check (API 29+)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -349,7 +370,9 @@ class QueueWorker(
                 if (status >= PowerManager.THERMAL_STATUS_SEVERE) {
                     return "Device is warm. Queue paused briefly to cool down."
                 }
-            } catch (_: Throwable) {}
+            } catch (t: Throwable) {
+                AppErrorReporter.report("QueueWorker.checkEnvironmentHealth.thermal", t, AppErrorSeverity.WARNING, showBanner = false)
+            }
         }
         return null
     }
@@ -422,7 +445,9 @@ class QueueWorker(
                 .build()
             val nm = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
             nm?.notify((System.currentTimeMillis() % 10_000).toInt() + 3000, notification)
-        } catch (_: Throwable) {}
+        } catch (t: Throwable) {
+            AppErrorReporter.report("QueueWorker.postAlertNotification", t, AppErrorSeverity.WARNING, showBanner = false)
+        }
     }
 
     private fun createNotificationChannel() {

@@ -83,8 +83,11 @@ import com.example.domain.model.Recipe
 import com.example.domain.model.VideoWindow
 import com.example.domain.model.Word
 import com.example.ui.MainViewModel
+import com.example.util.AppErrorReporter
+import com.example.util.AppErrorSeverity
 import com.example.ui.components.AspectRatioPreviewContainer
 import com.example.ui.components.AspectRatioSelector
+import com.example.ui.components.CaptionsStatusBanner
 import com.example.ui.components.DesignSystemSlider
 import com.example.ui.components.SharpnessBadge
 import com.example.ui.components.VideoPlayerView
@@ -110,6 +113,7 @@ fun LayoutScreen(
     val job by viewModel.currentJob.collectAsState()
     val isPlaying by viewModel.clipPlayer.isPlaying.collectAsState()
     val currentPositionMs by viewModel.clipPlayer.currentPositionMs.collectAsState()
+    val clipTranscriptionState by viewModel.clipTranscriptionState.collectAsState()
     val currentJob = job ?: return
 
     val settings = currentJob.settings
@@ -195,7 +199,14 @@ fun LayoutScreen(
                 imagePickerLauncher.launch(
                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                 )
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                AppErrorReporter.report(
+                    source = "LayoutScreen",
+                    throwable = e,
+                    userMessage = "Photo Picker unavailable for background image, using file browser: ${e.localizedMessage}",
+                    severity = AppErrorSeverity.WARNING,
+                    showBanner = false
+                )
                 imageDocumentLauncher.launch(arrayOf("image/*"))
             }
         } else {
@@ -220,6 +231,13 @@ fun LayoutScreen(
             verticalArrangement = Arrangement.SpaceBetween,
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
+            CaptionsStatusBanner(
+                state = clipTranscriptionState,
+                onRetry = { viewModel.retryCaptions() },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 2.dp)
+            )
             // TOP BAR: Apply to all clips switch + Safe zone toggle
             Row(
                 modifier = Modifier
@@ -445,26 +463,27 @@ fun LayoutScreen(
                     }
                 }
 
-                // 6. Captions sample on top of layout
-                if (settings.captionSettings.enabled) {
+                // 6. Real captions overlay on top of layout (only when real transcript words exist)
+                val realWords = remember(activeClip?.id, activeClip?.words) {
+                    activeClip?.words?.filter { !it.outsideClip }.orEmpty()
+                }
+                if (settings.captionSettings.enabled && realWords.isNotEmpty()) {
                     val template = remember(settings.captionSettings.templateId) {
                         BuiltInTemplates.getById(settings.captionSettings.templateId)
                     }
                     Canvas(modifier = Modifier.fillMaxSize()) {
-                        val sampleWords = listOf(
-                            Word("Short", 0L, 250L),
-                            Word("clips", 260L, 550L),
-                            Word("hit", 560L, 850L),
-                            Word("harder", 860L, 1200L)
-                        )
-                        val progressMs = currentPositionMs % 1500L
+                        val relTimeMs = if (activeClip != null) {
+                            (currentPositionMs - activeClip.startMs).coerceAtLeast(0L)
+                        } else {
+                            currentPositionMs
+                        }
                         CaptionRenderer.drawCaptions(
                             context = context,
                             canvas = drawContext.canvas.nativeCanvas,
-                            words = sampleWords,
+                            words = realWords,
                             template = template,
                             settings = settings.captionSettings,
-                            timeMs = progressMs,
+                            timeMs = relTimeMs,
                             frameW = size.width.toInt(),
                             frameH = size.height.toInt(),
                             overrides = settings.captionStyleOverrides
@@ -684,7 +703,14 @@ fun LayoutScreen(
                                     viewModel.updateActiveLayout(activeLayout.copy(background = g.copy(colorB = parsedLong)))
                                 }
                             }
-                        } catch (_: Exception) { }
+                        } catch (e: Exception) {
+                            AppErrorReporter.report(
+                                source = "LayoutScreen",
+                                throwable = e,
+                                userMessage = "Invalid hex color \"$colorPickerHexInput\": ${e.localizedMessage}",
+                                severity = AppErrorSeverity.WARNING
+                            )
+                        }
                         showColorPicker = false
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = OnAccent),
@@ -837,13 +863,21 @@ private fun FitLayoutControlsPanel(
         }
 
         // Height slider: 30% to 100% of frame height
-        DesignSystemSlider(
-            label = "Height",
-            value = window.heightPct,
-            onValueChange = { h -> onUpdate(fit.copy(window = window.copy(heightPct = h))) },
-            valueRange = 30f..100f,
-            valueText = "${window.heightPct.toInt()}%"
-        )
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            DesignSystemSlider(
+                label = "Height",
+                value = window.heightPct,
+                onValueChange = { h -> onUpdate(fit.copy(window = window.copy(heightPct = h))) },
+                valueRange = 30f..100f,
+                valueText = "${window.heightPct.toInt()}%"
+            )
+            Text(
+                text = "How tall the video is inside the frame",
+                fontSize = 11.sp,
+                color = TextSecondary,
+                modifier = Modifier.testTag("layout_height_explanation")
+            )
+        }
 
         // Position slider: 0..1 (top to bottom with Center snap at 0.5f)
         val posText = when {
@@ -851,25 +885,41 @@ private fun FitLayoutControlsPanel(
             window.positionY < 0.46f -> "Top"
             else -> "Bottom"
         }
-        DesignSystemSlider(
-            label = "Position",
-            value = window.positionY,
-            onValueChange = { p ->
-                val snapped = if (p in 0.47f..0.53f) 0.5f else p
-                onUpdate(fit.copy(window = window.copy(positionY = snapped)))
-            },
-            valueRange = 0.0f..1.0f,
-            valueText = posText
-        )
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            DesignSystemSlider(
+                label = "Position",
+                value = window.positionY,
+                onValueChange = { p ->
+                    val snapped = if (p in 0.47f..0.53f) 0.5f else p
+                    onUpdate(fit.copy(window = window.copy(positionY = snapped)))
+                },
+                valueRange = 0.0f..1.0f,
+                valueText = posText
+            )
+            Text(
+                text = "Move the video up or down",
+                fontSize = 11.sp,
+                color = TextSecondary,
+                modifier = Modifier.testTag("layout_position_explanation")
+            )
+        }
 
         // Corners slider: 0..32 dp
-        DesignSystemSlider(
-            label = "Corners",
-            value = window.cornerRadiusDp,
-            onValueChange = { c -> onUpdate(fit.copy(window = window.copy(cornerRadiusDp = c))) },
-            valueRange = 0f..32f,
-            valueText = "${window.cornerRadiusDp.toInt()} dp"
-        )
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            DesignSystemSlider(
+                label = "Corners",
+                value = window.cornerRadiusDp,
+                onValueChange = { c -> onUpdate(fit.copy(window = window.copy(cornerRadiusDp = c))) },
+                valueRange = 0f..32f,
+                valueText = "${window.cornerRadiusDp.toInt()} dp"
+            )
+            Text(
+                text = "Round the video's corners",
+                fontSize = 11.sp,
+                color = TextSecondary,
+                modifier = Modifier.testTag("layout_corners_explanation")
+            )
+        }
 
         Spacer(Modifier.height(2.dp))
 

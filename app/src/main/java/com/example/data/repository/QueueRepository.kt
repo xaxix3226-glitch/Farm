@@ -28,6 +28,9 @@ import java.util.UUID
 
 import com.example.domain.job.JobDependencyMap
 import com.example.domain.model.JobStepType
+import com.example.util.AppErrorReporter
+import com.example.util.AppErrorSeverity
+import kotlinx.coroutines.CancellationException
 
 @Serializable
 private data class QueueSpeedMetrics(
@@ -79,8 +82,10 @@ class QueueRepository private constructor(private val context: Context) {
                         _jobs.value = json.decodeFromString<List<QueuedJob>>(text)
                     }
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
-                e.printStackTrace()
+                AppErrorReporter.report("QueueRepository", e, "Failed to load jobs queue: ${e.localizedMessage}")
                 _jobs.value = emptyList()
             }
 
@@ -91,8 +96,10 @@ class QueueRepository private constructor(private val context: Context) {
                         _settings.value = json.decodeFromString<QueueSettings>(text)
                     }
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
-                e.printStackTrace()
+                AppErrorReporter.report("QueueRepository", e, "Failed to load queue settings: ${e.localizedMessage}")
                 _settings.value = QueueSettings()
             }
 
@@ -103,7 +110,17 @@ class QueueRepository private constructor(private val context: Context) {
                         _metrics.value = json.decodeFromString<QueueSpeedMetrics>(text)
                     }
                 }
-            } catch (_: Exception) {}
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                AppErrorReporter.report(
+                    "QueueRepository",
+                    e,
+                    "Failed to load speed metrics: ${e.localizedMessage}",
+                    severity = AppErrorSeverity.WARNING,
+                    showBanner = false
+                )
+            }
 
             try {
                 if (recipesFile.exists()) {
@@ -112,7 +129,10 @@ class QueueRepository private constructor(private val context: Context) {
                         _recipes.value = json.decodeFromString<List<Recipe>>(text)
                     }
                 }
-            } catch (_: Exception) {
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                AppErrorReporter.report("QueueRepository", e, "Failed to load saved recipes: ${e.localizedMessage}")
                 _recipes.value = emptyList()
             }
         }
@@ -126,8 +146,10 @@ class QueueRepository private constructor(private val context: Context) {
                 queueFile.writeText(json.encodeToString(list))
                 tmp.delete()
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
-            e.printStackTrace()
+            AppErrorReporter.report("QueueRepository", e, "Failed to save jobs queue: ${e.localizedMessage}")
         }
     }
 
@@ -139,8 +161,10 @@ class QueueRepository private constructor(private val context: Context) {
                 settingsFile.writeText(json.encodeToString(s))
                 tmp.delete()
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
-            e.printStackTrace()
+            AppErrorReporter.report("QueueRepository", e, "Failed to save queue settings: ${e.localizedMessage}")
         }
     }
 
@@ -152,8 +176,10 @@ class QueueRepository private constructor(private val context: Context) {
                 recipesFile.writeText(json.encodeToString(list))
                 tmp.delete()
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
-            e.printStackTrace()
+            AppErrorReporter.report("QueueRepository", e, "Failed to save recipes: ${e.localizedMessage}")
         }
     }
 
@@ -208,7 +234,11 @@ class QueueRepository private constructor(private val context: Context) {
                     f.delete()
                 }
             }
-        } catch (_: Exception) {}
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            AppErrorReporter.report("QueueRepository", e, "Failed cleaning temp files", severity = AppErrorSeverity.WARNING, showBanner = false)
+        }
     }
 
     private fun cleanPendingMediaStoreRows() {
@@ -229,7 +259,11 @@ class QueueRepository private constructor(private val context: Context) {
                     }
                 }
             }
-        } catch (_: Exception) {}
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            AppErrorReporter.report("QueueRepository", e, "Failed cleaning pending MediaStore rows", severity = AppErrorSeverity.WARNING, showBanner = false)
+        }
     }
 
     fun createQueuedJobFromDraft(job: Job, mode: QueueMode): QueuedJob {
@@ -688,7 +722,47 @@ class QueueRepository private constructor(private val context: Context) {
             _metrics.value = updated
             try {
                 metricsFile.writeText(json.encodeToString(updated))
-            } catch (_: Exception) {}
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                AppErrorReporter.report("QueueRepository", e, "Failed saving speed metrics", severity = AppErrorSeverity.WARNING, showBanner = false)
+            }
+        }
+    }
+
+    fun markOutputsDeletedByUri(deletedUris: Set<String>) {
+        if (deletedUris.isEmpty()) return
+        synchronized(lock) {
+            var changed = false
+            val next = _jobs.value.map { job ->
+                var jobChanged = false
+                val updatedClips = job.clips.map { clip ->
+                    val touches = clip.outputs.any { it.uriString in deletedUris && !it.fileDeleted }
+                    if (!touches) clip
+                    else {
+                        jobChanged = true
+                        clip.copy(
+                            outputs = clip.outputs.map { out ->
+                                if (out.uriString in deletedUris) out.copy(fileDeleted = true) else out
+                            },
+                            outdated = true,
+                            renderHash = null,
+                            renderedSettingsHash = null
+                        )
+                    }
+                }
+                if (jobChanged) {
+                    changed = true
+                    job.copy(
+                        clips = updatedClips,
+                        outdatedSteps = job.outdatedSteps + JobStepType.OUTPUT
+                    )
+                } else job
+            }
+            if (changed) {
+                _jobs.value = next
+                persistJobsLocked(next)
+            }
         }
     }
 

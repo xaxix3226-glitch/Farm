@@ -3,6 +3,7 @@ package com.example.ui.screens
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -22,12 +23,14 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AddCircleOutline
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.PlaylistAddCheck
 import androidx.compose.material.icons.filled.Queue
@@ -42,6 +45,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -56,23 +60,29 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import com.example.domain.job.JobDependencyMap
 import com.example.domain.layout.SharpnessMeter
 import com.example.domain.layout.SharpnessTipAction
 import com.example.domain.model.AspectRatio
 import com.example.domain.model.Background
 import com.example.domain.model.EncodingQualityPreset
 import com.example.domain.model.Layout
+import com.example.domain.model.PerformanceMode
 import com.example.domain.model.QueueMode
+import com.example.domain.model.ScalerQuality
 import com.example.domain.model.SharpeningMode
+import com.example.domain.model.TranscriptionMode
 import com.example.domain.model.VideoWindow
 import com.example.domain.model.ZoomMode
 import com.example.export.EncodingConfigHelper
 import com.example.ui.MainViewModel
 import com.example.ui.components.AspectRatioPreviewContainer
 import com.example.ui.components.AspectRatioSelector
+import com.example.ui.components.CaptionsStatusBanner
 import com.example.ui.components.DesignSystemSlider
 import com.example.ui.components.PreparingSkeletonCard
 import com.example.ui.components.SharpnessBadge
@@ -81,6 +91,7 @@ import com.example.ui.components.VideoPlayerView
 import com.example.ui.theme.Accent
 import com.example.ui.theme.AccentYellow
 import com.example.ui.theme.DividerColor
+import com.example.ui.theme.ErrorRed
 import com.example.ui.theme.Ground
 import com.example.ui.theme.OnAccent
 import com.example.ui.theme.Raised
@@ -106,9 +117,15 @@ fun OutputScreen(
     val addedToQueueJobId by viewModel.addedToQueueJobId.collectAsState()
     val queueJobs by viewModel.queueJobs.collectAsState()
     val downloadedModelIds by viewModel.whisperModelManager.downloadedModelIds.collectAsState()
+    val networkStatus by viewModel.networkStatus.collectAsState()
+    val micDictationState by viewModel.micDictationState.collectAsState()
+    val prepState by viewModel.preparationState.collectAsState()
+    val clipTranscriptionState by viewModel.clipTranscriptionState.collectAsState()
 
     var pendingEnqueueMode by remember { mutableStateOf<QueueMode?>(null) }
     var pendingModelPromptMode by remember { mutableStateOf<QueueMode?>(null) }
+    var pendingDirectPreparePrompt by remember { mutableStateOf(false) }
+    var promptNoticeOverride by remember { mutableStateOf<String?>(null) }
     val notificationPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { _ ->
@@ -133,14 +150,43 @@ fun OutputScreen(
     val currentJob = job ?: return
     val settings = currentJob.settings
 
+    val allTranscriptsUpToDate = currentJob.clips.all { clip ->
+        clip.transcriptHash == JobDependencyMap.computeTranscriptHash(currentJob.sourceUri, clip, settings) &&
+            clip.sourceHash == JobDependencyMap.computeSourceHash(currentJob.sourceUri, clip)
+    }
+
+    fun triggerDirectPrepare() {
+        val needsSpeech = settings.captionSettings.enabled || settings.zoomSettings.mode == ZoomMode.AUTO
+        if (!needsSpeech || allTranscriptsUpToDate) {
+            viewModel.prepareClipsAndOpenStudio()
+            return
+        }
+        promptNoticeOverride = if (settings.captionSettings.mode == TranscriptionMode.ONLINE_CLOUD) {
+            viewModel.networkMonitor.checkOnlineAllowed(
+                allowMobileData = settings.captionSettings.allowMobileData,
+                actionLabel = "online transcription"
+            )
+        } else {
+            null
+        }
+        pendingDirectPreparePrompt = true
+    }
+
     fun triggerEnqueue(mode: QueueMode) {
         val needsSpeech = settings.captionSettings.enabled || settings.zoomSettings.mode == ZoomMode.AUTO
-        val modelReady = downloadedModelIds.contains(settings.captionSettings.quality)
-        if (needsSpeech && !modelReady) {
-            pendingModelPromptMode = mode
-        } else {
+        if (!needsSpeech || allTranscriptsUpToDate) {
             proceedEnqueue(mode)
+            return
         }
+        promptNoticeOverride = if (settings.captionSettings.mode == TranscriptionMode.ONLINE_CLOUD) {
+            viewModel.networkMonitor.checkOnlineAllowed(
+                allowMobileData = settings.captionSettings.allowMobileData,
+                actionLabel = "online transcription"
+            )
+        } else {
+            null
+        }
+        pendingModelPromptMode = mode
     }
     val audio = settings.audioSettings
     val is916 = settings.aspect == AspectRatio.NINE_SIXTEEN
@@ -168,20 +214,140 @@ fun OutputScreen(
     val scalerResolution = remember(context, settings.performanceMode) {
         DevicePerformance.resolveScalerQuality(context, settings.performanceMode)
     }
+    var priorDowngradedMode by remember(currentJob.id) { mutableStateOf<PerformanceMode?>(null) }
+    val isScalerDowngraded = scalerResolution.quality == ScalerQuality.STANDARD
+    val isForcedHighFromDowngrade = settings.performanceMode == PerformanceMode.HIGH &&
+        (priorDowngradedMode != null || DevicePerformance.isWeakDevice(context))
+    val showScalerBanner = isScalerDowngraded || isForcedHighFromDowngrade
     val hasHardwareHevc = remember { DevicePerformance.isHardwareHevcEncoderAvailable() }
 
     if (isPreparing) {
+        BackHandler(enabled = true) {
+            // Disabled while preparing; user can exit only via Cancel
+        }
         Box(
             modifier = modifier
                 .fillMaxSize()
                 .background(Ground)
-                .padding(24.dp),
+                .padding(24.dp)
+                .testTag("preparing_full_screen_overlay"),
             contentAlignment = Alignment.Center
         ) {
-            PreparingSkeletonCard(
-                statusMessage = prepMessage ?: "Preparing clips for Studio...",
-                progressFraction = prepProgress
-            )
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                Text(
+                    text = "Preparing your clip",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TextPrimary,
+                    modifier = Modifier.testTag("preparing_title")
+                )
+                PreparingSkeletonCard(
+                    statusMessage = prepMessage ?: "Starting clip preparation...",
+                    progressFraction = prepProgress
+                )
+                OutlinedButton(
+                    onClick = { viewModel.cancelPreparation() },
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = Raised,
+                        contentColor = TextPrimary
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("cancel_preparing_button")
+                ) {
+                    Text(
+                        text = "Cancel",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = TextPrimary
+                    )
+                }
+            }
+        }
+        return
+    }
+
+    val prepError = prepState as? MainViewModel.PreparationState.Error
+    if (prepError != null) {
+        BackHandler(enabled = true) { viewModel.dismissPreparationError() }
+        Box(
+            modifier = modifier
+                .fillMaxSize()
+                .background(Ground)
+                .padding(24.dp)
+                .testTag("preparation_error_overlay"),
+            contentAlignment = Alignment.Center
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 480.dp)
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(Surface)
+                    .border(1.dp, ErrorRed.copy(alpha = 0.6f), RoundedCornerShape(20.dp))
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Error,
+                    contentDescription = null,
+                    tint = ErrorRed,
+                    modifier = Modifier.size(36.dp)
+                )
+                Text(
+                    text = "Transcription failed",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TextPrimary
+                )
+                Text(
+                    text = prepError.message,
+                    fontSize = 13.sp,
+                    color = TextSecondary,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.testTag("preparation_error_message")
+                )
+                Button(
+                    onClick = { viewModel.retryPreparation() },
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = OnAccent),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("retry_preparation_button")
+                ) {
+                    Text("Retry", fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                }
+                OutlinedButton(
+                    onClick = {
+                        viewModel.dismissPreparationError()
+                        pendingDirectPreparePrompt = true
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("switch_engine_preparation_button")
+                ) {
+                    Text("Choose Online / On-device", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                }
+                TextButton(
+                    onClick = { viewModel.dismissPreparationError() },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("dismiss_preparation_error_button")
+                ) {
+                    Text("Cancel", fontSize = 13.sp, color = TextSecondary)
+                }
+            }
         }
         return
     }
@@ -193,6 +359,13 @@ fun OutputScreen(
             .padding(horizontal = 16.dp, vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
+        CaptionsStatusBanner(
+            state = clipTranscriptionState,
+            onRetry = { viewModel.retryCaptions() },
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 4.dp)
+        )
         // PREVIEW AREA: >= 40% height, dynamically matches chosen aspect ratio
         AspectRatioPreviewContainer(
             aspect = settings.aspect,
@@ -245,19 +418,66 @@ fun OutputScreen(
                 modifier = Modifier.fillMaxWidth()
             )
 
-            scalerResolution.autoDowngradeNotice?.let { notice ->
-                Text(
-                    text = notice,
-                    fontSize = 12.sp,
-                    color = AccentYellow,
+            if (showScalerBanner) {
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(RoundedCornerShape(12.dp))
                         .background(Raised)
-                        .border(1.dp, AccentYellow.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
-                        .padding(horizontal = 10.dp, vertical = 6.dp)
-                        .testTag("output_scaler_notice")
-                )
+                        .border(
+                            width = 1.dp,
+                            color = (if (isScalerDowngraded) AccentYellow else Accent).copy(alpha = 0.5f),
+                            shape = RoundedCornerShape(12.dp)
+                        )
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                        .testTag("output_scaler_notice"),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = if (isScalerDowngraded) {
+                                "Basic scaling is on: pictures will look softer"
+                            } else {
+                                "High-quality scaling forced for this job"
+                            },
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (isScalerDowngraded) AccentYellow else Accent
+                        )
+                        Text(
+                            text = "Use high-quality scaling anyway",
+                            fontSize = 12.sp,
+                            color = TextPrimary
+                        )
+                    }
+                    Switch(
+                        checked = !isScalerDowngraded,
+                        onCheckedChange = { forceHigh ->
+                            if (forceHigh) {
+                                priorDowngradedMode = settings.performanceMode
+                                viewModel.updateSettings(settings.copy(performanceMode = PerformanceMode.HIGH))
+                            } else {
+                                val restoreMode = priorDowngradedMode?.takeIf { it != PerformanceMode.HIGH }
+                                    ?: PerformanceMode.AUTO
+                                priorDowngradedMode = null
+                                viewModel.updateSettings(settings.copy(performanceMode = restoreMode))
+                            }
+                        },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Ground,
+                            checkedTrackColor = Accent,
+                            uncheckedThumbColor = TextSecondary,
+                            uncheckedTrackColor = Ground
+                        ),
+                        modifier = Modifier.testTag("output_force_high_scaler_switch")
+                    )
+                }
             }
 
             AspectRatioSelector(
@@ -436,6 +656,43 @@ fun OutputScreen(
                 )
             }
 
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Raised)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                    Text(
+                        text = "Basic framing (safe)",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = TextPrimary
+                    )
+                    Text(
+                        text = "Crop & scale directly without layout shader, zoom, or blur",
+                        fontSize = 11.sp,
+                        color = TextSecondary
+                    )
+                }
+                Switch(
+                    checked = settings.basicFramingSafe,
+                    onCheckedChange = { checked ->
+                        viewModel.updateSettings(settings.copy(basicFramingSafe = checked))
+                    },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Ground,
+                        checkedTrackColor = Accent,
+                        uncheckedThumbColor = TextSecondary,
+                        uncheckedTrackColor = Ground
+                    ),
+                    modifier = Modifier.testTag("output_basic_framing_safe_switch")
+                )
+            }
+
             // AUDIO SECTION (Single render pass via ClipAudioProcessor)
             Text(
                 text = "Audio & Fade Transitions",
@@ -566,9 +823,9 @@ fun OutputScreen(
             if (!isEditMode) {
                 Spacer(Modifier.height(2.dp))
 
-                // TWO QUEUE FLOW ACTIONS
+                // SINGLE-VIDEO DIRECT FLOW & BATCH AUTO-EXPORT QUEUE ACTION
                 Button(
-                    onClick = { triggerEnqueue(QueueMode.REVIEW_FIRST) },
+                    onClick = { triggerDirectPrepare() },
                     shape = RoundedCornerShape(12.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = OnAccent),
                     modifier = Modifier
@@ -688,9 +945,17 @@ fun OutputScreen(
         }
     }
 
-    if (pendingModelPromptMode != null) {
+    if (pendingModelPromptMode != null || pendingDirectPreparePrompt) {
         val modelPromptSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         val modelLabel = settings.captionSettings.quality.replaceFirstChar { it.uppercase() }
+        val isModelReady = downloadedModelIds.contains(settings.captionSettings.quality)
+        val resolvedNotice = promptNoticeOverride ?: if (settings.captionSettings.mode == TranscriptionMode.ONLINE_CLOUD) {
+            "Choose Online (mobile data or Wi-Fi) or On-device Whisper before transcribing."
+        } else if (isModelReady) {
+            "Ready with On-device Whisper ($modelLabel), or switch to Online mode above."
+        } else {
+            "Selected Whisper model ($modelLabel) isn't downloaded yet. Download it below or switch to Online mode."
+        }
         TranscriptionSettingsSheet(
             modelManager = viewModel.whisperModelManager,
             customWords = settings.customWords,
@@ -698,14 +963,42 @@ fun OutputScreen(
             onDownloadModel = { viewModel.downloadWhisperModel(it) },
             onDeleteModel = { viewModel.deleteWhisperModel(it) },
             onSelectModel = { viewModel.selectWhisperModel(it) },
-            onDismiss = { pendingModelPromptMode = null },
-            sheetState = modelPromptSheetState,
-            promptNotice = "Selected Whisper model ($modelLabel) isn't downloaded yet. Download it for on-device speech recognition, or continue without downloading.",
-            onContinuePendingAction = {
-                val mode = pendingModelPromptMode
+            onDismiss = {
                 pendingModelPromptMode = null
-                if (mode != null) proceedEnqueue(mode)
-            }
+                pendingDirectPreparePrompt = false
+                promptNoticeOverride = null
+            },
+            sheetState = modelPromptSheetState,
+            promptNotice = resolvedNotice,
+            onContinuePendingAction = {
+                val isDirect = pendingDirectPreparePrompt
+                val mode = pendingModelPromptMode
+                pendingDirectPreparePrompt = false
+                pendingModelPromptMode = null
+                promptNoticeOverride = null
+                if (isDirect) {
+                    viewModel.prepareClipsAndOpenStudio()
+                } else if (mode != null) {
+                    proceedEnqueue(mode)
+                }
+            },
+            transcriptionMode = settings.captionSettings.mode,
+            onSelectTranscriptionMode = { chosenMode ->
+                viewModel.setTranscriptionMode(chosenMode)
+                promptNoticeOverride = null
+            },
+            allowMobileData = settings.captionSettings.allowMobileData,
+            onToggleAllowMobileData = { allowed ->
+                viewModel.setAllowMobileData(allowed)
+                if (allowed && viewModel.networkMonitor.isOnline()) {
+                    promptNoticeOverride = null
+                }
+            },
+            networkStatus = networkStatus,
+            micDictationState = micDictationState,
+            onStartMicDictation = { viewModel.startMicDictation(appendToCustomWords = true) },
+            onStopMicDictation = { viewModel.stopMicDictation() },
+            onDismissMicStatus = { viewModel.dismissMicDictationStatus() }
         )
     }
 }

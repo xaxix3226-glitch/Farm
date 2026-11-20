@@ -90,6 +90,15 @@ fun SharpnessBadge(
             )
         }
 
+        if (assessment.explanationText.isNotBlank()) {
+            Text(
+                text = assessment.explanationText,
+                fontSize = 11.sp,
+                color = TextSecondary,
+                modifier = Modifier.testTag("sharpness_explanation")
+            )
+        }
+
         if (showTipIfSoft && assessment.tipMessage != null) {
             Row(
                 modifier = Modifier

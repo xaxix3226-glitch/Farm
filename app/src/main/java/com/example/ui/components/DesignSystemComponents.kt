@@ -19,6 +19,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -47,7 +48,7 @@ import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 
 /**
- * 6-segment thin progress bar + screen title + n of 6 + back arrow top bar.
+ * 6-segment thin progress bar + screen title + n of 6 + back arrow + optional close button top bar.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -56,6 +57,7 @@ fun WizardStepBar(
     stepIndex: Int, // 1 to 6
     totalSteps: Int = 6,
     onBack: (() -> Unit)? = null,
+    onClose: (() -> Unit)? = null,
     onTitleClick: (() -> Unit)? = null,
     onTitleLongClick: (() -> Unit)? = null,
     rightContent: (@Composable () -> Unit)? = null,
@@ -87,10 +89,11 @@ fun WizardStepBar(
                 if (onBack != null) {
                     Box(
                         modifier = Modifier
-                            .size(36.dp)
+                            .size(48.dp)
                             .clip(RoundedCornerShape(12.dp))
                             .background(Surface)
-                            .clickable(onClick = onBack),
+                            .clickable(onClick = onBack)
+                            .testTag("wizard_topbar_back_button"),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
@@ -100,7 +103,7 @@ fun WizardStepBar(
                             modifier = Modifier.size(18.dp)
                         )
                     }
-                    Spacer(Modifier.width(12.dp))
+                    Spacer(Modifier.width(10.dp))
                 }
                 Text(
                     text = title,
@@ -110,7 +113,10 @@ fun WizardStepBar(
                 )
             }
 
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 if (rightContent != null) {
                     rightContent()
                 } else {
@@ -120,6 +126,24 @@ fun WizardStepBar(
                         fontWeight = FontWeight.Medium,
                         color = TextSecondary
                     )
+                }
+                if (onClose != null) {
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Surface)
+                            .clickable(onClick = onClose)
+                            .testTag("wizard_close_button"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Save and return Home",
+                            tint = TextPrimary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                 }
             }
         }
@@ -223,7 +247,8 @@ fun DesignSystemSlider(
     valueRange: ClosedFloatingPointRange<Float>,
     valueText: String,
     modifier: Modifier = Modifier,
-    steps: Int = 0
+    steps: Int = 0,
+    enabled: Boolean = true
 ) {
     Row(
         modifier = modifier.fillMaxWidth(),
@@ -233,7 +258,7 @@ fun DesignSystemSlider(
             text = label,
             fontSize = 13.sp,
             fontWeight = FontWeight.Medium,
-            color = TextSecondary,
+            color = if (enabled) TextSecondary else TextSecondary.copy(alpha = 0.55f),
             modifier = Modifier.width(68.dp)
         )
 
@@ -242,6 +267,7 @@ fun DesignSystemSlider(
             onValueChange = onValueChange,
             valueRange = valueRange,
             steps = steps,
+            enabled = enabled,
             colors = SliderDefaults.colors(
                 thumbColor = Color.White,
                 activeTrackColor = Accent,
@@ -254,7 +280,7 @@ fun DesignSystemSlider(
             text = valueText,
             fontSize = 13.sp,
             fontWeight = FontWeight.Medium,
-            color = TextPrimary,
+            color = if (enabled) TextPrimary else TextSecondary,
             modifier = Modifier.width(52.dp),
             textAlign = androidx.compose.ui.text.style.TextAlign.End
         )

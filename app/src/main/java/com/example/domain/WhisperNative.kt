@@ -1,5 +1,8 @@
 package com.example.domain
 
+import com.example.util.AppErrorReporter
+import com.example.util.AppErrorSeverity
+
 /**
  * Data transfer object matching the native C++ struct returned by whisper.cpp.
  */
@@ -22,14 +25,16 @@ object WhisperNative {
 
     init {
         try {
-            System.loadLibrary("whisper")
+            System.loadLibrary("clipfarm_whisper")
             isNativeLoaded = true
         } catch (e: UnsatisfiedLinkError) {
             isNativeLoaded = false
             loadError = e.message
+            AppErrorReporter.report("WhisperNative.loadLibrary", e, AppErrorSeverity.WARNING, showBanner = false)
         } catch (e: Exception) {
             isNativeLoaded = false
             loadError = e.message
+            AppErrorReporter.report("WhisperNative.loadLibrary", e, AppErrorSeverity.WARNING, showBanner = false)
         }
     }
 

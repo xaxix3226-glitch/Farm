@@ -9,9 +9,8 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.GlEffect
 import androidx.media3.effect.GlShaderProgram
 import androidx.media3.effect.SingleFrameGlShaderProgram
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
-import java.nio.FloatBuffer
+import com.example.util.AppErrorReporter
+import com.example.util.AppErrorSeverity
 
 /**
  * Shared Media3 GlEffect applying 0.3s fade-in from black and/or 0.3s fade-out to black
@@ -83,21 +82,19 @@ private class FadeVideoShaderProgram(
     private var width: Int = 1080
     private var height: Int = 1920
 
-    private val vertexBuffer: FloatBuffer = ByteBuffer.allocateDirect(4 * 2 * 4)
-        .order(ByteOrder.nativeOrder())
-        .asFloatBuffer()
-        .apply {
-            put(floatArrayOf(-1.0f, -1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f))
-            position(0)
-        }
+    private val vertexCoords4d = floatArrayOf(
+        -1.0f, -1.0f, 0.0f, 1.0f,
+         1.0f, -1.0f, 0.0f, 1.0f,
+        -1.0f,  1.0f, 0.0f, 1.0f,
+         1.0f,  1.0f, 0.0f, 1.0f
+    )
 
-    private val texCoordBuffer: FloatBuffer = ByteBuffer.allocateDirect(4 * 2 * 4)
-        .order(ByteOrder.nativeOrder())
-        .asFloatBuffer()
-        .apply {
-            put(floatArrayOf(0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f))
-            position(0)
-        }
+    private val texCoords4d = floatArrayOf(
+        0.0f, 0.0f, 0.0f, 1.0f,
+        1.0f, 0.0f, 0.0f, 1.0f,
+        0.0f, 1.0f, 0.0f, 1.0f,
+        1.0f, 1.0f, 0.0f, 1.0f
+    )
 
     init {
         val vertexShader = """
@@ -143,15 +140,9 @@ private class FadeVideoShaderProgram(
         glProgram.use()
         glProgram.setSamplerTexIdUniform("uTexture", inputTexId, 0)
         glProgram.setFloatUniform("uFadeGain", gain)
-
-        val aFramePosition = glProgram.getAttributeArrayLocationAndEnable("aFramePosition")
-        val aTexCoords = glProgram.getAttributeArrayLocationAndEnable("aTexCoords")
-
-        vertexBuffer.position(0)
-        GLES20.glVertexAttribPointer(aFramePosition, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
-
-        texCoordBuffer.position(0)
-        GLES20.glVertexAttribPointer(aTexCoords, 2, GLES20.GL_FLOAT, false, 0, texCoordBuffer)
+        glProgram.setBufferAttribute("aFramePosition", vertexCoords4d, 4)
+        glProgram.setBufferAttribute("aTexCoords", texCoords4d, 4)
+        glProgram.bindAttributesAndUniforms()
 
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
     }
@@ -160,6 +151,8 @@ private class FadeVideoShaderProgram(
         super.release()
         try {
             glProgram.delete()
-        } catch (_: Exception) {}
+        } catch (e: Exception) {
+            AppErrorReporter.report("FadeVideoEffect.release", e, AppErrorSeverity.WARNING, showBanner = false)
+        }
     }
 }

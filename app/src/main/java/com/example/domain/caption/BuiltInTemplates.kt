@@ -4,11 +4,15 @@ import com.example.domain.model.ActiveWordMode
 import com.example.domain.model.CaptionBox
 import com.example.domain.model.CaptionGroupMode
 import com.example.domain.model.CaptionTemplate
+import com.example.domain.model.ExitAnimation
 import com.example.domain.model.GroupEntryAnimation
+import com.example.domain.model.WordEntryAnimation
+import com.example.domain.model.WordRevealMode
 
 /**
  * Built-in caption templates in Clip Farm.
- * Colors adhere to the Design System, with specialized palette presets for templates.
+ * Every template explicitly sets groupMode, wordReveal, wordEntry, groupEntry,
+ * entryMs, exitAnimation, exitMs, and activeWord.
  */
 object BuiltInTemplates {
 
@@ -27,9 +31,13 @@ object BuiltInTemplates {
         activeWord = ActiveWordMode.NONE,
         groupEntry = GroupEntryAnimation.NONE,
         entryMs = 0L,
+        exitAnimation = ExitAnimation.NONE,
         exitMs = 0L,
         maxWords = 5,
-        maxLines = 2
+        maxLines = 2,
+        groupMode = CaptionGroupMode.FEW_WORDS,
+        wordReveal = WordRevealMode.ALL_AT_ONCE,
+        wordEntry = WordEntryAnimation.NONE
     )
 
     val CREATOR_CLEAN = CaptionTemplate(
@@ -47,9 +55,13 @@ object BuiltInTemplates {
         activeWord = ActiveWordMode.COLOR,
         groupEntry = GroupEntryAnimation.FADE,
         entryMs = 140L,
+        exitAnimation = ExitAnimation.FADE,
         exitMs = 100L,
         maxWords = 4,
-        maxLines = 2
+        maxLines = 2,
+        groupMode = CaptionGroupMode.FEW_WORDS,
+        wordReveal = WordRevealMode.ALL_AT_ONCE,
+        wordEntry = WordEntryAnimation.NONE
     )
 
     val HIGHLIGHT_BOX = CaptionTemplate(
@@ -72,9 +84,13 @@ object BuiltInTemplates {
         activeWord = ActiveWordMode.BOX,
         groupEntry = GroupEntryAnimation.SOFT_POP,
         entryMs = 160L,
+        exitAnimation = ExitAnimation.FADE,
         exitMs = 100L,
         maxWords = 4,
-        maxLines = 2
+        maxLines = 2,
+        groupMode = CaptionGroupMode.FEW_WORDS,
+        wordReveal = WordRevealMode.ALL_AT_ONCE,
+        wordEntry = WordEntryAnimation.NONE
     )
 
     val MYSTERY_REVEAL = CaptionTemplate(
@@ -92,16 +108,16 @@ object BuiltInTemplates {
         activeWord = ActiveWordMode.COLOR,
         groupEntry = GroupEntryAnimation.FADE,
         entryMs = 220L,
+        exitAnimation = ExitAnimation.FADE,
         exitMs = 120L,
         maxWords = 4,
-        maxLines = 2
+        maxLines = 2,
+        groupMode = CaptionGroupMode.FEW_WORDS,
+        wordReveal = WordRevealMode.ALL_AT_ONCE,
+        wordEntry = WordEntryAnimation.NONE
     )
 
-    // -------------------------------------------------------------------------
-    // 10 NEW TEMPLATES
-    // -------------------------------------------------------------------------
-
-    // 1. Pop: Poppins Bold, white, active word cyan #00E5FF with a slight scale, medium black outline, hard black shadow, SOFT_POP entry, 4 words, 2 lines, lower middle.
+    // Pop: WORD_BY_WORD + POP (active word scales 1.15x and eases back to 1.0 over 120ms when next word starts)
     val POP = CaptionTemplate(
         id = "pop",
         name = "Pop",
@@ -115,14 +131,18 @@ object BuiltInTemplates {
         shadow = true,
         box = null,
         activeWord = ActiveWordMode.SCALE,
-        groupEntry = GroupEntryAnimation.SOFT_POP,
-        entryMs = 160L,
+        groupEntry = GroupEntryAnimation.NONE,
+        entryMs = 0L,
+        exitAnimation = ExitAnimation.FADE,
         exitMs = 100L,
         maxWords = 4,
-        maxLines = 2
+        maxLines = 2,
+        groupMode = CaptionGroupMode.FEW_WORDS,
+        wordReveal = WordRevealMode.WORD_BY_WORD,
+        wordEntry = WordEntryAnimation.POP
     )
 
-    // 2. Yellow Keyword: Poppins ExtraBold, white, emphasis words yellow #FFD400, medium black outline, soft shadow, SOFT_POP, 5 words, 2 lines, lower middle.
+    // Yellow Keyword: WORD_BY_WORD + word POP
     val YELLOW_KEYWORD = CaptionTemplate(
         id = "yellow_keyword",
         name = "Yellow Keyword",
@@ -136,14 +156,18 @@ object BuiltInTemplates {
         shadow = true,
         box = null,
         activeWord = ActiveWordMode.COLOR,
-        groupEntry = GroupEntryAnimation.SOFT_POP,
-        entryMs = 160L,
+        groupEntry = GroupEntryAnimation.NONE,
+        entryMs = 0L,
+        exitAnimation = ExitAnimation.FADE,
         exitMs = 100L,
         maxWords = 5,
-        maxLines = 2
+        maxLines = 2,
+        groupMode = CaptionGroupMode.FEW_WORDS,
+        wordReveal = WordRevealMode.WORD_BY_WORD,
+        wordEntry = WordEntryAnimation.POP
     )
 
-    // 3. Pill: Poppins SemiBold, white, black pill box at 65% opacity with a full corner radius, active word #FFD400, FADE, 4 words, 1 line, lower middle.
+    // Pill: ALL_AT_ONCE + group FADE
     val PILL = CaptionTemplate(
         id = "pill",
         name = "Pill",
@@ -164,12 +188,16 @@ object BuiltInTemplates {
         activeWord = ActiveWordMode.COLOR,
         groupEntry = GroupEntryAnimation.FADE,
         entryMs = 140L,
+        exitAnimation = ExitAnimation.FADE,
         exitMs = 100L,
         maxWords = 4,
-        maxLines = 1
+        maxLines = 1,
+        groupMode = CaptionGroupMode.FEW_WORDS,
+        wordReveal = WordRevealMode.ALL_AT_ONCE,
+        wordEntry = WordEntryAnimation.NONE
     )
 
-    // 4. Banner: Inter Bold, white, dark bar at 80% opacity with a 4 dp radius, keyword #FF3B30, SLIDE_UP, 7 words, 2 lines, lower third.
+    // Banner: ALL_AT_ONCE + group SLIDE_UP
     val BANNER = CaptionTemplate(
         id = "banner",
         name = "Banner",
@@ -190,12 +218,16 @@ object BuiltInTemplates {
         activeWord = ActiveWordMode.COLOR,
         groupEntry = GroupEntryAnimation.SLIDE_UP,
         entryMs = 180L,
+        exitAnimation = ExitAnimation.FADE,
         exitMs = 100L,
         maxWords = 7,
-        maxLines = 2
+        maxLines = 2,
+        groupMode = CaptionGroupMode.FEW_WORDS,
+        wordReveal = WordRevealMode.ALL_AT_ONCE,
+        wordEntry = WordEntryAnimation.NONE
     )
 
-    // 5. Quote Card: Inter ExtraBold, Title Case, white, rounded dark box at 75% opacity with a 16 dp radius, one keyword yellow, FADE, 6 words, 2 lines, centered.
+    // Quote Card: ALL_AT_ONCE + group FADE
     val QUOTE_CARD = CaptionTemplate(
         id = "quote_card",
         name = "Quote Card",
@@ -216,12 +248,16 @@ object BuiltInTemplates {
         activeWord = ActiveWordMode.COLOR,
         groupEntry = GroupEntryAnimation.FADE,
         entryMs = 200L,
+        exitAnimation = ExitAnimation.FADE,
         exitMs = 120L,
         maxWords = 6,
-        maxLines = 2
+        maxLines = 2,
+        groupMode = CaptionGroupMode.FEW_WORDS,
+        wordReveal = WordRevealMode.ALL_AT_ONCE,
+        wordEntry = WordEntryAnimation.NONE
     )
 
-    // 6. Big Impact: Archivo Black, UPPERCASE, white, thick black outline, keyword #FFD400, hard shadow, SOFT_POP, 4 words, 2 lines, center or lower middle.
+    // Big Impact: WORD_BY_WORD + word POP
     val BIG_IMPACT = CaptionTemplate(
         id = "big_impact",
         name = "Big Impact",
@@ -235,14 +271,18 @@ object BuiltInTemplates {
         shadow = true,
         box = null,
         activeWord = ActiveWordMode.COLOR,
-        groupEntry = GroupEntryAnimation.SOFT_POP,
-        entryMs = 160L,
+        groupEntry = GroupEntryAnimation.NONE,
+        entryMs = 0L,
+        exitAnimation = ExitAnimation.FADE,
         exitMs = 100L,
         maxWords = 4,
-        maxLines = 2
+        maxLines = 2,
+        groupMode = CaptionGroupMode.FEW_WORDS,
+        wordReveal = WordRevealMode.WORD_BY_WORD,
+        wordEntry = WordEntryAnimation.POP
     )
 
-    // 7. Marker: Permanent Marker, white, medium black outline, hard shadow, keyword pink #FF4D6D, SOFT_POP, 4 words, 2 lines, lower middle.
+    // Marker: WORD_BY_WORD + word POP
     val MARKER = CaptionTemplate(
         id = "marker",
         name = "Marker",
@@ -256,14 +296,18 @@ object BuiltInTemplates {
         shadow = true,
         box = null,
         activeWord = ActiveWordMode.COLOR,
-        groupEntry = GroupEntryAnimation.SOFT_POP,
-        entryMs = 160L,
+        groupEntry = GroupEntryAnimation.NONE,
+        entryMs = 0L,
+        exitAnimation = ExitAnimation.FADE,
         exitMs = 100L,
         maxWords = 4,
-        maxLines = 2
+        maxLines = 2,
+        groupMode = CaptionGroupMode.FEW_WORDS,
+        wordReveal = WordRevealMode.WORD_BY_WORD,
+        wordEntry = WordEntryAnimation.POP
     )
 
-    // 8. Comic: Bangers, UPPERCASE, white, thick black outline, keyword #FFD400, BOUNCE, 4 words, 1 line, center or lower middle.
+    // Comic: WORD_BY_WORD + word BOUNCE
     val COMIC = CaptionTemplate(
         id = "comic",
         name = "Comic",
@@ -277,14 +321,18 @@ object BuiltInTemplates {
         shadow = true,
         box = null,
         activeWord = ActiveWordMode.COLOR,
-        groupEntry = GroupEntryAnimation.BOUNCE,
-        entryMs = 220L,
+        groupEntry = GroupEntryAnimation.NONE,
+        entryMs = 0L,
+        exitAnimation = ExitAnimation.FADE,
         exitMs = 100L,
         maxWords = 4,
-        maxLines = 1
+        maxLines = 1,
+        groupMode = CaptionGroupMode.FEW_WORDS,
+        wordReveal = WordRevealMode.WORD_BY_WORD,
+        wordEntry = WordEntryAnimation.BOUNCE
     )
 
-    // 9. Neon: Bebas Neue, UPPERCASE, #00FFC8, thin black outline, glow shadow in the same color with a large blur, FADE, 4 words, 1 line, lower middle.
+    // Neon: WORD_BY_WORD + word FADE
     val NEON = CaptionTemplate(
         id = "neon",
         name = "Neon",
@@ -298,14 +346,18 @@ object BuiltInTemplates {
         shadow = true,
         box = null,
         activeWord = ActiveWordMode.COLOR,
-        groupEntry = GroupEntryAnimation.FADE,
-        entryMs = 160L,
+        groupEntry = GroupEntryAnimation.NONE,
+        entryMs = 0L,
+        exitAnimation = ExitAnimation.FADE,
         exitMs = 100L,
         maxWords = 4,
-        maxLines = 1
+        maxLines = 1,
+        groupMode = CaptionGroupMode.FEW_WORDS,
+        wordReveal = WordRevealMode.WORD_BY_WORD,
+        wordEntry = WordEntryAnimation.FADE
     )
 
-    // 10. Editorial: Playfair Display Bold, Title Case, #F5F0E6, keyword gold #C9A227, soft shadow, slow FADE, 5 words, 2 lines, centered.
+    // Editorial: ALL_AT_ONCE + slow group FADE
     val EDITORIAL = CaptionTemplate(
         id = "editorial",
         name = "Editorial",
@@ -321,12 +373,16 @@ object BuiltInTemplates {
         activeWord = ActiveWordMode.COLOR,
         groupEntry = GroupEntryAnimation.FADE,
         entryMs = 280L,
+        exitAnimation = ExitAnimation.FADE,
         exitMs = 140L,
         maxWords = 5,
-        maxLines = 2
+        maxLines = 2,
+        groupMode = CaptionGroupMode.FEW_WORDS,
+        wordReveal = WordRevealMode.ALL_AT_ONCE,
+        wordEntry = WordEntryAnimation.NONE
     )
 
-    // 11. Single Word Calm: Inter SemiBold, lowercase, #FFFFFF, soft shadow, medium size, lower-middle position, FADE 100 ms.
+    // Single Word Calm: one word per group, FADE 100ms per word
     val SINGLE_WORD_CALM = CaptionTemplate(
         id = "single_word_calm",
         name = "Single Word Calm",
@@ -340,16 +396,19 @@ object BuiltInTemplates {
         shadow = true,
         box = null,
         activeWord = ActiveWordMode.NONE,
-        groupEntry = GroupEntryAnimation.FADE,
-        entryMs = 100L,
+        groupEntry = GroupEntryAnimation.NONE,
+        entryMs = 0L,
+        exitAnimation = ExitAnimation.FADE,
         exitMs = 80L,
         maxWords = 1,
         maxLines = 1,
         groupMode = CaptionGroupMode.SINGLE_WORD,
+        wordReveal = WordRevealMode.WORD_BY_WORD,
+        wordEntry = WordEntryAnimation.FADE,
         defaultPositionY = 0.78f
     )
 
-    // 12. Single Word Bold: Montserrat Black, UPPERCASE, #FFFFFF with faint light-blue tint (#DCEBFF), soft shadow, large size, Middle position, WIPE 120 ms.
+    // Single Word Bold: one word per group, WIPE left-to-right over 120ms per word
     val SINGLE_WORD_BOLD = CaptionTemplate(
         id = "single_word_bold",
         name = "Single Word Bold",
@@ -363,16 +422,19 @@ object BuiltInTemplates {
         shadow = true,
         box = null,
         activeWord = ActiveWordMode.NONE,
-        groupEntry = GroupEntryAnimation.WIPE,
-        entryMs = 120L,
+        groupEntry = GroupEntryAnimation.NONE,
+        entryMs = 0L,
+        exitAnimation = ExitAnimation.FADE,
         exitMs = 80L,
         maxWords = 1,
         maxLines = 1,
         groupMode = CaptionGroupMode.SINGLE_WORD,
+        wordReveal = WordRevealMode.WORD_BY_WORD,
+        wordEntry = WordEntryAnimation.WIPE,
         defaultPositionY = 0.55f
     )
 
-    // 13. Typographic: Inter Medium connecting words + Playfair Display Bold Italic key words, Middle chest height (0.55f)
+    // Typographic: group FADE in, key word pops 0.85x->1.0x over 140ms at its own start, connecting words static
     val TYPOGRAPHIC = CaptionTemplate(
         id = "typographic",
         name = "Typographic",
@@ -388,10 +450,13 @@ object BuiltInTemplates {
         activeWord = ActiveWordMode.NONE,
         groupEntry = GroupEntryAnimation.FADE,
         entryMs = 120L,
+        exitAnimation = ExitAnimation.NONE,
         exitMs = 0L,
         maxWords = 5,
         maxLines = 3,
         groupMode = CaptionGroupMode.FEW_WORDS,
+        wordReveal = WordRevealMode.ALL_AT_ONCE,
+        wordEntry = WordEntryAnimation.NONE,
         defaultPositionY = 0.55f
     )
 

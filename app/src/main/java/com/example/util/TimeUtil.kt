@@ -19,6 +19,25 @@ object TimeUtil {
     fun formatDuration(ms: Long): String = formatMs(ms)
 
     /**
+     * Formats milliseconds with tenths of a second: "m:ss.s" under 1 hour, "h:mm:ss.s" at 1h+.
+     */
+    fun formatMsWithTenths(ms: Long): String {
+        val clamped = ms.coerceAtLeast(0L)
+        val totalTenths = clamped / 100L
+        val tenths = totalTenths % 10L
+        val totalSecs = totalTenths / 10L
+        val hours = totalSecs / 3600L
+        val mins = (totalSecs % 3600L) / 60L
+        val secs = totalSecs % 60L
+
+        return if (hours > 0L) {
+            String.format(Locale.US, "%d:%02d:%02d.%d", hours, mins, secs, tenths)
+        } else {
+            String.format(Locale.US, "%d:%02d.%d", mins, secs, tenths)
+        }
+    }
+
+    /**
      * Formats digits e.g. "10523" into "1:05:23", or "45" into "0:45"
      */
     fun formatDigitsDisplay(digits: String): String {

@@ -12,5 +12,5 @@ data class DeviceVideo(
     val frameRate: Float = 30f,
     val bitrateBps: Long = 0L,
     val rotationDeg: Int = 0,
-    val isSample: Boolean = false
+    val videoCodec: String = ""
 )

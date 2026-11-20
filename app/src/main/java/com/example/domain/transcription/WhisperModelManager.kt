@@ -4,6 +4,9 @@ import android.app.ActivityManager
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import com.example.util.AppErrorReporter
+import com.example.util.AppErrorSeverity
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -70,6 +73,7 @@ class WhisperModelManager(private val context: Context) {
             actManager.getMemoryInfo(memInfo)
             memInfo.totalMem.toDouble() / (1024.0 * 1024.0 * 1024.0)
         } catch (e: Exception) {
+            AppErrorReporter.report("WhisperModelManager.getDeviceRamGb", e, AppErrorSeverity.WARNING, showBanner = false)
             4.0
         }
     }
@@ -163,18 +167,15 @@ class WhisperModelManager(private val context: Context) {
         return deleted
     }
 
-    fun isConnectedToWifi(): Boolean {
-        return try {
-            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-            val network = cm.activeNetwork ?: return false
-            val caps = cm.getNetworkCapabilities(network) ?: return false
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-        } catch (e: Exception) {
-            false
-        }
-    }
+    private val networkMonitor = com.example.util.NetworkMonitor(context)
 
-    suspend fun downloadModel(modelId: String) = withContext(Dispatchers.IO) {
+    fun isConnectedToWifi(): Boolean = networkMonitor.isWifi()
+
+    fun isOnline(): Boolean = networkMonitor.isOnline()
+
+    fun isCellular(): Boolean = networkMonitor.isCellular()
+
+    suspend fun downloadModel(modelId: String, allowMobileData: Boolean = true) = withContext(Dispatchers.IO) {
         val model = availableModels.find { it.id == modelId } ?: modelFast
         val targetFile = File(modelsDir, model.fileName)
         val partFile = File(modelsDir, "${model.fileName}.part")
@@ -188,6 +189,16 @@ class WhisperModelManager(private val context: Context) {
             return@withContext
         }
 
+        val networkBlockReason = networkMonitor.checkOnlineAllowed(
+            allowMobileData = allowMobileData,
+            actionLabel = "downloading speech model"
+        )
+        if (networkBlockReason != null) {
+            _downloadState.value = ModelDownloadState.Error(networkBlockReason, canRetry = true)
+            _downloadingModelId.value = null
+            return@withContext
+        }
+
         // Storage space check
         val usableSpace = context.filesDir.usableSpace
         val requiredSpace = model.estimatedSizeBytes + 40_000_000L
@@ -196,6 +207,7 @@ class WhisperModelManager(private val context: Context) {
                 "Insufficient storage. Need at least ${(requiredSpace / (1024 * 1024))} MB free.",
                 canRetry = false
             )
+            _downloadingModelId.value = null
             return@withContext
         }
 
@@ -268,13 +280,24 @@ class WhisperModelManager(private val context: Context) {
             } else {
                 _downloadState.value = ModelDownloadState.Error("Failed to finalize model file in app storage.")
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
-            e.printStackTrace()
+            AppErrorReporter.report("WhisperModelManager.downloadModel", e, AppErrorSeverity.ERROR, showBanner = true)
             _downloadState.value = ModelDownloadState.Error(e.localizedMessage ?: "Network error downloading model")
         } finally {
-            try { outputStream?.close() } catch (ignored: Exception) {}
-            try { inputStream?.close() } catch (ignored: Exception) {}
+            try {
+                outputStream?.close()
+            } catch (e: Exception) {
+                AppErrorReporter.report("WhisperModelManager.closeOutputStream", e, AppErrorSeverity.WARNING, showBanner = false)
+            }
+            try {
+                inputStream?.close()
+            } catch (e: Exception) {
+                AppErrorReporter.report("WhisperModelManager.closeInputStream", e, AppErrorSeverity.WARNING, showBanner = false)
+            }
             connection?.disconnect()
+            _downloadingModelId.value = null
         }
     }
 

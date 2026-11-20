@@ -3,6 +3,7 @@ package com.example.ui.screens
 import android.graphics.Bitmap
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -22,9 +23,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.CompareArrows
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
@@ -51,6 +54,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.semantics
@@ -61,7 +66,12 @@ import androidx.compose.ui.unit.sp
 import com.example.domain.model.Layout
 import com.example.export.TrimExportState
 import com.example.ui.MainViewModel
+import com.example.ui.components.ClipAudioScrubToggleRow
+import com.example.ui.components.ClipAudioWaveformOverlay
+import com.example.ui.components.ClipPlayAroundCutRow
 import com.example.ui.components.ClipRangeSlider
+import com.example.ui.components.ClipScrubMagnifier
+import com.example.ui.components.CutPreviewLoopMode
 import com.example.ui.components.NumberPadDialog
 import com.example.ui.components.RangeBar
 import com.example.ui.components.RenameJobDialog
@@ -76,6 +86,7 @@ import com.example.ui.theme.Surface
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.util.TimeUtil
+import kotlinx.coroutines.delay
 
 @Composable
 fun ClipScreen(
@@ -86,16 +97,38 @@ fun ClipScreen(
     val isPlaying by viewModel.clipPlayer.isPlaying.collectAsState()
     val currentPositionMs by viewModel.clipPlayer.currentPositionMs.collectAsState()
     val durationMs by viewModel.clipPlayer.durationMs.collectAsState()
+    val isHoldPlaying by viewModel.clipPlayer.isHoldToPlayActive.collectAsState()
+    val cutPreviewLoopMode by viewModel.clipPlayer.cutPreviewLoopMode.collectAsState()
+    val audioScrubEnabled by viewModel.clipPlayer.audioScrubEnabled.collectAsState()
     val trimExportState by viewModel.trimExportState.collectAsState()
+    val waveformState by viewModel.waveformState.collectAsState()
 
     val currentJob = job ?: return
     val activeClip = currentJob.clips.find { it.id == currentJob.activeClipId } ?: currentJob.clips.firstOrNull() ?: return
     val totalDuration = if (durationMs > 0) durationMs else currentJob.sourceDurationMs
 
+    LaunchedEffect(currentJob.sourceUri, totalDuration) {
+        viewModel.ensureClipWaveformLoaded(currentJob.sourceUri, totalDuration)
+    }
+
     var editingStartEdge by remember { mutableStateOf<Boolean?>(null) }
     var selectedNudgeEdgeIsStart by remember { mutableStateOf(true) }
     var showFineTimeline by remember { mutableStateOf(false) }
     var renamingClipId by remember { mutableStateOf<String?>(null) }
+
+    // Precision scrub + Magnifier state
+    var isDraggingMainRange by remember { mutableStateOf(false) }
+    var isDraggingMagnifier by remember { mutableStateOf(false) }
+    var showMagnifier by remember { mutableStateOf(false) }
+    var magnifierFocusIsStart by remember { mutableStateOf(true) }
+
+    // Keep magnifier lingering briefly (4s) after drag release so single-finger users can grab and refine inside it
+    LaunchedEffect(isDraggingMainRange, isDraggingMagnifier, showMagnifier) {
+        if (showMagnifier && !isDraggingMainRange && !isDraggingMagnifier) {
+            delay(4_000L)
+            showMagnifier = false
+        }
+    }
 
     val firstFrameBitmap by produceState<Bitmap?>(initialValue = null, key1 = activeClip.startMs) {
         value = viewModel.thumbnailRepository.getFrameAt(currentJob.sourceUri, activeClip.startMs, 160, 90)
@@ -134,21 +167,57 @@ fun ClipScreen(
                     modifier = Modifier.fillMaxSize()
                 )
 
-                // Current playhead badge (top left)
-                Box(
+                // Current playhead badge (top left) + Playing indicator during hold-to-play / cut loop
+                Row(
                     modifier = Modifier
                         .padding(8.dp)
-                        .align(Alignment.TopStart)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(Ground.copy(alpha = 0.85f))
-                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                        .align(Alignment.TopStart),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = "${TimeUtil.formatMs(currentPositionMs)} / ${TimeUtil.formatMs(totalDuration)}",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Accent
-                    )
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(Ground.copy(alpha = 0.85f))
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                    ) {
+                        val posText = if (isDraggingMainRange || isDraggingMagnifier || isHoldPlaying) {
+                            TimeUtil.formatMsWithTenths(currentPositionMs)
+                        } else {
+                            TimeUtil.formatMs(currentPositionMs)
+                        }
+                        Text(
+                            text = "$posText / ${TimeUtil.formatMs(totalDuration)}",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Accent
+                        )
+                    }
+
+                    if (isHoldPlaying || cutPreviewLoopMode != CutPreviewLoopMode.NONE) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(Accent)
+                                .padding(horizontal = 7.dp, vertical = 3.dp)
+                                .testTag("clip_preview_playing_pill"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(OnAccent)
+                            )
+                            Text(
+                                text = "Playing",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = OnAccent
+                            )
+                        }
+                    }
                 }
 
                 // Clip length badge (top right)
@@ -212,7 +281,8 @@ fun ClipScreen(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                // Material 3 RangeSlider for clip start & end timestamps
+                // Precision RangeSlider with Live Scrub (CLOSEST_SYNC + EXACT on release),
+                // finger-following time bubble, window drag, and 300ms Hold-to-Play
                 ClipRangeSlider(
                     durationMs = totalDuration,
                     clipStartMs = activeClip.startMs,
@@ -223,7 +293,21 @@ fun ClipScreen(
                     },
                     onScrubStart = { viewModel.clipPlayer.onScrubStart() },
                     onScrubProgress = { targetMs -> viewModel.clipPlayer.onScrubProgress(targetMs) },
+                    onScrubProgressWithDelta = { targetMs, deltaMediaMs, deltaWallMs ->
+                        viewModel.clipPlayer.onScrubProgress(targetMs, deltaMediaMs, deltaWallMs)
+                    },
                     onScrubEnd = { exactMs -> viewModel.clipPlayer.onScrubEnd(exactMs) },
+                    onHoldPlayStart = { fromMs -> viewModel.clipPlayer.startHoldToPlay(fromMs) },
+                    onHoldPlayStop = { viewModel.clipPlayer.stopHoldToPlay() },
+                    isHoldPlaying = isHoldPlaying,
+                    onDragStateChanged = { dragging, isStartFocus, _ ->
+                        isDraggingMainRange = dragging
+                        magnifierFocusIsStart = isStartFocus
+                        selectedNudgeEdgeIsStart = isStartFocus
+                        if (dragging) {
+                            showMagnifier = true
+                        }
+                    },
                     onStartTimestampClick = {
                         selectedNudgeEdgeIsStart = true
                         editingStartEdge = true
@@ -236,6 +320,47 @@ fun ClipScreen(
                     fineTimelineExpanded = showFineTimeline,
                     onToggleFineTimeline = { showFineTimeline = !showFineTimeline }
                 )
+
+                // Compact audio waveform overlay directly below the timeline for spotting quiet vs loud segments
+                ClipAudioWaveformOverlay(
+                    waveformState = waveformState,
+                    durationMs = totalDuration,
+                    clipStartMs = activeClip.startMs,
+                    clipEndMs = activeClip.endMs,
+                    currentPositionMs = currentPositionMs,
+                    onSeekTo = { targetMs -> viewModel.clipPlayer.seekTo(targetMs) }
+                )
+
+                // Zoomed 10-second Magnifier Strip with frame ticks (visible while dragging & briefly after)
+                AnimatedVisibility(visible = showMagnifier || isDraggingMainRange || isDraggingMagnifier) {
+                    ClipScrubMagnifier(
+                        durationMs = totalDuration,
+                        clipStartMs = activeClip.startMs,
+                        clipEndMs = activeClip.endMs,
+                        activeEdgeIsStart = magnifierFocusIsStart,
+                        sourceFps = currentJob.sourceFrameRate,
+                        isActivelyDraggingMain = isDraggingMainRange,
+                        onSelectEdge = { isStart ->
+                            magnifierFocusIsStart = isStart
+                            selectedNudgeEdgeIsStart = isStart
+                            val targetMs = if (isStart) activeClip.startMs else activeClip.endMs
+                            viewModel.clipPlayer.seekTo(targetMs)
+                        },
+                        onRangeChange = { start, end ->
+                            viewModel.updateActiveClipBounds(start, end)
+                        },
+                        onScrubStart = { viewModel.clipPlayer.onScrubStart() },
+                        onScrubProgress = { targetMs, deltaMediaMs, deltaWallMs ->
+                            viewModel.clipPlayer.onScrubProgress(targetMs, deltaMediaMs, deltaWallMs)
+                        },
+                        onScrubEnd = { exactMs -> viewModel.clipPlayer.onScrubEnd(exactMs) },
+                        onDragInsideChanged = { draggingInside ->
+                            isDraggingMagnifier = draggingInside
+                            if (draggingInside) showMagnifier = true
+                        },
+                        onDismiss = { showMagnifier = false }
+                    )
+                }
 
                 // Optional expandable pinch-to-zoom waveform timeline
                 AnimatedVisibility(visible = showFineTimeline) {
@@ -253,6 +378,23 @@ fun ClipScreen(
                     )
                 }
 
+                // "Play around cut" buttons: Play start (-2s..+3s) & Play end (-3s..+2s), looping until stopped
+                ClipPlayAroundCutRow(
+                    loopMode = cutPreviewLoopMode,
+                    onTogglePlayStart = {
+                        viewModel.clipPlayer.togglePlayAroundStart(activeClip.startMs, totalDuration)
+                    },
+                    onTogglePlayEnd = {
+                        viewModel.clipPlayer.togglePlayAroundEnd(activeClip.endMs, totalDuration)
+                    }
+                )
+
+                // Audio Scrub toggle switch (default ON)
+                ClipAudioScrubToggleRow(
+                    enabled = audioScrubEnabled,
+                    onToggle = { enabled -> viewModel.clipPlayer.setAudioScrubEnabled(enabled) }
+                )
+
                 // Jump buttons row: -30s, -5s, +5s, +30s
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -264,7 +406,7 @@ fun ClipScreen(
                     JumpItem(label = "+30s", modifier = Modifier.weight(1f)) { viewModel.clipPlayer.jumpBy(30_000L) }
                 }
 
-                // In and Out edge cards
+                // In and Out edge cards with Start/End frame thumbnails + NumberPad entry + Check edges
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -272,9 +414,11 @@ fun ClipScreen(
                     EdgeCard(
                         title = "In (Start)",
                         timeMs = activeClip.startMs,
+                        thumbnail = firstFrameBitmap,
                         isSelected = selectedNudgeEdgeIsStart,
                         onSelect = {
                             selectedNudgeEdgeIsStart = true
+                            magnifierFocusIsStart = true
                             viewModel.clipPlayer.seekTo(activeClip.startMs)
                         },
                         onEdit = { editingStartEdge = true },
@@ -285,9 +429,11 @@ fun ClipScreen(
                     EdgeCard(
                         title = "Out (End)",
                         timeMs = activeClip.endMs,
+                        thumbnail = lastFrameBitmap,
                         isSelected = !selectedNudgeEdgeIsStart,
                         onSelect = {
                             selectedNudgeEdgeIsStart = false
+                            magnifierFocusIsStart = false
                             viewModel.clipPlayer.seekTo(activeClip.endMs)
                         },
                         onEdit = { editingStartEdge = false },
@@ -296,7 +442,7 @@ fun ClipScreen(
                     )
                 }
 
-                // Nudge buttons
+                // Nudge buttons + Check edges quick button
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -315,6 +461,29 @@ fun ClipScreen(
                     NudgeItem("+1f", modifier = Modifier.weight(1f)) { doNudge(33L) }
                     NudgeItem("+0.1s", modifier = Modifier.weight(1f)) { doNudge(100L) }
                     NudgeItem("+1s", modifier = Modifier.weight(1f)) { doNudge(1000L) }
+                }
+
+                OutlinedButton(
+                    onClick = { viewModel.checkEdges() },
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("clip_check_edges_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.CompareArrows,
+                        contentDescription = "Check edges",
+                        tint = Accent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = "Check edges (preview In then Out)",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = TextPrimary
+                    )
                 }
 
                 // Clip chips & "+ New Clip"
@@ -511,6 +680,7 @@ private fun NudgeItem(label: String, modifier: Modifier = Modifier, onClick: () 
 private fun EdgeCard(
     title: String,
     timeMs: Long,
+    thumbnail: Bitmap?,
     isSelected: Boolean,
     onSelect: () -> Unit,
     onEdit: () -> Unit,
@@ -543,16 +713,33 @@ private fun EdgeCard(
                 }
             }
 
-            Spacer(Modifier.height(4.dp))
+            Spacer(Modifier.height(6.dp))
 
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clickable(onClick = onEdit),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(text = TimeUtil.formatMs(timeMs), fontSize = 15.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
+                if (thumbnail != null) {
+                    Image(
+                        bitmap = thumbnail.asImageBitmap(),
+                        contentDescription = "$title frame thumbnail",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .width(36.dp)
+                            .height(22.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                    )
+                }
+                Text(
+                    text = TimeUtil.formatMs(timeMs),
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TextPrimary,
+                    modifier = Modifier.weight(1f)
+                )
                 Icon(Icons.Default.Edit, contentDescription = null, tint = TextSecondary, modifier = Modifier.size(14.dp))
             }
         }

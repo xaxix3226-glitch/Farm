@@ -12,15 +12,12 @@ import com.example.domain.model.ActiveWordMode
 import com.example.domain.model.CaptionSettings
 import com.example.domain.model.CaptionStyleOverrides
 import com.example.domain.model.CaptionTemplate
-import com.example.domain.model.GroupEntryAnimation
 import com.example.domain.model.HookTitle
 import com.example.domain.model.ManualBreaks
 import com.example.domain.model.TextCard
 import com.example.domain.model.TextCardStyle
 import com.example.domain.model.Word
 import com.example.util.FontRepository
-import kotlin.math.PI
-import kotlin.math.sin
 
 object CaptionRenderer {
 
@@ -110,8 +107,15 @@ object CaptionRenderer {
         val wordsHash = visibleWords.hashCode()
         val breaksHash = manualBreaks.hashCode()
 
+        val effTemplate = if (effectiveMaxWords != template.maxWords) {
+            template.copy(maxWords = effectiveMaxWords)
+        } else {
+            template
+        }
+        val cacheTemplateKey = "${effTemplate.id}:${effTemplate.groupMode}:${effTemplate.maxWords}:${effTemplate.maxLines}"
+
         val groups = if (wordsHash == lastWordsHash &&
-            template.id == lastTemplateId &&
+            cacheTemplateKey == lastTemplateId &&
             breaksHash == lastManualBreaksHash &&
             effectiveSyncMs == lastSyncMs &&
             effectiveMaxWords == lastMaxWords &&
@@ -119,11 +123,6 @@ object CaptionRenderer {
         ) {
             cachedGroups
         } else {
-            val effTemplate = if (effectiveMaxWords != template.maxWords) {
-                template.copy(maxWords = effectiveMaxWords)
-            } else {
-                template
-            }
             val computed = CaptionGrouper.group(
                 words = visibleWords,
                 template = effTemplate,
@@ -132,7 +131,7 @@ object CaptionRenderer {
                 is916 = is916
             )
             lastWordsHash = wordsHash
-            lastTemplateId = template.id
+            lastTemplateId = cacheTemplateKey
             lastManualBreaksHash = breaksHash
             lastSyncMs = effectiveSyncMs
             lastMaxWords = effectiveMaxWords
@@ -143,57 +142,34 @@ object CaptionRenderer {
 
         val activeGroup = CaptionGrouper.findActiveGroup(groups, timeMs) ?: return
 
-        // Resolved Animations
-        val entryAnim = overrides?.entryAnimation ?: template.groupEntry
-        val speedMultiplier = overrides?.animationSpeed?.multiplier ?: 1.0f
-        val animDurationMs = (template.entryMs * speedMultiplier).toLong().coerceAtLeast(1L)
+        // Typographic template setup
+        val isTypographic = template.id == "typographic"
+        val typographicKeywords = if (isTypographic) {
+            RuleBasedKeywordPicker.pick(groups, visibleWords)
+        } else emptySet()
+        val groupIndex = groups.indexOf(activeGroup).coerceAtLeast(0)
+        val keyWordColorForGroup = if (groupIndex % 2 == 0) 0xFFE21B1B else 0xFFFFD400
 
-        val elapsedGroupMs = (timeMs - activeGroup.startMs).coerceAtLeast(0L)
-        val animFraction = (elapsedGroupMs.toFloat() / animDurationMs.toFloat()).coerceIn(0f, 1f)
-
-        var groupScale = 1.0f
-        var groupTranslateY = 0.0f
-        var groupAlpha = 1.0f
-
-        when (entryAnim) {
-            GroupEntryAnimation.FADE -> {
-                groupAlpha = animFraction
-            }
-            GroupEntryAnimation.SOFT_POP -> {
-                val eased = 1f - (1f - animFraction) * (1f - animFraction)
-                groupScale = 0.90f + 0.10f * eased
-                groupAlpha = animFraction
-            }
-            GroupEntryAnimation.SLIDE_UP -> {
-                groupTranslateY = (1f - animFraction) * (frameH * 0.024f)
-                groupAlpha = animFraction
-            }
-            GroupEntryAnimation.BOUNCE -> {
-                groupTranslateY = -sin(animFraction * PI.toFloat()) * (frameH * 0.016f)
-                groupAlpha = 1.0f
-            }
-            GroupEntryAnimation.WIPE -> {
-                groupAlpha = 1.0f
-            }
-            GroupEntryAnimation.NONE -> {}
+        val keyWordLocalIndices: Set<Int>? = if (isTypographic) {
+            activeGroup.words.mapIndexedNotNull { i, w ->
+                val visibleIdx = visibleWords.indexOf(w)
+                val isKey = w.style?.isKey == true || (w.style?.isKey != false && visibleIdx in typographicKeywords)
+                if (isKey) i else null
+            }.toSet()
+        } else {
+            null
         }
 
-        // Exit animation
-        val exitAnim = overrides?.exitAnimation ?: template.exitAnimation
-        val exitDurationMs = (template.exitMs * speedMultiplier).toLong()
-        if (exitDurationMs > 0L && exitAnim == com.example.domain.model.ExitAnimation.FADE) {
-            val remainingMs = activeGroup.endMs - timeMs
-            if (remainingMs in 0..exitDurationMs) {
-                groupAlpha *= (remainingMs.toFloat() / exitDurationMs.toFloat()).coerceIn(0f, 1f)
-            }
-        }
-
-        // Active word determination inside active group
-        val activeWordIndex = activeGroup.words.indexOfFirst { timeMs in it.startMs..it.endMs }.let { idx ->
-            if (idx >= 0) idx
-            else if (timeMs < (activeGroup.words.firstOrNull()?.startMs ?: 0L)) 0
-            else activeGroup.words.lastIndex.coerceAtLeast(0)
-        }
+        // Pure deterministic timeline evaluation (preview & export share exact same output)
+        val timeline = CaptionTimeline.wordStatesAt(
+            group = activeGroup,
+            template = template,
+            overrides = overrides,
+            timeMs = timeMs,
+            keyWordIndicesInGroup = keyWordLocalIndices
+        )
+        if (!timeline.isGroupVisible) return
+        val activeWordIndex = timeline.activeWordIndex
 
         // Base font & size setup (Resolved: override -> template)
         val resolvedSizeScale = overrides?.sizeScale ?: settings.sizeScale
@@ -207,15 +183,8 @@ object CaptionRenderer {
         val resolvedTextColor = overrides?.textColor ?: template.textColor
         val textAlphaMultiplier = (overrides?.textOpacity ?: 1.0f).coerceIn(0f, 1f)
 
-        // Typographic template setup
-        val isTypographic = template.id == "typographic"
-        val typographicKeywords = if (isTypographic) {
-            RuleBasedKeywordPicker.pick(groups, visibleWords)
-        } else emptySet()
-        val groupIndex = groups.indexOf(activeGroup).coerceAtLeast(0)
-        val keyWordColorForGroup = if (groupIndex % 2 == 0) 0xFFE21B1B else 0xFFFFD400
-
         data class RenderWord(
+            val localIndex: Int,
             val globalIndex: Int,
             val rawWord: Word,
             val displayText: String,
@@ -229,7 +198,7 @@ object CaptionRenderer {
             val color: Int,
             val hasActiveBox: Boolean,
             val hasUnderline: Boolean,
-            val wordScale: Float
+            val timelineState: WordTimelineState
         )
 
         val renderWords = mutableListOf<RenderWord>()
@@ -238,7 +207,8 @@ object CaptionRenderer {
             val word = activeGroup.words[i]
             val globalIdx = words.indexOf(word)
             val visibleIdx = visibleWords.indexOf(word)
-            val isWordActive = i == activeWordIndex
+            val wordState = timeline.wordStates[i]
+            val isWordActive = wordState.isActive
             val isWordSelected = selectedWordIndices.contains(globalIdx)
 
             val isKeyWord = if (isTypographic) {
@@ -262,19 +232,13 @@ object CaptionRenderer {
                 else -> word.text
             }
 
-            var wordScale = (word.style?.scale ?: 1.0f).coerceIn(0.6f, 2.5f)
-            if (isTypographic) {
-                if (isKeyWord) {
-                    val popElapsed = (timeMs - activeGroup.startMs).coerceAtLeast(0L)
-                    val popScale = if (popElapsed in 0..140L) 0.85f + 0.15f * (popElapsed.toFloat() / 140f) else 1.0f
-                    wordScale = 2.2f * popScale
-                } else {
-                    wordScale = 0.60f
-                }
-            } else if (isWordActive && resolvedActiveWordMode == ActiveWordMode.SCALE) {
-                wordScale *= 1.15f
+            // Measure resting layout scale (animated scaling is applied via Canvas around word center so layout space stays reserved and steady)
+            val restWordScale = if (isTypographic) {
+                if (isKeyWord) 2.2f else 0.60f
+            } else {
+                (word.style?.scale ?: 1.0f).coerceIn(0.6f, 2.5f)
             }
-            val wordFontSize = baseFontSizePx * wordScale
+            val wordFontSize = baseFontSizePx * restWordScale
 
             val targetBaseTypeface = if (word.style?.fontId != null) {
                 FontRepository.resolve(context, word.style.fontId)
@@ -334,6 +298,7 @@ object CaptionRenderer {
 
             renderWords.add(
                 RenderWord(
+                    localIndex = i,
                     globalIndex = globalIdx,
                     rawWord = word,
                     displayText = text,
@@ -347,7 +312,7 @@ object CaptionRenderer {
                     color = wordColor,
                     hasActiveBox = hasActiveBox,
                     hasUnderline = hasUnderline,
-                    wordScale = wordScale
+                    timelineState = wordState
                 )
             )
         }
@@ -405,16 +370,15 @@ object CaptionRenderer {
         val centerY = frameH * posY
 
         canvas.save()
-        canvas.translate(centerX, centerY + groupTranslateY)
-        canvas.scale(groupScale, groupScale)
+        canvas.translate(centerX, centerY + timeline.groupTranslateY * frameH)
+        canvas.scale(timeline.groupScale, timeline.groupScale)
 
-        // WIPE animation clip: left-to-right reveal over animDurationMs (120ms)
-        val isWipe = entryAnim == GroupEntryAnimation.WIPE
-        if (isWipe) {
+        // Group-level WIPE clip: left-to-right reveal
+        if (timeline.groupWipeFraction < 0.999f) {
             val maxLineW = lines.maxOfOrNull { it.totalWidth } ?: frameW.toFloat()
             val minX = -maxLineW / 2f - 40f
             val maxX = maxLineW / 2f + 40f
-            val clipRight = minX + (maxX - minX) * animFraction
+            val clipRight = minX + (maxX - minX) * timeline.groupWipeFraction.coerceIn(0f, 1f)
             canvas.clipRect(minX, -totalBlockHeight, clipRight, totalBlockHeight)
         }
 
@@ -445,7 +409,7 @@ object CaptionRenderer {
 
             val maxLineW = lines.maxOfOrNull { it.totalWidth } ?: 0f
             boxPaint.color = boxCol.toInt()
-            boxPaint.alpha = (groupAlpha * boxOp * 255).toInt().coerceIn(0, 255)
+            boxPaint.alpha = (timeline.groupAlpha * boxOp * 255).toInt().coerceIn(0, 255)
             boxRect.set(
                 -maxLineW / 2f - pad,
                 -totalBlockHeight / 2f - pad * 0.6f,
@@ -465,16 +429,37 @@ object CaptionRenderer {
             var wordX = -line.totalWidth / 2f
 
             for (rw in line.words) {
-                val effectiveAlpha = (groupAlpha * textAlphaMultiplier * 255).toInt().coerceIn(0, 255)
+                val ws = rw.timelineState
+
+                // Unspoken / invisible words reserve their layout slot (wordX advances) without painting
+                if (!ws.visible || ws.alpha <= 0.001f) {
+                    wordX += rw.width + baseSpaceWidth
+                    continue
+                }
+
+                val effectiveAlpha = (ws.alpha * textAlphaMultiplier * 255).toInt().coerceIn(0, 255)
 
                 canvas.save()
-                canvas.translate(wordX, baselineY)
+                canvas.translate(wordX + ws.translateX * frameW, baselineY + ws.translateY * frameH)
+
+                if (ws.scale != 1.0f) {
+                    canvas.scale(ws.scale, ws.scale, rw.width / 2f, -rw.height * 0.35f)
+                }
+
+                // Per-word WIPE clip (left-to-right over word entry duration)
+                if (ws.wipeFraction < 0.999f) {
+                    val padX = maxOf(outlineStrokePx * 2f, frameW * 0.025f)
+                    val minWipeX = -padX
+                    val maxWipeX = rw.width + padX
+                    val clipRight = minWipeX + (maxWipeX - minWipeX) * ws.wipeFraction.coerceIn(0f, 1f)
+                    canvas.clipRect(minWipeX, -rw.height * 1.3f, clipRight, rw.height * 0.5f)
+                }
 
                 // Word box background for Highlight Box / BOX active word mode
                 if (rw.hasActiveBox) {
                     val boxCol = overrides?.highlightColor ?: template.box?.color ?: 0xFF5BE49B
                     boxPaint.color = boxCol.toInt()
-                    boxPaint.alpha = (groupAlpha * 255).toInt().coerceIn(0, 255)
+                    boxPaint.alpha = (ws.alpha * 255).toInt().coerceIn(0, 255)
                     val boxPadH = frameW * 0.015f * resolvedSizeScale
                     val boxPadV = frameH * 0.006f * resolvedSizeScale
                     val cornerR = frameH * 0.008f * resolvedSizeScale
@@ -498,7 +483,7 @@ object CaptionRenderer {
                         strokeJoin = Paint.Join.ROUND
                         strokeCap = Paint.Cap.ROUND
                         color = outlineCol.toInt()
-                        alpha = (groupAlpha * outlineOp * 255).toInt().coerceIn(0, 255)
+                        alpha = (ws.alpha * outlineOp * 255).toInt().coerceIn(0, 255)
                     }
                     canvas.drawText(rw.displayText, 0f, 0f, outlinePaint)
                 }
@@ -513,14 +498,14 @@ object CaptionRenderer {
                     alpha = effectiveAlpha
                     if (isTypographic) {
                         if (rw.isKeyWord) {
-                            // Hard shadow for key word
-                            setShadowLayer(frameH * 0.002f, 0f, frameH * 0.004f, 0xCC000000.toInt())
+                            val sA = (0xCC * ws.alpha).toInt().coerceIn(0, 255)
+                            setShadowLayer(frameH * 0.002f, 0f, frameH * 0.004f, sA shl 24)
                         } else {
-                            // Soft shadow for connecting words
-                            setShadowLayer(frameH * 0.006f, 0f, frameH * 0.002f, 0x99000000.toInt())
+                            val sA = (0x99 * ws.alpha).toInt().coerceIn(0, 255)
+                            setShadowLayer(frameH * 0.006f, 0f, frameH * 0.002f, sA shl 24)
                         }
                     } else if (hasShadow) {
-                        val sA = (shadowOpacity * groupAlpha * 255).toInt().coerceIn(0, 255)
+                        val sA = (shadowOpacity * ws.alpha * 255).toInt().coerceIn(0, 255)
                         val sCol = (shadowColorLong.toInt() and 0x00FFFFFF) or (sA shl 24)
                         setShadowLayer(shadowBlurPx, shadowDxPx, shadowDyPx, sCol)
                     } else {

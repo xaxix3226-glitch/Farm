@@ -96,6 +96,8 @@ class SharpnessAndEncodingTest {
         )
         assertEquals(SharpnessRating.SOFT, assessment.rating)
         assertTrue(assessment.badgeText.contains("Soft"))
+        assertTrue(assessment.explanationText.contains("Picture sharpness: Soft means your video is being stretched"))
+        assertTrue(assessment.explanationText.contains("Fit layout"))
         assertEquals(SharpnessTipAction.SwitchToFitBlur, assessment.primaryAction)
         assertEquals(SharpnessTipAction.SwitchToSplit, assessment.secondaryAction)
         assertTrue(assessment.tipMessage!!.contains("blurred background", ignoreCase = true))
@@ -125,7 +127,7 @@ class SharpnessAndEncodingTest {
         val capVertical = SharpnessMeter.softZoomCapScale(Layout.Fill(), 1080, 1920, 1080, 1920)
         assertEquals(1.6f, capVertical, 0.03f)
 
-        // Base 1920x1080 Fit 56% -> baseU = 1080/1920 * ... Wait: window height = 0.56*1920 = 1075px -> baseU ~ 1.0
+        // Base 1920x1080 Fit 56% -> baseU ~ 1.0 -> cap >= 1.55x
         val capLandscapeFit = SharpnessMeter.softZoomCapScale(
             Layout.Fit(window = VideoWindow(heightPct = 56f), background = Background.Blur()),
             1920,
@@ -135,20 +137,20 @@ class SharpnessAndEncodingTest {
         )
         assertTrue(capLandscapeFit >= 1.55f)
 
-        // Already soft base upscale (1920x1080 Fill = 1.78x) -> cap clamps to 1.0x
+        // Already soft base upscale (1920x1080 Fill = 1.78x) -> raw cap clamps to 1.0x
         val capLandscapeFill = SharpnessMeter.softZoomCapScale(Layout.Fill(), 1920, 1080, 1080, 1920)
         assertEquals(1.0f, capLandscapeFill, 0.01f)
     }
 
     @Test
-    fun autoZoomPlanner_respectsSoftCapScale() {
+    fun autoZoomPlanner_respectsSoftCapScaleWith112Floor() {
         val words = listOf(
             Word("This", 500L, 700L),
             Word("is", 750L, 900L),
             Word("crazy!", 950L, 1300L),
             Word("Secret!", 2500L, 3000L)
         )
-        val cap = 1.15f
+        val cap = 1.22f
         val moments = AutoZoomPlanner.plan(
             words = words,
             clipDurationMs = 10_000L,
@@ -158,6 +160,33 @@ class SharpnessAndEncodingTest {
         assertTrue(moments.isNotEmpty())
         moments.forEach { m ->
             assertTrue("Moment ${m.type} scale ${m.toScale} exceeded softCap $cap", m.toScale <= cap + 0.001f)
+            assertTrue("Moment ${m.type} scale ${m.toScale} fell below 1.12x", m.toScale >= 1.12f - 0.001f)
+        }
+
+        // Tighter cap (below 1.12) still floors every planned moment at 1.12x so zoom remains visible
+        val tightCap = 1.08f
+        val tightMoments = AutoZoomPlanner.plan(
+            words = words,
+            clipDurationMs = 10_000L,
+            settings = ZoomSettings(mode = ZoomMode.AUTO, intensity = ZoomIntensity.LOTS),
+            softCapScale = tightCap
+        )
+        assertTrue(tightMoments.isNotEmpty())
+        tightMoments.forEach { m ->
+            assertEquals(1.12f, m.toScale, 0.001f)
+        }
+
+        // Even when raw softCap is 1.0x, planner floors at 1.12x (and sharpness meter warns)
+        val flooredMoments = AutoZoomPlanner.plan(
+            words = words,
+            clipDurationMs = 10_000L,
+            settings = ZoomSettings(mode = ZoomMode.AUTO, intensity = ZoomIntensity.LOTS),
+            softCapScale = 1.0f
+        )
+        assertTrue("Expected visible 1.12x moments even when softCap is 1.0x", flooredMoments.isNotEmpty())
+        flooredMoments.forEach { m ->
+            assertTrue(m.toScale >= 1.12f - 0.001f)
+            assertTrue(m.toScale <= 1.121f)
         }
     }
 

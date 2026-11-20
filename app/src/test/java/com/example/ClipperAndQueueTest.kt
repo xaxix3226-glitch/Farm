@@ -1,5 +1,6 @@
 package com.example
 
+import androidx.work.NetworkType
 import com.example.audio.ClipAudioProcessor
 import com.example.audio.LoudnessMeter
 import com.example.domain.caption.HookTitleRenderer
@@ -11,6 +12,7 @@ import com.example.domain.model.HookTitleDuration
 import com.example.domain.model.HookTitleStyle
 import com.example.domain.model.JobSettings
 import com.example.domain.model.QueueSettings
+import com.example.domain.model.RunConstraint
 import com.example.domain.model.Word
 import com.example.domain.transcription.SentenceSnapper
 import com.example.export.FadeVideoEffect
@@ -217,5 +219,20 @@ class ClipperAndQueueTest {
         val scheduled = QueueSettings(scheduleEnabled = true, startHour = 23, startMinute = 59)
         val delay = QueueScheduler.computeInitialDelayMs(scheduled, 1_700_000_000_000L)
         assertTrue(delay in 1L..(24L * 3600L * 1000L))
+    }
+
+    @Test
+    fun queueScheduler_onlineAnytimeAllowsMobileDataWithConnectedConstraint() {
+        val anytimeConstraints = QueueScheduler.buildConstraints(
+            settings = QueueSettings(runWhen = RunConstraint.ANYTIME),
+            requiresOnline = true
+        )
+        assertEquals(NetworkType.CONNECTED, anytimeConstraints.requiredNetworkType)
+
+        val wifiOnlyConstraints = QueueScheduler.buildConstraints(
+            settings = QueueSettings(runWhen = RunConstraint.WIFI_ONLY),
+            requiresOnline = true
+        )
+        assertEquals(NetworkType.UNMETERED, wifiOnlyConstraints.requiredNetworkType)
     }
 }
