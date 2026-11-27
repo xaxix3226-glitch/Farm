@@ -4,7 +4,6 @@ import com.example.domain.model.Clip
 import com.example.domain.model.TextCard
 import com.example.domain.model.TextCardStyle
 import com.example.domain.model.Word
-import com.example.domain.model.ZoomMoment
 import java.util.UUID
 
 object TextCardPlanner {
@@ -22,8 +21,6 @@ object TextCardPlanner {
             "lots" -> 5000L
             else -> 8000L
         }
-
-        val zoomMoments = clip.zoomMoments.filter { it.enabled }
 
         // Find candidate punchy moments:
         // 2 to 4 words following a pause of >= 500 ms, OR containing numbers/percentages with their unit
@@ -100,24 +97,8 @@ object TextCardPlanner {
             // Duration 1.2 to 2 s, extended to cover the spoken words
             val targetDuration = maxOf(spokenDuration + 200L, 1400L).coerceIn(1200L, 2200L)
 
-            var cardStart = rawStartMs - 60L
+            val cardStart = (rawStartMs - 60L).coerceAtLeast(1500L)
             val cardDuration = targetDuration
-
-            // Rule: never overlap a zoom move's peak (shift by up to 400 ms)
-            for (zoom in zoomMoments) {
-                val peakTime = zoom.startMs + zoom.durationMs
-                val cardEnd = cardStart + cardDuration
-                if (peakTime in cardStart..cardEnd) {
-                    // Overlaps peak! Shift by up to 400ms
-                    if (peakTime - cardStart < cardEnd - peakTime) {
-                        // Shift earlier
-                        cardStart = (peakTime - cardDuration - 50L).coerceAtLeast(1500L)
-                    } else {
-                        // Shift later
-                        cardStart = (peakTime + 50L).coerceAtMost(clipDurationMs - cardDuration - 1000L)
-                    }
-                }
-            }
 
             val cardText = slice.joinToString(" ") { it.text }
             val cardStyle = styles[idx % styles.size]

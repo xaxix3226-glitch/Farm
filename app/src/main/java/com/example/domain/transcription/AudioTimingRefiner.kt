@@ -5,8 +5,8 @@ import kotlin.math.sqrt
 
 /**
  * Audio timing refinement and Voice Activity Detection (VAD) for Clip Farm.
- * - Pre-pass VAD: skips long silences and re-adds time offsets.
- * - Hallucination filter: drops repeated identical segments and phantom phrases in silence.
+ * - Pre-pass VAD: detects actual speech segments and returns empty on pure silence/music.
+ * - Hallucination filter: drops repeated identical segments/sentences and phantom phrases in silence.
  * - Timing refinement: snaps each word's start to the nearest speech onset in audio energy
  *   (10 ms hop, within +/-120 ms), enforcing monotonic, non-overlapping times.
  */
@@ -15,19 +15,35 @@ object AudioTimingRefiner {
     val PHANTOM_PHRASES = setOf(
         "thanks for watching",
         "thank you for watching",
+        "thank you very much for watching",
+        "thanks for listening",
+        "thank you for listening",
         "subtitles by",
+        "captions by",
         "please subscribe",
         "like and subscribe",
+        "subscribe to the channel",
+        "hit the bell",
         "see you next time",
+        "thank you",
         "you",
         "bye",
-        "thank you"
+        "music",
+        "applause",
+        "silence"
     )
+
+    private val CLEAN_TOKEN_REGEX = Regex("""[^\p{L}\p{N}]+""")
+    private val CLEAN_FULL_REGEX = Regex("""[^\p{L}\p{N} ]+""")
+
+    private fun normalizeToken(text: String): String {
+        return text.trim().lowercase().replace(CLEAN_TOKEN_REGEX, "")
+    }
 
     /**
      * Energy-based Voice Activity Detection & Silence Skipping.
      * Computes RMS energy in 20 ms frames (320 samples at 16 kHz).
-     * Returns speech segments as list of (startSample, endSample).
+     * Returns speech segments as list of (startSample, endSample), or emptyList() if pure silence.
      */
     fun detectSpeechSegments(
         samples: FloatArray,
@@ -37,11 +53,17 @@ object AudioTimingRefiner {
     ): List<Pair<Int, Int>> {
         if (samples.isEmpty()) return emptyList()
 
-        val frameSize = sampleRate / 50 // 20 ms = 320 samples
+        val frameSize = (sampleRate / 50).coerceAtLeast(1) // 20 ms = 320 samples at 16 kHz
         val numFrames = samples.size / frameSize
-        if (numFrames == 0) return listOf(Pair(0, samples.size))
+        if (numFrames == 0) {
+            var sumSq = 0.0
+            for (s in samples) sumSq += s * s
+            val rms = sqrt(sumSq / samples.size).toFloat()
+            return if (rms >= silenceThresholdRms) listOf(Pair(0, samples.size)) else emptyList()
+        }
 
         val frameIsSpeech = BooleanArray(numFrames)
+        var anySpeech = false
 
         for (f in 0 until numFrames) {
             val start = f * frameSize
@@ -51,8 +73,13 @@ object AudioTimingRefiner {
                 sumSq += s * s
             }
             val rms = sqrt(sumSq / frameSize).toFloat()
-            frameIsSpeech[f] = rms >= silenceThresholdRms
+            if (rms >= silenceThresholdRms) {
+                frameIsSpeech[f] = true
+                anySpeech = true
+            }
         }
+
+        if (!anySpeech) return emptyList()
 
         val segments = mutableListOf<Pair<Int, Int>>()
         var inSpeech = false
@@ -72,7 +99,9 @@ object AudioTimingRefiner {
                     if (silenceCount * frameSize >= minSilenceSamples || f == numFrames - 1) {
                         inSpeech = false
                         val segEndFrame = minOf(numFrames, f - silenceCount + 5) // 100ms lead-out
-                        segments.add(Pair(segStartFrame * frameSize, segEndFrame * frameSize))
+                        if (segEndFrame > segStartFrame) {
+                            segments.add(Pair(segStartFrame * frameSize, segEndFrame * frameSize))
+                        }
                     }
                 }
             }
@@ -81,16 +110,68 @@ object AudioTimingRefiner {
             segments.add(Pair(segStartFrame * frameSize, samples.size))
         }
 
-        return if (segments.isEmpty()) listOf(Pair(0, samples.size)) else segments
+        return segments
     }
 
     /**
-     * Filters hallucinations: drops repeated identical segments and phantom phrases.
+     * Checks whether an audio sub-window `[startSample, endSample)` contains speech above RMS threshold.
+     */
+    fun hasSpeechEnergy(
+        samples: FloatArray,
+        startSample: Int = 0,
+        endSample: Int = samples.size,
+        silenceThresholdRms: Float = 0.010f
+    ): Boolean {
+        val safeStart = startSample.coerceIn(0, samples.size)
+        val safeEnd = endSample.coerceIn(safeStart, samples.size)
+        if (safeEnd <= safeStart) return false
+
+        val step = 320 // 20ms at 16kHz
+        var pos = safeStart
+        while (pos < safeEnd) {
+            val winEnd = minOf(pos + step, safeEnd)
+            var sumSq = 0.0
+            for (i in pos until winEnd) {
+                val s = samples[i]
+                sumSq += s * s
+            }
+            val rms = sqrt(sumSq / (winEnd - pos)).toFloat()
+            if (rms >= silenceThresholdRms) return true
+            pos = winEnd
+        }
+        return false
+    }
+
+    /**
+     * Drops words whose audio range has zero speech energy (silent sections).
+     */
+    fun filterWordsInSilence(
+        words: List<Word>,
+        pcm: FloatArray,
+        sampleRate: Int = 16000,
+        silenceThresholdRms: Float = 0.010f
+    ): List<Word> {
+        if (words.isEmpty() || pcm.isEmpty()) return words
+        val marginSamples = (sampleRate * 80) / 1000 // 80ms pad around word timestamp
+        return words.filter { w ->
+            val s = (((w.startMs * sampleRate) / 1000L).toInt() - marginSamples).coerceIn(0, pcm.size)
+            val e = (((w.endMs * sampleRate) / 1000L).toInt() + marginSamples).coerceIn(s, pcm.size)
+            hasSpeechEnergy(pcm, s, e, silenceThresholdRms)
+        }
+    }
+
+    /**
+     * Filters hallucinations:
+     * - Drops full-clip phantom phrases ("thank you for watching", etc.)
+     * - Drops phantom phrases at boundaries, in small clips, or surrounded by >= 1.2s of silence
+     * - Collapses repeated identical loops (1..12 tokens, e.g. repeating sentences or phrases)
      */
     fun filterHallucinations(words: List<Word>): List<Word> {
         if (words.isEmpty()) return emptyList()
 
-        val fullText = words.joinToString(" ") { it.text.trim().lowercase().replace(Regex("[^a-z0-9 ]"), "") }.trim()
+        val fullText = words.joinToString(" ") {
+            it.text.trim().lowercase().replace(CLEAN_FULL_REGEX, "")
+        }.trim()
 
         // 1. Check if the entire transcription is a known phantom phrase
         for (phantom in PHANTOM_PHRASES) {
@@ -99,7 +180,7 @@ object AudioTimingRefiner {
             }
         }
 
-        // 2. Drop phrase phantoms matching PHANTOM_PHRASES at boundaries or in small clips
+        // 2. Drop phantom phrases at boundaries, in short clips, or isolated over silence
         val afterPhantom = mutableListOf<Word>()
         var i = 0
         while (i < words.size) {
@@ -107,10 +188,14 @@ object AudioTimingRefiner {
             for (phantom in PHANTOM_PHRASES) {
                 val phantomTokens = phantom.split(" ")
                 if (i + phantomTokens.size <= words.size) {
-                    val sub = words.subList(i, i + phantomTokens.size)
-                        .map { it.text.trim().lowercase().replace(Regex("[^a-z0-9]"), "") }
+                    val sub = words.subList(i, i + phantomTokens.size).map { normalizeToken(it.text) }
                     if (sub == phantomTokens) {
-                        if (i == 0 || i + phantomTokens.size == words.size || words.size <= 6) {
+                        val gapBefore = if (i > 0) words[i].startMs - words[i - 1].endMs else Long.MAX_VALUE
+                        val afterIdx = i + phantomTokens.size
+                        val gapAfter = if (afterIdx < words.size) words[afterIdx].startMs - words[afterIdx - 1].endMs else Long.MAX_VALUE
+                        val isolatedInSilence = gapBefore >= 1200L || gapAfter >= 1200L
+                        val multiWordPhantom = phantomTokens.size >= 2
+                        if (i == 0 || afterIdx == words.size || words.size <= 6 || (multiWordPhantom && isolatedInSilence)) {
                             i += phantomTokens.size
                             matchedPhantom = true
                             break
@@ -124,39 +209,36 @@ object AudioTimingRefiner {
             }
         }
 
-        // 3. Drop loop repetition hallucinations (repeated n-grams 1..4 repeated >= 3 times)
+        // 3. Drop loop repetition hallucinations:
+        //    - Short n-grams (1..2 tokens) repeated >= 3 times consecutively
+        //    - Longer clauses/sentences (3..12 tokens) repeated >= 2 times consecutively
         val deduplicated = mutableListOf<Word>()
         var j = 0
         while (j < afterPhantom.size) {
             var loopFound = false
-            for (n in 1..4) {
-                if (j + 2 * n <= afterPhantom.size) {
-                    val pattern = afterPhantom.subList(j, j + n)
-                        .map { it.text.trim().lowercase().replace(Regex("[^a-z0-9]"), "") }
-                    val next1 = afterPhantom.subList(j + n, j + 2 * n)
-                        .map { it.text.trim().lowercase().replace(Regex("[^a-z0-9]"), "") }
-                    if (pattern == next1) {
-                        var repeats = 2
-                        var cursor = j + 2 * n
-                        while (cursor + n <= afterPhantom.size) {
-                            val candidate = afterPhantom.subList(cursor, cursor + n)
-                                .map { it.text.trim().lowercase().replace(Regex("[^a-z0-9]"), "") }
-                            if (candidate == pattern) {
-                                repeats++
-                                cursor += n
-                            } else {
-                                break
-                            }
-                        }
-                        if (repeats >= 3) {
-                            // Keep only the first occurrence of the pattern
-                            for (k in 0 until n) {
-                                deduplicated.add(afterPhantom[j + k])
-                            }
-                            j = cursor
-                            loopFound = true
+            for (n in 12 downTo 1) {
+                val minRepeats = if (n >= 3) 2 else 3
+                if (j + minRepeats * n <= afterPhantom.size) {
+                    val pattern = afterPhantom.subList(j, j + n).map { normalizeToken(it.text) }
+                    if (pattern.all { it.isBlank() }) continue
+                    var repeats = 1
+                    var cursor = j + n
+                    while (cursor + n <= afterPhantom.size) {
+                        val candidate = afterPhantom.subList(cursor, cursor + n).map { normalizeToken(it.text) }
+                        if (candidate == pattern) {
+                            repeats++
+                            cursor += n
+                        } else {
                             break
                         }
+                    }
+                    if (repeats >= minRepeats) {
+                        for (k in 0 until n) {
+                            deduplicated.add(afterPhantom[j + k])
+                        }
+                        j = cursor
+                        loopFound = true
+                        break
                     }
                 }
             }

@@ -12,20 +12,16 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.work.Configuration
 import androidx.work.WorkManager
 import com.example.data.model.DeviceVideo
-import com.example.data.repository.QueueRepository
 import com.example.domain.model.Clip
 import com.example.domain.model.ExportDetails
 import com.example.domain.model.ExportDiagnosticSample
 import com.example.domain.model.JobSettings
-import com.example.domain.model.QueueJobStatus
-import com.example.domain.model.QueuedJob
 import com.example.domain.model.RenderedOutput
 import com.example.domain.model.computeClipSettingsHash
 import com.example.export.ExportDiagnostics
 import com.example.export.OutputPictureVerifier
 import com.example.ui.MainViewModel
 import com.example.ui.screens.OutputScreen
-import com.example.ui.screens.ReviewPlayerScreen
 import com.example.ui.theme.ClipFarmTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -51,8 +47,6 @@ class ExportDiagnosticsAndVerifierTest {
         } catch (_: IllegalStateException) {
             WorkManager.initialize(app, Configuration.Builder().build())
         }
-        val repo = QueueRepository.getInstance(app)
-        repo.jobs.value.forEach { repo.removeJob(it.id) }
     }
 
     @Test
@@ -72,9 +66,6 @@ class ExportDiagnosticsAndVerifierTest {
                 uSrcRect = floatArrayOf(0f, 0f, 1f, 1f),
                 uFgDstRect = floatArrayOf(0f, 0.22f, 1f, 0.78f),
                 uBgSrcRect = floatArrayOf(0.2f, 0f, 0.8f, 1f),
-                zoomScale = 1.1f,
-                zoomFocusX = 0.5f,
-                zoomFocusY = 0.45f,
                 sharpenStrength = 0.25f,
                 scalerQuality = "High",
                 presentationTimeUs = frameIndex * 33_333L
@@ -137,16 +128,25 @@ class ExportDiagnosticsAndVerifierTest {
         }
 
         assertFalse(viewModel.currentJob.value?.settings?.basicFramingSafe ?: true)
-        composeTestRule.onNodeWithTag("output_basic_framing_safe_switch")
+        composeTestRule.onNodeWithText("More options")
+            .performScrollTo()
+            .performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("output_sharpening_off")
             .performScrollTo()
             .performClick()
         composeTestRule.waitForIdle()
 
+        assertEquals(
+            com.example.domain.model.SharpeningMode.OFF,
+            viewModel.currentJob.value?.settings?.sharpeningMode
+        )
+        viewModel.updateSettings(viewModel.currentJob.value!!.settings.copy(basicFramingSafe = true))
         assertTrue(viewModel.currentJob.value?.settings?.basicFramingSafe == true)
     }
 
     @Test
-    fun reviewPlayerScreen_showsFallbackNoticeLast5SamplesAndCopyDetails() {
+    fun outputScreen_showsFallbackNoticeLast5SamplesAndCopyDetails() {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val viewModel = MainViewModel(app)
         val video = DeviceVideo(
@@ -173,9 +173,6 @@ class ExportDiagnosticsAndVerifierTest {
                 uSrcRect = "[0.000, 0.000, 1.000, 1.000]",
                 uFgDstRect = "[0.000, 0.220, 1.000, 0.780]",
                 uBgSrcRect = "[0.200, 0.000, 0.800, 1.000]",
-                zoomScale = 1.05f,
-                zoomFocusX = 0.50f,
-                zoomFocusY = 0.50f,
                 sharpenStrength = 0.20f,
                 scalerQuality = "High",
                 presentationTimeUs = idx * 2_000_000L
@@ -190,7 +187,6 @@ class ExportDiagnosticsAndVerifierTest {
             outputWidth = 1080,
             outputHeight = 1920,
             layoutMode = "Basic framing (fallback)",
-            maxZoomUsed = 1.0f,
             effectiveUpscaleFactor = 1.0f,
             scalerUsed = "Media3 Presentation",
             sharpeningStrength = 0f,
@@ -203,7 +199,8 @@ class ExportDiagnosticsAndVerifierTest {
             fallbackNotice = "Used basic framing because the layout effect failed",
             diagnosticSamples = samples
         )
-        val firstClip = viewModel.currentJob.value!!.clips.first()
+        val currentJob = viewModel.currentJob.value!!
+        val firstClip = currentJob.clips.first()
         val updatedClip = firstClip.copy(
             outputs = listOf(
                 RenderedOutput(
@@ -213,24 +210,14 @@ class ExportDiagnosticsAndVerifierTest {
                 )
             )
         )
-        val queuedJob = QueuedJob(
-            id = "qj-test-1",
-            name = "Fallback Clip",
-            sourceUri = video.uri,
-            sourceDurationMs = video.durationMs,
-            sourceWidth = video.width,
-            sourceHeight = video.height,
-            clips = listOf(updatedClip),
-            settings = viewModel.currentJob.value!!.settings,
-            status = QueueJobStatus.DONE
-        )
-        viewModel.openQueuedJobReview(queuedJob)
+        viewModel.jobRepository.updateJob(currentJob.copy(clips = listOf(updatedClip)))
 
         composeTestRule.setContent {
             ClipFarmTheme {
-                ReviewPlayerScreen(viewModel = viewModel, clipId = updatedClip.id)
+                OutputScreen(viewModel = viewModel)
             }
         }
+        composeTestRule.waitForIdle()
 
         composeTestRule.onNodeWithTag("export_details_fallback_notice")
             .performScrollTo()

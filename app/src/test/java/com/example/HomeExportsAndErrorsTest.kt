@@ -7,24 +7,20 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.Configuration
 import androidx.work.WorkManager
 import com.example.data.repository.JobRepository
-import com.example.data.repository.QueueRepository
 import com.example.domain.model.Clip
 import com.example.domain.model.ClipStatus
 import com.example.domain.model.Job
 import com.example.domain.model.JobSettings
-import com.example.domain.model.JobStepType
-import com.example.domain.model.QueueJobStatus
-import com.example.domain.model.QueueMode
-import com.example.domain.model.QueuedJob
 import com.example.domain.model.RenderedOutput
 import com.example.domain.model.WizardStep
 import com.example.ui.ClipFarmApp
 import com.example.ui.MainViewModel
-import com.example.ui.screens.CaptionStudioScreen
+import com.example.ui.screens.CaptionsScreen
 import com.example.ui.screens.ImportScreen
 import com.example.ui.theme.ClipFarmTheme
 import com.example.util.AppErrorReporter
@@ -65,7 +61,6 @@ class HomeExportsAndErrorsTest {
         AppErrorReporter.clearAll()
         File(app.filesDir, "last_job.json").delete()
         File(app.filesDir, "projects.json").delete()
-        File(app.filesDir, "jobs_queue.json").delete()
     }
 
     @Test
@@ -112,7 +107,7 @@ class HomeExportsAndErrorsTest {
                 )
             )
         )
-        repo.updateJob(created.copy(clips = listOf(renderedClip), inReviewStage = true))
+        repo.updateJob(created.copy(clips = listOf(renderedClip), currentStepId = WizardStep.EXPORT.id))
 
         repo.renameProject(created.id, "Podcast Ep 12")
         assertEquals("Podcast Ep 12", repo.recentProjects.value.first { it.id == created.id }.name)
@@ -135,41 +130,6 @@ class HomeExportsAndErrorsTest {
     }
 
     @Test
-    fun queueRepository_markOutputsDeletedByUri_marksClipOutdatedAndOutputDeleted() {
-        val queueRepo = QueueRepository.getInstance(app)
-        val uri = "content://media/external/video/media/7744"
-        val job = QueuedJob(
-            id = "q_del_1",
-            name = "Queue Test",
-            sourceUri = "content://source/q1",
-            sourceDurationMs = 20_000L,
-            mode = QueueMode.AUTO_EXPORT,
-            status = QueueJobStatus.DONE,
-            clips = listOf(
-                Clip(
-                    id = "c1",
-                    title = "Clip 1",
-                    startMs = 0L,
-                    endMs = 10_000L,
-                    status = ClipStatus.DONE,
-                    renderHash = "hash_1",
-                    outputs = listOf(RenderedOutput(label = "Main", uriString = uri))
-                )
-            )
-        )
-        queueRepo.enqueue(job)
-        queueRepo.markOutputsDeletedByUri(setOf(uri))
-
-        val stored = queueRepo.jobs.value.first { it.id == "q_del_1" }
-        val storedClip = stored.clips.first()
-        assertTrue(storedClip.outputs.first().fileDeleted)
-        assertTrue(storedClip.outdated)
-        assertNull(storedClip.renderHash)
-        assertTrue(JobStepType.OUTPUT in stored.outdatedSteps)
-        queueRepo.removeJob("q_del_1")
-    }
-
-    @Test
     fun clipFarmApp_startsOnHomeScreen_andOpensNewVideoAndDiagnostics() {
         val viewModel = MainViewModel(app)
         AppErrorReporter.reportNotice("Startup", "Diagnostics test entry", showBanner = false)
@@ -185,11 +145,12 @@ class HomeExportsAndErrorsTest {
         composeTestRule.onNodeWithTag("home_title").assertIsDisplayed()
         composeTestRule.onNodeWithTag("home_storage_summary").assertIsDisplayed()
         composeTestRule.onNodeWithTag("home_new_video_button").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("home_my_exports_row").assertExists()
-        composeTestRule.onNodeWithTag("home_settings_diagnostics_row").assertExists()
+        composeTestRule.onNodeWithTag("home_queue_card").assertExists()
+        composeTestRule.onNodeWithTag("home_my_exports_button").assertExists()
+        composeTestRule.onNodeWithTag("home_diagnostics_button").assertExists()
 
         // Navigate to Settings and Diagnostics
-        composeTestRule.onNodeWithTag("home_settings_diagnostics_row").performClick()
+        composeTestRule.onNodeWithTag("home_diagnostics_button").performClick()
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("settings_diagnostics_screen").assertIsDisplayed()
         composeTestRule.onNodeWithText("Diagnostics test entry").assertExists()
@@ -200,11 +161,11 @@ class HomeExportsAndErrorsTest {
         composeTestRule.onNodeWithTag("home_new_video_button").performClick()
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("wizard_close_button").assertExists()
-        composeTestRule.onNodeWithTag("show_my_exports_switch").assertExists()
+        composeTestRule.onNodeWithTag("import_source_switch").assertExists()
     }
 
     @Test
-    fun importScreen_showsMyExportsSwitchAndOmitsSampleVideoButton() {
+    fun importScreen_showsGalleryFilesSwitchAndOmitsSampleVideoButton() {
         val viewModel = MainViewModel(app)
         composeTestRule.setContent {
             ClipFarmTheme {
@@ -213,14 +174,14 @@ class HomeExportsAndErrorsTest {
         }
         composeTestRule.waitForIdle()
 
-        assertFalse(viewModel.showMyExportsInImport.value)
-        composeTestRule.onNodeWithTag("show_my_exports_switch").assertExists()
+        composeTestRule.onNodeWithTag("import_source_switch").assertIsDisplayed()
         composeTestRule.onNodeWithTag("try_sample_clip_link").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("import_try_demo_button").assertDoesNotExist()
         composeTestRule.onNodeWithText("Sample Video").assertDoesNotExist()
     }
 
     @Test
-    fun captionStudioScreen_withoutTranscriptShowsAaAndNoFakePreviewChips() {
+    fun captionsScreen_withoutTranscriptShowsThreeTabsFontAaAndNoFakeWords() {
         val viewModel = MainViewModel(app)
         val job = Job(
             id = "job_no_words",
@@ -247,15 +208,24 @@ class HomeExportsAndErrorsTest {
 
         composeTestRule.setContent {
             ClipFarmTheme {
-                CaptionStudioScreen(viewModel = viewModel)
+                CaptionsScreen(viewModel = viewModel)
             }
         }
         composeTestRule.waitForIdle()
 
+        composeTestRule.onNodeWithText("Templates").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Font").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Highlight").assertIsDisplayed()
         composeTestRule.onNodeWithText("Preview").assertDoesNotExist()
         composeTestRule.onNodeWithText("Caption").assertDoesNotExist()
         composeTestRule.onNodeWithText("short").assertDoesNotExist()
         composeTestRule.onNodeWithText("CLIPS").assertDoesNotExist()
-        composeTestRule.onNodeWithText("Presets").assertExists()
+
+        composeTestRule.onNodeWithTag("captions_tab_font").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("font_case_original")
+            .performScrollTo()
+            .assertIsDisplayed()
+        composeTestRule.onNodeWithText("Aa").assertIsDisplayed()
     }
 }

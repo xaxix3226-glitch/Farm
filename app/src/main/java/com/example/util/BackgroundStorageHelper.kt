@@ -110,4 +110,90 @@ object BackgroundStorageHelper {
             bg to null
         }
     }
+
+    /**
+     * Fast, API-26+ multi-pass separable box blur matching preview & export blur strengths (0f..1f).
+     * When [strength] <= 0.01f returns the original crisp bitmap unmodified.
+     */
+    fun blurBitmap(source: Bitmap, strength: Float): Bitmap {
+        val clamped = strength.coerceIn(0f, 1f)
+        if (clamped <= 0.01f) return source
+
+        // Scale down dynamically for smooth blur proportional to strength (0.01..1.0 -> radius feel 0..max)
+        val srcW = source.width.coerceAtLeast(1)
+        val srcH = source.height.coerceAtLeast(1)
+        val targetMaxDim = (220f - clamped * 168f).toInt().coerceIn(44, 220)
+        val scale = (targetMaxDim.toFloat() / maxOf(srcW, srcH)).coerceAtMost(1f)
+        val w = (srcW * scale).toInt().coerceIn(16, srcW)
+        val h = (srcH * scale).toInt().coerceIn(16, srcH)
+
+        val work = Bitmap.createScaledBitmap(source, w, h, true).let { bmp ->
+            if (bmp.config != Bitmap.Config.ARGB_8888) {
+                val argb = bmp.copy(Bitmap.Config.ARGB_8888, true)
+                if (bmp !== source) bmp.recycle()
+                argb
+            } else if (!bmp.isMutable) {
+                val mut = bmp.copy(Bitmap.Config.ARGB_8888, true)
+                if (bmp !== source) bmp.recycle()
+                mut
+            } else {
+                bmp
+            }
+        }
+
+        val radius = (1f + clamped * 10f).toInt().coerceIn(1, 12)
+        val pixels = IntArray(w * h)
+        val temp = IntArray(w * h)
+        work.getPixels(pixels, 0, w, 0, 0, w, h)
+
+        repeat(2) {
+            // Horizontal pass
+            for (y in 0 until h) {
+                val row = y * w
+                for (x in 0 until w) {
+                    var r = 0
+                    var g = 0
+                    var b = 0
+                    var a = 0
+                    var count = 0
+                    val x0 = (x - radius).coerceAtLeast(0)
+                    val x1 = (x + radius).coerceAtMost(w - 1)
+                    for (ix in x0..x1) {
+                        val c = pixels[row + ix]
+                        a += (c ushr 24) and 0xFF
+                        r += (c ushr 16) and 0xFF
+                        g += (c ushr 8) and 0xFF
+                        b += c and 0xFF
+                        count++
+                    }
+                    temp[row + x] = ((a / count) shl 24) or ((r / count) shl 16) or ((g / count) shl 8) or (b / count)
+                }
+            }
+            // Vertical pass
+            for (y in 0 until h) {
+                val y0 = (y - radius).coerceAtLeast(0)
+                val y1 = (y + radius).coerceAtMost(h - 1)
+                for (x in 0 until w) {
+                    var r = 0
+                    var g = 0
+                    var b = 0
+                    var a = 0
+                    var count = 0
+                    for (iy in y0..y1) {
+                        val c = temp[iy * w + x]
+                        a += (c ushr 24) and 0xFF
+                        r += (c ushr 16) and 0xFF
+                        g += (c ushr 8) and 0xFF
+                        b += c and 0xFF
+                        count++
+                    }
+                    pixels[y * w + x] = ((a / count) shl 24) or ((r / count) shl 16) or ((g / count) shl 8) or (b / count)
+                }
+            }
+        }
+
+        work.setPixels(pixels, 0, w, 0, 0, w, h)
+        return work
+    }
 }
+

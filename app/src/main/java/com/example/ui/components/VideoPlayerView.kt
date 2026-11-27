@@ -11,24 +11,22 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
-import com.example.ui.theme.AccentYellow
+import com.example.ui.theme.Accent
 
 @OptIn(UnstableApi::class)
 @Composable
@@ -37,12 +35,14 @@ fun VideoPlayerView(
     isPlaying: Boolean,
     onTogglePlayPause: () -> Unit,
     modifier: Modifier = Modifier,
-    resizeMode: Int = AspectRatioFrameLayout.RESIZE_MODE_FIT
+    resizeMode: Int = AspectRatioFrameLayout.RESIZE_MODE_FIT,
+    sourceUri: String? = null,
+    currentPositionMs: Long = 0L,
+    showPlayIndicatorWhenPaused: Boolean = true
 ) {
-    val context = LocalContext.current
-
     Box(
         modifier = modifier
+            .testTag("video_player_surface")
             .background(Color.Black)
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
@@ -64,14 +64,20 @@ fun VideoPlayerView(
                 }
             },
             update = { playerView ->
-                playerView.player = exoPlayer
+                if (playerView.player !== exoPlayer) {
+                    playerView.player = exoPlayer
+                }
                 playerView.resizeMode = resizeMode
+            },
+            onRelease = { playerView ->
+                if (playerView.player === exoPlayer) {
+                    playerView.player = null
+                }
             },
             modifier = Modifier.fillMaxSize()
         )
 
-        // Subtle play/pause indicator when paused
-        if (!isPlaying) {
+        if (!isPlaying && showPlayIndicatorWhenPaused) {
             Box(
                 modifier = Modifier
                     .size(56.dp)
@@ -82,8 +88,8 @@ fun VideoPlayerView(
                 Icon(
                     imageVector = Icons.Default.PlayArrow,
                     contentDescription = "Play",
-                    tint = AccentYellow,
-                    modifier = Modifier.size(36.dp)
+                    tint = Accent,
+                    modifier = Modifier.size(34.dp)
                 )
             }
         }

@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.AlertDialog
@@ -55,7 +56,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -75,6 +78,9 @@ import com.example.ui.theme.TextSecondary
 import com.example.util.AppErrorEntry
 import com.example.util.AppErrorReporter
 import com.example.util.AppErrorSeverity
+import com.example.util.FontFileCheckItem
+import com.example.util.FontSelfCheckResult
+import java.util.Locale
 
 @Composable
 fun SettingsDiagnosticsScreen(
@@ -84,7 +90,19 @@ fun SettingsDiagnosticsScreen(
     val context = LocalContext.current
     val entries by AppErrorReporter.entries.collectAsState()
     val captionTimingResult by viewModel.captionTimingCheckResult.collectAsState()
+    val isFontCheckOpen by viewModel.isFontCheckOpen.collectAsState()
+    val fontSelfCheckResult by viewModel.fontSelfCheckResult.collectAsState()
     var selectedEntry by remember { mutableStateOf<AppErrorEntry?>(null) }
+
+    if (isFontCheckOpen) {
+        FontCheckScreen(
+            result = fontSelfCheckResult,
+            onBack = { viewModel.closeFontCheck() },
+            onRerun = { viewModel.runFontCheck() },
+            modifier = modifier
+        )
+        return
+    }
 
     BackHandler {
         viewModel.closeSettingsDiagnostics()
@@ -238,6 +256,29 @@ fun SettingsDiagnosticsScreen(
                 Text("Verify real words of current clip against current template rules", fontSize = 12.sp, color = TextSecondary)
             }
             Text("Run", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Accent)
+        }
+
+        // FONT CHECK ROW
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(Surface)
+                .border(1.dp, DividerColor, RoundedCornerShape(12.dp))
+                .clickable { viewModel.openFontCheck() }
+                .padding(horizontal = 14.dp, vertical = 14.dp)
+                .testTag("diagnostics_font_check_row"),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Font check", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                val fontSummary = fontSelfCheckResult?.let { res ->
+                    "${res.fontFiles.size} files • ${res.duplicateCount} duplicate • ${res.templateWarnings.size} missing weight"
+                } ?: "Inspect res/font files, sizes, SHA-256 checksums, rendered samples & weights"
+                Text(fontSummary, fontSize = 12.sp, color = TextSecondary)
+            }
+            Text("Open", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Accent)
         }
 
         captionTimingResult?.let { result ->
@@ -427,3 +468,244 @@ fun SettingsDiagnosticsScreen(
         )
     }
 }
+
+@Composable
+private fun FontCheckScreen(
+    result: FontSelfCheckResult?,
+    onBack: () -> Unit,
+    onRerun: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    BackHandler {
+        onBack()
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(Ground)
+            .statusBarsPadding()
+            .padding(horizontal = 16.dp, vertical = 12.dp)
+            .testTag("font_check_screen"),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        // HEADER
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            IconButton(
+                onClick = onBack,
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Raised)
+                    .testTag("font_check_back_button")
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = "Back",
+                    tint = TextPrimary
+                )
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Font check",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TextPrimary
+                )
+                val subtitle = if (result == null) {
+                    "Scanning res/font..."
+                } else {
+                    "${result.fontFiles.size} fonts • ${result.duplicateCount} duplicate checksums • ${result.failedLoadCount} failed"
+                }
+                Text(
+                    text = subtitle,
+                    fontSize = 12.sp,
+                    color = TextSecondary
+                )
+            }
+            IconButton(
+                onClick = onRerun,
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Raised)
+                    .testTag("font_check_rerun_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Refresh,
+                    contentDescription = "Re-run font check",
+                    tint = Accent
+                )
+            }
+        }
+
+        if (result == null) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text("Checking fonts...", color = TextSecondary, fontSize = 14.sp)
+            }
+            return
+        }
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize().testTag("font_check_list"),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            contentPadding = PaddingValues(bottom = 24.dp)
+        ) {
+            if (result.templateWarnings.isNotEmpty()) {
+                item(key = "template_warnings_card") {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Surface)
+                            .border(1.dp, Amber.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+                            .padding(12.dp)
+                            .testTag("font_check_template_warnings"),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(Icons.Default.WarningAmber, contentDescription = "Missing template font weight", tint = Amber, modifier = Modifier.size(18.dp))
+                            Text(
+                                text = "Template weight warnings (${result.templateWarnings.size})",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Amber
+                            )
+                        }
+                        result.templateWarnings.forEach { warning ->
+                            Text(
+                                text = "• ${warning.message} (${warning.templateName})",
+                                fontSize = 12.sp,
+                                color = TextPrimary
+                            )
+                        }
+                    }
+                }
+            }
+
+            items(result.fontFiles, key = { it.resName }) { item ->
+                FontCheckItemCard(item = item)
+            }
+        }
+    }
+}
+
+@Composable
+private fun FontCheckItemCard(item: FontFileCheckItem) {
+    val hasIssue = !item.loadedSuccessfully || item.identicalTo.isNotEmpty()
+    val borderColor = if (hasIssue) ErrorRed else DividerColor
+
+    val declaredWeight = FontWeight(item.declaredWeight)
+    val declaredStyle = if (item.isItalic) FontStyle.Italic else FontStyle.Normal
+    val fontFamily = remember(item.resId, item.declaredWeight, item.isItalic, item.loadedSuccessfully) {
+        if (item.loadedSuccessfully && item.resId != 0) {
+            FontFamily(
+                Font(
+                    resId = item.resId,
+                    weight = declaredWeight,
+                    style = declaredStyle
+                )
+            )
+        } else {
+            FontFamily.Default
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(Surface)
+            .border(if (hasIssue) 1.5.dp else 1.dp, borderColor, RoundedCornerShape(12.dp))
+            .padding(12.dp)
+            .testTag("font_check_item_${item.resName}"),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = item.fileName,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (!item.loadedSuccessfully) ErrorRed else TextPrimary
+                )
+                Text(
+                    text = "${item.displayName} • ${item.declaredWeightLabel}",
+                    fontSize = 12.sp,
+                    color = TextSecondary
+                )
+            }
+            Text(
+                text = "${item.sizeBytes} bytes (${String.format(Locale.US, "%.1f KB", item.sizeBytes / 1024f)})",
+                fontSize = 11.sp,
+                color = TextSecondary
+            )
+        }
+
+        Text(
+            text = "SHA-256: ${item.checksumSha256.ifBlank { "(unavailable)" }}",
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace,
+            color = TextSecondary
+        )
+
+        if (!item.loadedSuccessfully) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(Icons.Default.ErrorOutline, contentDescription = "Font load failed", tint = ErrorRed, modifier = Modifier.size(16.dp))
+                Text(
+                    text = "Failed to load: ${item.loadError ?: "unknown error"}",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = ErrorRed
+                )
+            }
+        } else {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Ground)
+                    .padding(horizontal = 10.dp, vertical = 8.dp)
+            ) {
+                Text(
+                    text = "Aa Bb 123 Hamburgefonstiv",
+                    fontFamily = fontFamily,
+                    fontWeight = declaredWeight,
+                    fontStyle = declaredStyle,
+                    fontSize = 18.sp,
+                    color = TextPrimary
+                )
+            }
+        }
+
+        if (item.identicalTo.isNotEmpty()) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(Icons.Default.ErrorOutline, contentDescription = "Identical checksum", tint = ErrorRed, modifier = Modifier.size(16.dp))
+                Text(
+                    text = "identical to ${item.identicalTo.joinToString(", ")}",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = ErrorRed
+                )
+            }
+        }
+    }
+}
+

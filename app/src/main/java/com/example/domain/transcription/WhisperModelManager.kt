@@ -2,8 +2,6 @@ package com.example.domain.transcription
 
 import android.app.ActivityManager
 import android.content.Context
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import com.example.util.AppErrorReporter
 import com.example.util.AppErrorSeverity
 import kotlinx.coroutines.CancellationException
@@ -26,7 +24,8 @@ data class WhisperModelInfo(
     val downloadUrl: String,
     val estimatedSizeBytes: Long,
     val speedNote: String,
-    val sha256Hex: String? = null // Optional verification
+    val sha256Hex: String? = null,
+    val legacyFileName: String? = null
 )
 
 sealed interface ModelDownloadState {
@@ -39,31 +38,36 @@ sealed interface ModelDownloadState {
 
 class WhisperModelManager(private val context: Context) {
 
+    // Multilingual q5_1 quantized GGML models keep peak RAM low (targeting 4–6 GB devices)
+    // while supporting Auto-detect and all supported languages.
     val modelFast = WhisperModelInfo(
         id = "fast",
-        displayName = "Fast (Tiny.en q5_1)",
-        fileName = "ggml-tiny.en-q5_1.bin",
-        downloadUrl = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en-q5_1.bin",
-        estimatedSizeBytes = 31_200_000L,
-        speedNote = "~4x faster than real-time on modern phones. Ideal for quick drafts."
+        displayName = "Fast (Tiny q5_1)",
+        fileName = "ggml-tiny-q5_1.bin",
+        legacyFileName = "ggml-tiny.en-q5_1.bin",
+        downloadUrl = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q5_1.bin",
+        estimatedSizeBytes = 32_200_000L,
+        speedNote = "~4x faster than real-time on 4–6 GB RAM phones. Best speed with solid accuracy."
     )
 
     val modelAccurate = WhisperModelInfo(
         id = "accurate",
-        displayName = "Accurate (Base.en q5_1)",
-        fileName = "ggml-base.en-q5_1.bin",
-        downloadUrl = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en-q5_1.bin",
-        estimatedSizeBytes = 57_400_000L,
-        speedNote = "Higher accuracy on background noise & slang. Recommended on devices with >=4 GB RAM."
+        displayName = "Accurate (Base q5_1)",
+        fileName = "ggml-base-q5_1.bin",
+        legacyFileName = "ggml-base.en-q5_1.bin",
+        downloadUrl = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin",
+        estimatedSizeBytes = 59_700_000L,
+        speedNote = "Higher accuracy on background noise & accents. Recommended for >6 GB RAM devices."
     )
 
     val modelBest = WhisperModelInfo(
         id = "best",
-        displayName = "Best (Small.en q5_1)",
-        fileName = "ggml-small.en-q5_1.bin",
-        downloadUrl = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en-q5_1.bin",
-        estimatedSizeBytes = 148_000_000L,
-        speedNote = "Maximum transcription accuracy. Offered on devices with >= 6 GB RAM."
+        displayName = "Best (Small q5_1)",
+        fileName = "ggml-small-q5_1.bin",
+        legacyFileName = "ggml-small.en-q5_1.bin",
+        downloadUrl = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin",
+        estimatedSizeBytes = 190_000_000L,
+        speedNote = "Maximum multilingual transcription accuracy. Offered on >=6 GB RAM devices."
     )
 
     fun getDeviceRamGb(): Double {
@@ -102,10 +106,18 @@ class WhisperModelManager(private val context: Context) {
     private val _downloadedModelIds = MutableStateFlow(scanDownloadedModelIds())
     val downloadedModelIds: StateFlow<Set<String>> = _downloadedModelIds.asStateFlow()
 
+    private fun resolveExistingModelFile(model: WhisperModelInfo): File {
+        val primary = File(modelsDir, model.fileName)
+        if (primary.exists() && primary.length() > 1024) return primary
+        val legacy = model.legacyFileName?.let { File(modelsDir, it) }
+        if (legacy != null && legacy.exists() && legacy.length() > 1024) return legacy
+        return primary
+    }
+
     private fun scanDownloadedModelIds(): Set<String> {
         return listOf(modelFast, modelAccurate, modelBest)
             .filter { model ->
-                val file = File(modelsDir, model.fileName)
+                val file = resolveExistingModelFile(model)
                 file.exists() && file.length() > 1024
             }
             .map { it.id }
@@ -116,15 +128,18 @@ class WhisperModelManager(private val context: Context) {
         _downloadedModelIds.value = scanDownloadedModelIds()
     }
 
+    /**
+     * Defaults to the fastest quantized model (`fast` / Tiny q5_1) on low-end 4–6 GB RAM devices
+     * so on-device transcription runs reliably without OOM or UI sluggishness.
+     */
     fun determineDefaultModelId(): String {
-        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val isLowRam = am?.isLowRamDevice == true
         val totalRamGb = getDeviceRamGb()
-        return if (!isLowRam && totalRamGb >= 4.0) modelAccurate.id else modelFast.id
+        return if (!isLowRam && totalRamGb > 6.5) modelAccurate.id else modelFast.id
     }
 
     fun unloadModel() {
-        // Drops model state from memory
         _downloadState.value = ModelDownloadState.Idle
         _downloadingModelId.value = null
     }
@@ -143,8 +158,8 @@ class WhisperModelManager(private val context: Context) {
     }
 
     fun getModelFile(modelId: String): File {
-        val model = availableModels.find { it.id == modelId } ?: modelFast
-        return File(modelsDir, model.fileName)
+        val model = listOf(modelFast, modelAccurate, modelBest).find { it.id == modelId } ?: modelFast
+        return resolveExistingModelFile(model)
     }
 
     fun isModelDownloaded(modelId: String): Boolean {
@@ -158,8 +173,12 @@ class WhisperModelManager(private val context: Context) {
     }
 
     fun deleteModel(modelId: String): Boolean {
-        val file = getModelFile(modelId)
-        val deleted = if (file.exists()) file.delete() else true
+        val model = listOf(modelFast, modelAccurate, modelBest).find { it.id == modelId } ?: modelFast
+        val primary = File(modelsDir, model.fileName)
+        val legacy = model.legacyFileName?.let { File(modelsDir, it) }
+        val deletedPrimary = if (primary.exists()) primary.delete() else true
+        val deletedLegacy = if (legacy != null && legacy.exists()) legacy.delete() else true
+        val deleted = deletedPrimary && deletedLegacy
         refreshDownloadedModels()
         if (_selectedModelId.value == modelId || _downloadingModelId.value == modelId) {
             _downloadState.value = ModelDownloadState.Idle
@@ -176,7 +195,7 @@ class WhisperModelManager(private val context: Context) {
     fun isCellular(): Boolean = networkMonitor.isCellular()
 
     suspend fun downloadModel(modelId: String, allowMobileData: Boolean = true) = withContext(Dispatchers.IO) {
-        val model = availableModels.find { it.id == modelId } ?: modelFast
+        val model = listOf(modelFast, modelAccurate, modelBest).find { it.id == modelId } ?: modelFast
         val targetFile = File(modelsDir, model.fileName)
         val partFile = File(modelsDir, "${model.fileName}.part")
 
@@ -199,7 +218,6 @@ class WhisperModelManager(private val context: Context) {
             return@withContext
         }
 
-        // Storage space check
         val usableSpace = context.filesDir.usableSpace
         val requiredSpace = model.estimatedSizeBytes + 40_000_000L
         if (usableSpace < requiredSpace) {
@@ -222,7 +240,6 @@ class WhisperModelManager(private val context: Context) {
             connection.connectTimeout = 15000
             connection.readTimeout = 20000
 
-            // Resumable Range header
             if (downloadedBytes > 0) {
                 connection.setRequestProperty("Range", "bytes=$downloadedBytes-")
             }
@@ -263,7 +280,6 @@ class WhisperModelManager(private val context: Context) {
 
             _downloadState.value = ModelDownloadState.Verifying
 
-            // Verify integrity
             if (model.sha256Hex != null) {
                 val computedHash = calculateSha256(partFile)
                 if (!computedHash.equals(model.sha256Hex, ignoreCase = true)) {

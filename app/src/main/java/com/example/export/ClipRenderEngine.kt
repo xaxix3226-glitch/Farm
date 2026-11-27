@@ -4,6 +4,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -31,6 +32,7 @@ import com.example.domain.caption.BuiltInTemplates
 import com.example.domain.caption.HookTitleSuggester
 import com.example.domain.card.TextCardPlanner
 import com.example.domain.layout.SharpnessMeter
+import com.example.domain.layout.SpeakerTracker
 import com.example.domain.model.AspectRatio
 import com.example.domain.model.Background
 import com.example.domain.model.Clip
@@ -42,14 +44,12 @@ import com.example.domain.model.Layout
 import com.example.domain.model.RenderedOutput
 import com.example.domain.model.ScalerQuality
 import com.example.domain.model.TranscriptionMode
-import com.example.domain.model.ZoomMode
-import com.example.domain.model.ZoomOutputOption
+import com.example.domain.model.toCanvasLayout
 import com.example.domain.transcription.AudioExtractor
 import com.example.domain.transcription.ClipAudioRange
 import com.example.domain.transcription.CloudTranscriptionProvider
 import com.example.domain.transcription.SentenceSnapper
 import com.example.domain.transcription.WhisperProvider
-import com.example.domain.zoom.AutoZoomPlanner
 import com.example.util.AppErrorReporter
 import com.example.util.AppErrorSeverity
 import com.example.util.DevicePerformance
@@ -88,11 +88,10 @@ class ClipRenderEngine(
 
     /**
      * Prepares a single clip sequentially:
-     * 1) Transcribes with ±3 s padding (tagging [Word.outsideClip]) when captions or auto-zoom need speech.
-     * 2) Plans Auto Zoom moments.
-     * 3) Plans Text Cards.
-     * 4) Suggests a Hook Title if blank.
-     * 5) Builds a mid-clip thumbnail.
+     * 1) Transcribes with ±3 s padding (tagging [Word.outsideClip]) when captions need speech.
+     * 2) Plans Text Cards.
+     * 3) Suggests a Hook Title if blank.
+     * 4) Builds a mid-clip thumbnail.
      */
     suspend fun prepareClip(
         sourceUriString: String,
@@ -101,13 +100,17 @@ class ClipRenderEngine(
         settings: JobSettings,
         sourceWidth: Int = 1920,
         sourceHeight: Int = 1080,
+        shouldStop: () -> Boolean = { false },
+        thermalPauseCheck: (suspend () -> Unit)? = null,
         onPhase: (phase: String, percent: Int) -> Unit = { _, _ -> }
     ): Clip {
+        if (shouldStop()) throw CancellationException("Export cancelled")
+        thermalPauseCheck?.invoke()
         var prepared = clip
         val expectedSourceHash = com.example.domain.job.JobDependencyMap.computeSourceHash(sourceUriString, prepared)
         val expectedTranscriptHash = com.example.domain.job.JobDependencyMap.computeTranscriptHash(sourceUriString, prepared, settings)
 
-        val needsSpeech = settings.captionSettings.enabled || settings.zoomSettings.mode == ZoomMode.AUTO
+        val needsSpeech = settings.captionSettings.enabled
         val transcriptChanged = prepared.transcriptHash != expectedTranscriptHash || prepared.sourceHash != expectedSourceHash
         val needsTranscription = needsSpeech && transcriptChanged
 
@@ -118,17 +121,20 @@ class ClipRenderEngine(
             val paddedEnd = if (sourceDurationMs > 0L) rawPaddedEnd.coerceAtMost(sourceDurationMs) else rawPaddedEnd
 
             val transcribed = if (settings.captionSettings.mode == TranscriptionMode.ONLINE_CLOUD && cloudTranscriptionProvider != null) {
-                cloudTranscriptionProvider.transcribeOnline(
+                cloudTranscriptionProvider.transcribeOnlineDetailed(
                     clipAudioRange = ClipAudioRange(sourceUriString, paddedStart, paddedEnd),
                     customWords = settings.customWords,
                     allowMobileData = settings.captionSettings.allowMobileData,
-                    onProgress = { p -> onPhase("TRANSCRIBING", (p * 100).toInt().coerceIn(0, 100)) }
-                )
+                    languageCode = settings.captionSettings.languageCode,
+                    onProgressUpdate = { u -> onPhase("TRANSCRIBING", (u.overallProgress * 100).toInt().coerceIn(0, 100)) }
+                ).words
             } else {
-                whisperProvider.transcribe(
+                whisperProvider.transcribeDetailed(
                     clipAudioRange = ClipAudioRange(sourceUriString, paddedStart, paddedEnd),
-                    onProgress = { p -> onPhase("TRANSCRIBING", (p * 100).toInt().coerceIn(0, 100)) }
-                )
+                    languageCode = settings.captionSettings.languageCode,
+                    customWords = settings.customWords,
+                    onProgressUpdate = { u -> onPhase("TRANSCRIBING", (u.overallProgress * 100).toInt().coerceIn(0, 100)) }
+                ).words
             }
             val tagged = SentenceSnapper.tagWordsForClipBounds(
                 wordsRelativeToPaddedStart = transcribed,
@@ -153,28 +159,14 @@ class ClipRenderEngine(
         val expectedPlanHash = com.example.domain.job.JobDependencyMap.computePlanHash(prepared, settings)
         val planChanged = prepared.planHash != expectedPlanHash
 
-        if (settings.zoomSettings.mode == ZoomMode.AUTO && (prepared.zoomMoments.isEmpty() || planChanged)) {
-            val activeLayout = prepared.layoutOverride ?: settings.layout
-            val (outW, outH) = SharpnessMeter.outputDimensions(settings.resolution, settings.aspect)
-            val cap = SharpnessMeter.softZoomCapScale(activeLayout, sourceWidth, sourceHeight, outW, outH)
-            val manualZooms = prepared.zoomMoments.filter { !it.auto }
-            val autoMoments = AutoZoomPlanner.plan(prepared.words, clipDurationMs, settings.zoomSettings, softCapScale = cap)
-            prepared = prepared.copy(
-                zoomMoments = (manualZooms + autoMoments).sortedBy { it.startMs }
-            )
-        } else if (settings.zoomSettings.mode == ZoomMode.OFF && planChanged) {
-            // Keep manual zooms even when Auto zoom is switched OFF
-            prepared = prepared.copy(zoomMoments = prepared.zoomMoments.filter { !it.auto })
-        }
-
         onPhase("PLANNING", 55)
-        if (settings.zoomSettings.textCardsEnabled && (prepared.textCards.isEmpty() || planChanged)) {
+        if (settings.textCardsEnabled && (prepared.textCards.isEmpty() || planChanged)) {
             val manualCards = prepared.textCards.filter { !it.auto }
-            val autoCards = TextCardPlanner.plan(prepared, settings.zoomSettings.textCardsPace)
+            val autoCards = TextCardPlanner.plan(prepared, settings.textCardsPace)
             prepared = prepared.copy(
                 textCards = (manualCards + autoCards).sortedBy { it.startMs }
             )
-        } else if (!settings.zoomSettings.textCardsEnabled && planChanged) {
+        } else if (!settings.textCardsEnabled && planChanged) {
             prepared = prepared.copy(textCards = prepared.textCards.filter { !it.auto })
         }
 
@@ -183,6 +175,42 @@ class ClipRenderEngine(
             if (suggested.isNotBlank()) {
                 prepared = prepared.copy(hookTitle = prepared.hookTitle.copy(text = suggested))
             }
+        }
+
+        val effectiveLayout = (prepared.layoutOverride ?: settings.layout).toCanvasLayout()
+        if (effectiveLayout.followSpeaker) {
+            onPhase("TRACKING_SPEAKER", 60)
+            val (outW, outH) = SharpnessMeter.outputDimensions(settings.resolution, settings.aspect)
+            val trackRes = SpeakerTracker.trackClip(
+                context = context,
+                sourceUriString = sourceUriString,
+                clipStartMs = prepared.startMs,
+                clipEndMs = prepared.endMs,
+                baseWindow = effectiveLayout.window,
+                srcW = sourceWidth,
+                srcH = sourceHeight,
+                dstW = outW,
+                dstH = outH,
+                preferredTrackingId = prepared.selectedSpeakerId,
+                anchorX = prepared.selectedSpeakerAnchorX,
+                anchorY = prepared.selectedSpeakerAnchorY,
+                existingCache = prepared.speakerTrackCache,
+                onProgress = { done, total ->
+                    val pct = if (total > 0) (60 + (done * 25f / total).toInt()).coerceIn(60, 85) else 85
+                    onPhase("TRACKING_SPEAKER", pct)
+                }
+            )
+            trackRes.fallbackMessage?.let { msg ->
+                AppErrorReporter.reportNotice("ClipRenderEngine.speakerTracking", msg)
+            }
+            prepared = prepared.copy(
+                speakerTrackCache = trackRes.cache,
+                layoutOverride = if (prepared.layoutOverride != null) {
+                    effectiveLayout.copy(window = trackRes.centeredWindow, followSpeaker = true)
+                } else {
+                    prepared.layoutOverride
+                }
+            )
         }
 
         onPhase("PLANNING", 85)
@@ -203,9 +231,9 @@ class ClipRenderEngine(
     }
 
     /**
-     * Renders all requested zoom outputs (ZOOMED / PLAIN / BOTH) strictly sequentially,
-     * applying loudness normalization, audio gain/mute/fades, video fades, layout, zoom,
-     * captions, text cards, and hook title in ONE Media3 Transformer pass per output.
+     * Renders the clip output in ONE Media3 Transformer pass,
+     * applying loudness normalization, audio gain/mute/fades, video fades, layout,
+     * captions, text cards, and hook title.
      * Also saves a matching `.srt` file in `Movies/Clip Farm` when captions are enabled.
      */
     suspend fun renderClipOutputs(
@@ -217,25 +245,26 @@ class ClipRenderEngine(
         sourceHeight: Int = 1080,
         sourceFrameRate: Float = 30f,
         existingUrisByLabel: Map<String, Uri?> = emptyMap(),
+        shouldStop: () -> Boolean = { false },
+        thermalPauseCheck: (suspend () -> Unit)? = null,
         onProgress: (outputTitle: String, percent: Int) -> Unit
     ): List<RenderedOutput> {
+        if (shouldStop()) throw CancellationException("Export cancelled")
+        thermalPauseCheck?.invoke()
         val sanitizedSourceName = sourceName.substringBeforeLast(".")
-        val passesToRun = when (settings.zoomSettings.output) {
-            ZoomOutputOption.ZOOMED -> listOf(true to "$sanitizedSourceName - ${clip.title}")
-            ZoomOutputOption.PLAIN -> listOf(false to "$sanitizedSourceName - ${clip.title}")
-            ZoomOutputOption.BOTH -> listOf(
-                true to "$sanitizedSourceName - ${clip.title} (zoomed)",
-                false to "$sanitizedSourceName - ${clip.title} (plain)"
-            )
-        }
+        val outputTitle = "$sanitizedSourceName - ${clip.title}"
+        val label = "Main"
+        val existingUri = existingUrisByLabel[label] ?: existingUrisByLabel.values.firstOrNull()
 
-        // Measure clip loudness ONCE if normalization is ON (reused across ZOOMED/PLAIN passes)
+        val effectiveSourceUri = sourceUriString
+
+        // Measure clip loudness ONCE if normalization is ON
         val audioSettings = clip.audioOverride ?: settings.audioSettings
         val normalizationGain = if (audioSettings.normalizeLoudness && !audioSettings.muted) {
             try {
                 val pcm = AudioExtractor.extractClipAudioPcm(
                     context = context,
-                    sourceUriString = sourceUriString,
+                    sourceUriString = effectiveSourceUri,
                     startMs = clip.startMs,
                     endMs = clip.endMs
                 )
@@ -259,44 +288,37 @@ class ClipRenderEngine(
         val initialPictureArea = withContext(Dispatchers.IO) {
             PictureAreaDetector.detectPictureArea(
                 context = context,
-                sourceUriString = sourceUriString,
+                sourceUriString = effectiveSourceUri,
                 sampleTimeMs = sampleTimeMs,
                 sourceWidth = sourceWidth,
                 sourceHeight = sourceHeight
             )
         }
 
-        val renderedOutputs = mutableListOf<RenderedOutput>()
-        for ((withZoom, outputTitle) in passesToRun) {
-            val label = if (passesToRun.size > 1) (if (withZoom) "Zoomed" else "Plain") else "Main"
-            val existingUri = existingUrisByLabel[label] ?: existingUrisByLabel["Main"]
+        val rendered = renderWithSafeFallback(
+            sourceUriString = effectiveSourceUri,
+            outputFileName = outputTitle,
+            label = label,
+            clip = clip,
+            settings = settings,
+            sourceWidth = sourceWidth,
+            sourceHeight = sourceHeight,
+            sourceFrameRate = sourceFrameRate,
+            initialPictureArea = initialPictureArea,
+            normalizationGain = normalizationGain,
+            existingUri = existingUri,
+            shouldStop = shouldStop,
+            onProgress = { pct -> onProgress(outputTitle, pct) }
+        )
 
-            val rendered = renderWithSafeFallback(
-                sourceUriString = sourceUriString,
-                outputFileName = outputTitle,
-                label = label,
-                clip = clip,
-                settings = settings,
-                sourceWidth = sourceWidth,
-                sourceHeight = sourceHeight,
-                sourceFrameRate = sourceFrameRate,
-                initialPictureArea = initialPictureArea,
-                applyZoom = withZoom,
-                normalizationGain = normalizationGain,
-                existingUri = existingUri,
-                onProgress = { pct -> onProgress(outputTitle, pct) }
-            )
-            renderedOutputs.add(rendered)
-
-            // Write sibling .srt file next to rendered MP4 when captions are enabled
-            if (settings.captionSettings.enabled && clip.words.any { !it.outsideClip }) {
-                val srtContent = SrtExporter.buildSrt(clip, settings)
-                if (srtContent.isNotBlank()) {
-                    SrtExporter.saveSrtNextToVideo(context, outputTitle, srtContent)
-                }
+        // Write sibling .srt file next to rendered MP4 when captions are enabled
+        if (settings.captionSettings.enabled && clip.words.any { !it.outsideClip }) {
+            val srtContent = SrtExporter.buildSrt(clip, settings)
+            if (srtContent.isNotBlank()) {
+                SrtExporter.saveSrtNextToVideo(context, outputTitle, srtContent)
             }
         }
-        return renderedOutputs
+        return listOf(rendered)
     }
 
     private suspend fun renderWithSafeFallback(
@@ -309,9 +331,9 @@ class ClipRenderEngine(
         sourceHeight: Int,
         sourceFrameRate: Float,
         initialPictureArea: com.example.util.PictureArea,
-        applyZoom: Boolean,
         normalizationGain: Float,
         existingUri: Uri?,
+        shouldStop: () -> Boolean,
         onProgress: (Int) -> Unit
     ): RenderedOutput {
         val primaryDiagnostics = ExportDiagnostics()
@@ -329,7 +351,6 @@ class ClipRenderEngine(
                 sourceHeight = sourceHeight,
                 sourceFrameRate = sourceFrameRate,
                 initialPictureArea = initialPictureArea,
-                applyZoom = applyZoom,
                 normalizationGain = normalizationGain,
                 existingUri = existingUri,
                 isSafeMode = false,
@@ -338,10 +359,14 @@ class ClipRenderEngine(
                 failedRenderDiagnostics = null,
                 fallbackNotice = null,
                 renderPathLabel = initialPathLabel,
+                shouldStop = shouldStop,
                 onProgress = onProgress
             )
         } catch (ce: CancellationException) {
             throw ce
+        } catch (oom: OutOfMemoryError) {
+            System.gc()
+            throw OutOfMemoryError("Out of memory while exporting ${clip.title}. Try 720p or Standard quality.")
         } catch (collapsed: CollapsedPictureException) {
             System.gc()
             val notice = "Used basic framing because the layout effect failed"
@@ -357,7 +382,6 @@ class ClipRenderEngine(
                 sourceHeight = sourceHeight,
                 sourceFrameRate = sourceFrameRate,
                 initialPictureArea = initialPictureArea,
-                applyZoom = false,
                 normalizationGain = normalizationGain,
                 existingUri = existingUri,
                 isSafeMode = false,
@@ -366,6 +390,7 @@ class ClipRenderEngine(
                 failedRenderDiagnostics = collapsed.failedDiagnostics,
                 fallbackNotice = notice,
                 renderPathLabel = "Basic framing (fallback)",
+                shouldStop = shouldStop,
                 onProgress = onProgress
             )
         } catch (firstError: Throwable) {
@@ -374,15 +399,15 @@ class ClipRenderEngine(
             AppErrorReporter.reportNotice("ClipRenderEngine.safeModeFallback", safeNotice)
             System.gc()
 
-            // Safe Mode retry: 720p Standard H.264, simpler Fill layout if Blur failed, no zoom
+            // Safe Mode retry: 720p Standard H.264, simpler Fill layout if Blur failed
             val safeSettings = settings.copy(
                 resolution = "720p",
                 encodingQuality = EncodingQualityPreset.STANDARD,
                 useHevc = false,
-                layout = if (settings.layout is Layout.Fit && (settings.layout as Layout.Fit).background is Background.Blur) {
-                    Layout.Fill()
-                } else {
-                    settings.layout
+                layout = when (val l = settings.layout) {
+                    is Layout.Fit -> if (l.background is Background.Blur) l.copy(background = Background.None) else l
+                    is Layout.Canvas -> if (l.background is Background.Blur) l.copy(background = Background.None) else l
+                    else -> l
                 }
             )
             val safePathLabel = if (forceBasicFraming) "Basic framing (safe)" else "LayoutGlEffect (Safe Mode)"
@@ -396,7 +421,6 @@ class ClipRenderEngine(
                 sourceHeight = sourceHeight,
                 sourceFrameRate = sourceFrameRate,
                 initialPictureArea = initialPictureArea,
-                applyZoom = false,
                 normalizationGain = normalizationGain,
                 existingUri = existingUri,
                 isSafeMode = true,
@@ -405,6 +429,7 @@ class ClipRenderEngine(
                 failedRenderDiagnostics = primaryDiagnostics.lastSamples(5).takeIf { it.isNotEmpty() },
                 fallbackNotice = safeNotice,
                 renderPathLabel = safePathLabel,
+                shouldStop = shouldStop,
                 onProgress = onProgress
             )
         }
@@ -420,7 +445,6 @@ class ClipRenderEngine(
         sourceHeight: Int,
         sourceFrameRate: Float,
         initialPictureArea: com.example.util.PictureArea,
-        applyZoom: Boolean,
         normalizationGain: Float,
         existingUri: Uri?,
         isSafeMode: Boolean,
@@ -429,20 +453,20 @@ class ClipRenderEngine(
         failedRenderDiagnostics: List<ExportDiagnosticSample>?,
         fallbackNotice: String?,
         renderPathLabel: String,
+        shouldStop: () -> Boolean,
         onProgress: (Int) -> Unit
     ): RenderedOutput {
         val durationMs = (clip.endMs - clip.startMs).coerceAtLeast(1000L)
-        val tempOutputFile = File(context.cacheDir, "export_${clip.id}_${System.currentTimeMillis()}_temp.mp4")
-        if (tempOutputFile.exists()) tempOutputFile.delete()
+        val ts = System.currentTimeMillis()
+        val tempPartFile = File(context.cacheDir, "export_${clip.id}_${ts}.mp4.tmp")
+        val finalCacheFile = File(context.cacheDir, "export_${clip.id}_${ts}.mp4")
+        if (tempPartFile.exists()) tempPartFile.delete()
+        if (finalCacheFile.exists()) finalCacheFile.delete()
+        val lastEncodedFramePct = java.util.concurrent.atomic.AtomicInteger(0)
 
         val (outW, outH) = SharpnessMeter.outputDimensions(settings.resolution, settings.aspect)
 
         val activeLayout = if (isSafeMode || useBasicFraming) Layout.Fill() else (clip.layoutOverride ?: settings.layout)
-        val effectiveZoomMoments = if (applyZoom && !isSafeMode && !useBasicFraming && activeLayout !is Layout.Split) {
-            clip.zoomMoments
-        } else {
-            null
-        }
         val audioSettings = clip.audioOverride ?: settings.audioSettings
 
         val audioProcessor = ClipAudioProcessor(
@@ -476,14 +500,18 @@ class ClipRenderEngine(
                 )
             )
         } else {
-            Log.i(TAG, "Configuring render path '$renderPathLabel' using LayoutGlEffect (${outW}x${outH})")
+            val speakerKeyframes = if (activeLayout is Layout.Canvas && activeLayout.followSpeaker) {
+                clip.speakerTrackCache?.keyframes.orEmpty()
+            } else {
+                emptyList()
+            }
+            Log.i(TAG, "Configuring render path '$renderPathLabel' using LayoutGlEffect (${outW}x${outH}, speakerKeyframes=${speakerKeyframes.size})")
             videoEffects.add(
                 LayoutGlEffect(
                     layout = activeLayout,
                     outputWidth = outW,
                     outputHeight = outH,
                     aspect = settings.aspect,
-                    zoomMoments = effectiveZoomMoments,
                     scalerQuality = resolvedScaler,
                     sharpeningMode = settings.sharpeningMode,
                     sharpeningCustomPct = settings.sharpeningCustomPct,
@@ -495,7 +523,13 @@ class ClipRenderEngine(
                         configuredSrcW = w
                         configuredSrcH = h
                     },
-                    diagnostics = diagnostics
+                    diagnostics = diagnostics,
+                    speakerKeyframes = speakerKeyframes,
+                    onFrameRenderedUs = { ptsUs ->
+                        val frameMs = (ptsUs / 1000.0).coerceAtLeast(0.0)
+                        val framePct = ((frameMs / durationMs.toDouble()) * 100.0).toInt().coerceIn(0, 99)
+                        lastEncodedFramePct.updateAndGet { prev -> maxOf(prev, framePct) }
+                    }
                 )
             )
         }
@@ -525,7 +559,10 @@ class ClipRenderEngine(
                 manualBreaks = clip.manualBreaks,
                 overrides = clip.captionStyleOverrides ?: settings.captionStyleOverrides,
                 textCards = clip.textCards,
-                hookTitle = clip.hookTitle
+                hookTitle = clip.hookTitle,
+                sourceUriString = sourceUriString,
+                clipStartMs = clip.startMs,
+                layout = activeLayout
             )
         } else {
             null
@@ -568,23 +605,39 @@ class ClipRenderEngine(
 
             val transformerResult = runTransformerOnMain(
                 editedMediaItem = editedMediaItem,
-                outputFile = tempOutputFile,
+                outputFile = tempPartFile,
                 settings = settings,
                 outW = outW,
                 outH = outH,
                 sourceFrameRate = sourceFrameRate,
                 isSafeMode = isSafeMode,
+                shouldStop = shouldStop,
+                frameProgressProvider = { lastEncodedFramePct.get() },
                 onProgress = onProgress
             )
 
-            if (!tempOutputFile.exists() || tempOutputFile.length() == 0L) {
+            if (shouldStop()) {
+                throw CancellationException("Export cancelled")
+            }
+
+            if (!tempPartFile.exists() || tempPartFile.length() == 0L) {
                 throw IllegalStateException("Transformer produced an empty output file")
+            }
+
+            // Atomically finalize .mp4.tmp -> .mp4 only after complete muxing
+            val moved = tempPartFile.renameTo(finalCacheFile)
+            if (!moved) {
+                tempPartFile.copyTo(finalCacheFile, overwrite = true)
+                tempPartFile.delete()
+            }
+            if (!finalCacheFile.exists() || finalCacheFile.length() == 0L) {
+                throw IllegalStateException("Failed finalizing rendered MP4 file")
             }
 
             val hasVideoFades = audioSettings.videoFadeInBlack || audioSettings.videoFadeOutBlack
             val verification = withContext(Dispatchers.IO) {
                 OutputPictureVerifier.verifyOutputFile(
-                    outputFile = tempOutputFile,
+                    outputFile = finalCacheFile,
                     expectedDurationMs = durationMs,
                     hasVideoFades = hasVideoFades
                 )
@@ -615,14 +668,8 @@ class ClipRenderEngine(
             }
 
             val finalLayout = if (glFallbackUsed || useBasicFraming) Layout.Fill() else activeLayout
-            val maxZoomUsed = if (useBasicFraming || effectiveZoomMoments.isNullOrEmpty() || finalLayout is Layout.Split) {
-                1.0f
-            } else {
-                SharpnessMeter.maxZoomScaleInMoments(effectiveZoomMoments)
-            }
             val effectiveUpscale = SharpnessMeter.effectiveUpscale(
                 layout = finalLayout,
-                zoomMoments = if (useBasicFraming) emptyList() else effectiveZoomMoments.orEmpty(),
                 srcW = actualSrcW,
                 srcH = actualSrcH,
                 outW = outW,
@@ -650,13 +697,20 @@ class ClipRenderEngine(
             }
 
             val probedOutput = withContext(Dispatchers.IO) {
-                probeRenderedFileVideoInfo(tempOutputFile)
+                probeRenderedFileVideoInfo(finalCacheFile)
             }
             val actualMime = probedOutput.mimeType?.takeIf { it.isNotBlank() } ?: requestedMime
             val actualEncoder = transformerResult.videoEncoderName?.takeIf { it.isNotBlank() }
                 ?: DevicePerformance.resolveVideoEncoderName(actualMime)
                 ?: "System default"
             val actualFps = probedOutput.frameRate?.takeIf { it > 1f } ?: sourceFrameRate
+
+            val speakerFallback = if (activeLayout is Layout.Canvas && activeLayout.followSpeaker) {
+                clip.speakerTrackCache?.fallbackMessage
+            } else {
+                null
+            }
+            val combinedFallbackNotice = listOfNotNull(fallbackNotice, speakerFallback).joinToString(" • ").ifBlank { null }
 
             val recordedSamples = (failedRenderDiagnostics ?: diagnostics.lastSamples(5)).takeLast(5)
             val details = ExportDetails(
@@ -668,7 +722,6 @@ class ClipRenderEngine(
                 outputWidth = outW,
                 outputHeight = outH,
                 layoutMode = if (useBasicFraming) renderPathLabel else formatLayoutModeLabel(finalLayout, isSafeMode),
-                maxZoomUsed = maxZoomUsed,
                 effectiveUpscaleFactor = effectiveUpscale,
                 scalerUsed = if (useBasicFraming) "Media3 Presentation" else resolvedScaler.label,
                 sharpeningStrength = sharpenStrength,
@@ -678,17 +731,25 @@ class ClipRenderEngine(
                 targetBitrateBps = targetBitrateBps,
                 frameRate = actualFps,
                 renderPath = renderPathLabel,
-                fallbackNotice = fallbackNotice,
+                fallbackNotice = combinedFallbackNotice,
                 diagnosticSamples = recordedSamples
             )
 
+            var resolvedLocation = "Movies/Clip Farm/$outputFileName.mp4"
             val finalUri = withContext(Dispatchers.IO) {
-                saveOrUpdateGallery(tempOutputFile, outputFileName, existingUri) ?: run {
+                saveOrUpdateGallery(finalCacheFile, outputFileName, existingUri) ?: run {
+                    resolvedLocation = finalCacheFile.absolutePath
+                    MediaScannerConnection.scanFile(
+                        context.applicationContext,
+                        arrayOf(finalCacheFile.absolutePath),
+                        arrayOf("video/mp4"),
+                        null
+                    )
                     AppErrorReporter.reportNotice(
                         "ClipRenderEngine.galleryFallback",
                         "Could not save '$outputFileName' to Movies/Clip Farm; saved to app cache"
                     )
-                    Uri.fromFile(tempOutputFile)
+                    Uri.fromFile(finalCacheFile)
                 }
             }
 
@@ -696,16 +757,26 @@ class ClipRenderEngine(
             return RenderedOutput(
                 label = label,
                 uriString = finalUri.toString(),
-                filePath = tempOutputFile.absolutePath,
+                filePath = finalCacheFile.absolutePath,
+                savedLocation = resolvedLocation,
                 createdAt = System.currentTimeMillis(),
                 exportDetails = details
             )
         } catch (t: Throwable) {
-            if (tempOutputFile.exists()) {
-                tempOutputFile.delete()
+            if (tempPartFile.exists()) {
+                tempPartFile.delete()
+            }
+            if (finalCacheFile.exists()) {
+                finalCacheFile.delete()
+            }
+            if (t is OutOfMemoryError) {
+                System.gc()
             }
             throw t
         } finally {
+            if (tempPartFile.exists()) {
+                tempPartFile.delete()
+            }
             captionOverlay?.release()
         }
     }
@@ -718,6 +789,8 @@ class ClipRenderEngine(
         outH: Int,
         sourceFrameRate: Float,
         isSafeMode: Boolean,
+        shouldStop: () -> Boolean,
+        frameProgressProvider: () -> Int,
         onProgress: (Int) -> Unit
     ): TransformerExportResult = withContext(Dispatchers.Main) {
         var transformerRef: Transformer? = null
@@ -758,6 +831,10 @@ class ClipRenderEngine(
                     .build()
 
                 transformerRef = transformer
+                if (shouldStop()) {
+                    cont.cancel(CancellationException("Export stopped before starting"))
+                    return@suspendCancellableCoroutine
+                }
                 transformer.start(editedMediaItem, outputFile.absolutePath)
 
                 cont.invokeOnCancellation {
@@ -768,26 +845,41 @@ class ClipRenderEngine(
                     }
                 }
 
-                // Poll progress cleanly on main looper without blocking callback
+                // Poll real encoded frame progress & shouldStop cleanly on main looper
                 val progressHolder = ProgressHolder()
                 val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+                var highestReported = 0
                 val poller = object : Runnable {
                     override fun run() {
                         if (!cont.isActive) return
+                        if (shouldStop()) {
+                            runCatching { transformer.cancel() }
+                            if (cont.isActive) {
+                                cont.resumeWithException(CancellationException("Export cancelled"))
+                            }
+                            return
+                        }
                         try {
+                            val framePct = frameProgressProvider().coerceIn(0, 99)
                             val state = transformer.getProgress(progressHolder)
-                            if (state == Transformer.PROGRESS_STATE_AVAILABLE) {
-                                onProgress(progressHolder.progress.coerceIn(0, 99))
+                            val transformerPct = if (state == Transformer.PROGRESS_STATE_AVAILABLE) {
+                                progressHolder.progress.coerceIn(0, 99)
+                            } else 0
+                            // Prefer real encoded frame timestamp % when GL frames are flowing; monotonically non-decreasing
+                            val resolved = if (framePct > 0) maxOf(highestReported, framePct) else maxOf(highestReported, transformerPct)
+                            if (resolved > highestReported) {
+                                highestReported = resolved
+                                onProgress(resolved)
                             }
                         } catch (t: Throwable) {
                             AppErrorReporter.report("ClipRenderEngine.transformerGetProgress", t, AppErrorSeverity.WARNING, showBanner = false)
                         }
                         if (cont.isActive) {
-                            mainHandler.postDelayed(this, 160L)
+                            mainHandler.postDelayed(this, 200L)
                         }
                     }
                 }
-                mainHandler.postDelayed(poller, 160L)
+                mainHandler.postDelayed(poller, 200L)
             }
         } catch (ce: CancellationException) {
             try {
@@ -901,8 +993,16 @@ class ClipRenderEngine(
 
     private fun formatLayoutModeLabel(layout: Layout, isSafeMode: Boolean): String {
         val base = when (layout) {
+            is Layout.Canvas -> when (layout.background) {
+                is Background.None -> "Canvas (None)"
+                is Background.Blur -> "Canvas (Blur)"
+                is Background.Color -> "Canvas (Color)"
+                is Background.Gradient -> "Canvas (Gradient)"
+                is Background.Image -> "Canvas (Image)"
+            }
             is Layout.Fill -> "Fill"
             is Layout.Fit -> when (layout.background) {
+                is Background.None -> "Fit (None)"
                 is Background.Blur -> "Fit (Blur)"
                 is Background.Color -> "Fit (Solid)"
                 is Background.Gradient -> "Fit (Gradient)"

@@ -102,8 +102,8 @@ class GalleryPickerTest {
             viewModel.selectedImportVideo.value?.uri
         )
         assertTrue(viewModel.deviceVideos.value.any { it.uri == expectedUri.toString() })
+        composeTestRule.onNodeWithTag("import_hero_card").assertExists()
         composeTestRule.onNodeWithTag("selected_video_thumbnail_preview").assertExists()
-        composeTestRule.onNodeWithTag("open_in_editor_button").assertExists()
 
         tempVideo.delete()
     }

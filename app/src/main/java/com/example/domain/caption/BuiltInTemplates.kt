@@ -1,13 +1,17 @@
 package com.example.domain.caption
 
+import android.content.Context
 import com.example.domain.model.ActiveWordMode
 import com.example.domain.model.CaptionBox
 import com.example.domain.model.CaptionGroupMode
 import com.example.domain.model.CaptionTemplate
+import com.example.domain.model.DisplayMode
 import com.example.domain.model.ExitAnimation
 import com.example.domain.model.GroupEntryAnimation
 import com.example.domain.model.WordEntryAnimation
 import com.example.domain.model.WordRevealMode
+import com.example.util.FontRef
+import com.example.util.FontRepository
 
 /**
  * Built-in caption templates in Clip Farm.
@@ -16,6 +20,31 @@ import com.example.domain.model.WordRevealMode
  */
 object BuiltInTemplates {
 
+    val TYPEWRITER = CaptionTemplate(
+        id = "typewriter",
+        name = "Typewriter",
+        fontRef = "inter_medium",
+        fontSize = 0.042f,
+        allCaps = false,
+        textColor = 0xFFFFFFFF,
+        highlightColor = 0xFFB6F26B,
+        outlineColor = 0xFF0D0E0C,
+        outlineWidth = 0.002f,
+        shadow = true,
+        box = null,
+        activeWord = ActiveWordMode.COLOR,
+        groupEntry = GroupEntryAnimation.NONE,
+        entryMs = 0L,
+        exitAnimation = ExitAnimation.NONE,
+        exitMs = 0L,
+        maxWords = 4,
+        maxLines = 2,
+        groupMode = CaptionGroupMode.FEW_WORDS,
+        wordReveal = WordRevealMode.WORD_BY_WORD,
+        wordEntry = WordEntryAnimation.NONE,
+        displayMode = DisplayMode.TYPEWRITER
+    )
+
     val CLASSIC_SUBTITLE = CaptionTemplate(
         id = "classic_subtitle",
         name = "Classic",
@@ -23,8 +52,8 @@ object BuiltInTemplates {
         fontSize = 0.038f,
         allCaps = false,
         textColor = 0xFFFFFFFF,
-        highlightColor = 0xFF5BE49B,
-        outlineColor = 0xFF0D0E11,
+        highlightColor = 0xFFB6F26B,
+        outlineColor = 0xFF0D0E0C,
         outlineWidth = 0.003f,
         shadow = false,
         box = null,
@@ -46,9 +75,9 @@ object BuiltInTemplates {
         fontRef = "inter_bold",
         fontSize = 0.044f,
         allCaps = false,
-        textColor = 0xFFF2F3F5,
-        highlightColor = 0xFF5BE49B,
-        outlineColor = 0xFF0D0E11,
+        textColor = 0xFFECE8DC,
+        highlightColor = 0xFF56F0C8,
+        outlineColor = 0xFF0D0E0C,
         outlineWidth = 0.003f,
         shadow = true,
         box = null,
@@ -70,13 +99,13 @@ object BuiltInTemplates {
         fontRef = "inter_bold",
         fontSize = 0.044f,
         allCaps = false,
-        textColor = 0xFFF2F3F5,
-        highlightColor = 0xFF08130E,
-        outlineColor = 0x00000000,
-        outlineWidth = 0.0f,
-        shadow = false,
+        textColor = 0xFFECE8DC,
+        highlightColor = 0xFF0D0E0C,
+        outlineColor = 0xFF0D0E0C,
+        outlineWidth = 0.002f,
+        shadow = true,
         box = CaptionBox(
-            color = 0xFF5BE49B,
+            color = 0xFFB6F26B,
             cornerRadius = 0.008f,
             paddingHorizontal = 0.016f,
             paddingVertical = 0.006f
@@ -95,22 +124,75 @@ object BuiltInTemplates {
 
     val MYSTERY_REVEAL = CaptionTemplate(
         id = "mystery_reveal",
-        name = "Mystery",
+        name = "Mystery Reveal",
         fontRef = "inter_bold",
         fontSize = 0.044f,
         allCaps = false,
-        textColor = 0xFFF2F3F5,
-        highlightColor = 0xFF5BE49B,
-        outlineColor = 0xFF0D0E11,
+        textColor = 0xFFECE8DC,
+        highlightColor = 0xFF9B7BFF,
+        outlineColor = 0xFF0D0E0C,
         outlineWidth = 0.003f,
         shadow = true,
         box = null,
         activeWord = ActiveWordMode.COLOR,
         groupEntry = GroupEntryAnimation.FADE,
-        entryMs = 220L,
+        entryMs = 200L,
         exitAnimation = ExitAnimation.FADE,
         exitMs = 120L,
         maxWords = 4,
+        maxLines = 2,
+        groupMode = CaptionGroupMode.FEW_WORDS,
+        wordReveal = WordRevealMode.WORD_BY_WORD,
+        wordEntry = WordEntryAnimation.FADE
+    )
+
+    val BOUNCE_TALK = CaptionTemplate(
+        id = "bounce_talk",
+        name = "Bounce Talk",
+        fontRef = "poppins_bold",
+        fontSize = 0.046f,
+        allCaps = false,
+        textColor = 0xFFFFFFFF,
+        highlightColor = 0xFFFF5C8A,
+        outlineColor = 0xFF0D0E0C,
+        outlineWidth = 0.004f,
+        shadow = true,
+        box = null,
+        activeWord = ActiveWordMode.COLOR,
+        groupEntry = GroupEntryAnimation.NONE,
+        entryMs = 0L,
+        exitAnimation = ExitAnimation.FADE,
+        exitMs = 100L,
+        maxWords = 4,
+        maxLines = 2,
+        groupMode = CaptionGroupMode.FEW_WORDS,
+        wordReveal = WordRevealMode.WORD_BY_WORD,
+        wordEntry = WordEntryAnimation.BOUNCE
+    )
+
+    val HEADLINE_PRO = CaptionTemplate(
+        id = "headline_pro",
+        name = "Headline Pro",
+        fontRef = FontRef.BRICOLAGE_GROTESQUE,
+        fontSize = 0.044f,
+        allCaps = false,
+        textColor = 0xFFFFFFFF,
+        highlightColor = 0xFFFFD400,
+        outlineColor = 0xFF0D0E0C,
+        outlineWidth = 0.003f,
+        shadow = true,
+        box = CaptionBox(
+            color = 0xCC0D0E0C,
+            cornerRadius = 0.012f,
+            paddingHorizontal = 0.024f,
+            paddingVertical = 0.008f
+        ),
+        activeWord = ActiveWordMode.COLOR,
+        groupEntry = GroupEntryAnimation.SLIDE_UP,
+        entryMs = 160L,
+        exitAnimation = ExitAnimation.FADE,
+        exitMs = 100L,
+        maxWords = 5,
         maxLines = 2,
         groupMode = CaptionGroupMode.FEW_WORDS,
         wordReveal = WordRevealMode.ALL_AT_ONCE,
@@ -176,9 +258,9 @@ object BuiltInTemplates {
         allCaps = false,
         textColor = 0xFFFFFFFF,
         highlightColor = 0xFFFFD400,
-        outlineColor = 0x00000000,
-        outlineWidth = 0.0f,
-        shadow = false,
+        outlineColor = 0xFF0D0E11,
+        outlineWidth = 0.002f,
+        shadow = true,
         box = CaptionBox(
             color = 0xA6000000,
             cornerRadius = 0.024f,
@@ -206,9 +288,9 @@ object BuiltInTemplates {
         allCaps = false,
         textColor = 0xFFFFFFFF,
         highlightColor = 0xFFFF3B30,
-        outlineColor = 0x00000000,
-        outlineWidth = 0.0f,
-        shadow = false,
+        outlineColor = 0xFF0D0E11,
+        outlineWidth = 0.002f,
+        shadow = true,
         box = CaptionBox(
             color = 0xCC16181D,
             cornerRadius = 0.004f,
@@ -236,9 +318,9 @@ object BuiltInTemplates {
         allCaps = false,
         textColor = 0xFFFFFFFF,
         highlightColor = 0xFFFFD400,
-        outlineColor = 0x00000000,
-        outlineWidth = 0.0f,
-        shadow = false,
+        outlineColor = 0xFF0D0E11,
+        outlineWidth = 0.002f,
+        shadow = true,
         box = CaptionBox(
             color = 0xBF16181D,
             cornerRadius = 0.016f,
@@ -366,8 +448,8 @@ object BuiltInTemplates {
         allCaps = false,
         textColor = 0xFFF5F0E6,
         highlightColor = 0xFFC9A227,
-        outlineColor = 0x00000000,
-        outlineWidth = 0.0f,
+        outlineColor = 0xFF0D0E11,
+        outlineWidth = 0.002f,
         shadow = true,
         box = null,
         activeWord = ActiveWordMode.COLOR,
@@ -382,17 +464,17 @@ object BuiltInTemplates {
         wordEntry = WordEntryAnimation.NONE
     )
 
-    // Single Word Calm: one word per group, FADE 100ms per word
+    // Single Word: one word per group, FADE 100ms per word
     val SINGLE_WORD_CALM = CaptionTemplate(
         id = "single_word_calm",
-        name = "Single Word Calm",
+        name = "Single Word",
         fontRef = "inter_bold",
         fontSize = 0.046f,
         allCaps = false,
         textColor = 0xFFFFFFFF,
         highlightColor = 0xFFFFFFFF,
-        outlineColor = 0x00000000,
-        outlineWidth = 0.0f,
+        outlineColor = 0xFF0D0E11,
+        outlineWidth = 0.0025f,
         shadow = true,
         box = null,
         activeWord = ActiveWordMode.NONE,
@@ -405,7 +487,7 @@ object BuiltInTemplates {
         groupMode = CaptionGroupMode.SINGLE_WORD,
         wordReveal = WordRevealMode.WORD_BY_WORD,
         wordEntry = WordEntryAnimation.FADE,
-        defaultPositionY = 0.78f
+        defaultPositionY = 0.70f
     )
 
     // Single Word Bold: one word per group, WIPE left-to-right over 120ms per word
@@ -417,8 +499,8 @@ object BuiltInTemplates {
         allCaps = true,
         textColor = 0xFFDCEBFF,
         highlightColor = 0xFFDCEBFF,
-        outlineColor = 0x00000000,
-        outlineWidth = 0.0f,
+        outlineColor = 0xFF0D0E11,
+        outlineWidth = 0.003f,
         shadow = true,
         box = null,
         activeWord = ActiveWordMode.NONE,
@@ -443,8 +525,8 @@ object BuiltInTemplates {
         allCaps = false,
         textColor = 0xFFFFFFFF,
         highlightColor = 0xFFFFD400,
-        outlineColor = 0x00000000,
-        outlineWidth = 0.0f,
+        outlineColor = 0xFF0D0E11,
+        outlineWidth = 0.0025f,
         shadow = true,
         box = null,
         activeWord = ActiveWordMode.NONE,
@@ -453,34 +535,72 @@ object BuiltInTemplates {
         exitAnimation = ExitAnimation.NONE,
         exitMs = 0L,
         maxWords = 5,
-        maxLines = 3,
+        maxLines = 2,
         groupMode = CaptionGroupMode.FEW_WORDS,
         wordReveal = WordRevealMode.ALL_AT_ONCE,
         wordEntry = WordEntryAnimation.NONE,
         defaultPositionY = 0.55f
     )
 
+    /**
+     * Curated 8 creator templates displayed in the Captions template carousel.
+     */
     val TEMPLATES = listOf(
-        CLASSIC_SUBTITLE,
-        CREATOR_CLEAN,
-        HIGHLIGHT_BOX,
         MYSTERY_REVEAL,
+        CREATOR_CLEAN,
+        BOUNCE_TALK,
+        HEADLINE_PRO,
+        TYPEWRITER,
+        HIGHLIGHT_BOX,
         POP,
+        SINGLE_WORD_CALM
+    )
+
+    private val LEGACY_TEMPLATES = listOf(
+        CLASSIC_SUBTITLE,
         YELLOW_KEYWORD,
+        BIG_IMPACT,
+        TYPOGRAPHIC,
         PILL,
         BANNER,
         QUOTE_CARD,
-        BIG_IMPACT,
         MARKER,
         COMIC,
         NEON,
         EDITORIAL,
-        SINGLE_WORD_CALM,
-        SINGLE_WORD_BOLD,
-        TYPOGRAPHIC
+        SINGLE_WORD_BOLD
     )
 
     fun getById(id: String): CaptionTemplate {
-        return TEMPLATES.find { it.id == id } ?: CREATOR_CLEAN
+        return TEMPLATES.find { it.id == id }
+            ?: LEGACY_TEMPLATES.find { it.id == id }
+            ?: CREATOR_CLEAN
+    }
+
+    /**
+     * Returns the preferred weight fontRef for templates that request an optional weight file
+     * (single_word_bold -> montserrat_black, pill -> poppins_semibold,
+     * yellow_keyword -> poppins_extrabold, single_word_calm -> inter_semibold).
+     */
+    fun preferredWeightRef(template: CaptionTemplate): String {
+        return when (template.id) {
+            "single_word_bold" -> FontRef.MONTSERRAT_BLACK
+            "pill" -> FontRef.POPPINS_SEMIBOLD
+            "yellow_keyword" -> FontRef.POPPINS_EXTRABOLD
+            "single_word_calm" -> FontRef.INTER_SEMIBOLD
+            else -> template.fontRef
+        }
+    }
+
+    /**
+     * Resolves the fontRef for [template], using the preferred weight if present in res/font,
+     * otherwise keeping the nearest existing weight and visibly reporting the missing file.
+     */
+    fun resolveFontRef(
+        context: Context,
+        template: CaptionTemplate,
+        reportMissing: Boolean = true
+    ): String {
+        return FontRepository.resolveTemplateFontId(context, template, reportMissing)
     }
 }

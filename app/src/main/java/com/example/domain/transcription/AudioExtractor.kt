@@ -161,7 +161,7 @@ object AudioExtractor {
                             }
 
                             val progress = ((presentationUs - startUs).toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
-                            onProgress(progress * 0.4f)
+                            onProgress(progress)
                         }
 
                         decoder.releaseOutputBuffer(outIndex, false)

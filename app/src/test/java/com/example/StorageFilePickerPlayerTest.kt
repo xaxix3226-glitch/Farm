@@ -113,17 +113,15 @@ class StorageFilePickerPlayerTest {
         assertEquals(expectedUri, activeMediaUri)
         assertEquals("long_podcast_recording_2hr.mp4", viewModel.selectedImportVideo.value?.title)
 
-        // Verify live ExoPlayer view & transport controls are shown
+        // Verify live ExoPlayer view & clickable preview container are shown
+        composeTestRule.onNodeWithTag("import_hero_card").assertExists()
         composeTestRule.onNodeWithTag("import_exoplayer_view").assertExists()
-        composeTestRule.onNodeWithTag("import_exoplayer_status_badge").assertExists()
-        composeTestRule.onNodeWithTag("import_player_seek_slider").assertExists()
-        composeTestRule.onNodeWithTag("import_player_rewind_30_button").assertExists()
-        composeTestRule.onNodeWithTag("import_player_play_pause_button").assertExists()
-        composeTestRule.onNodeWithTag("import_player_forward_30_button").assertExists()
-        composeTestRule.onNodeWithTag("open_in_editor_button").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("selected_video_thumbnail_preview").assertExists()
 
-        // Unloading clears ExoPlayer media items and returns to the picker hero card
-        composeTestRule.onNodeWithTag("clear_selected_video_button").performClick()
+        // Clearing selected video returns hero card to empty picker state cleanly
+        composeTestRule.runOnUiThread {
+            viewModel.clearSelectedVideo()
+        }
         composeTestRule.waitForIdle()
 
         assertNull(viewModel.selectedImportVideo.value)
@@ -167,7 +165,7 @@ class StorageFilePickerPlayerTest {
         viewModel.clipPlayer.onScrubEnd(3_600_000L)
         assertEquals(3_600_000L, viewModel.clipPlayer.currentPositionMs.value)
 
-        // Clear selected video so the grid items appear inside the viewport for filtering test
+        // Clear selected video so the list items appear cleanly
         viewModel.clearSelectedVideo()
 
         composeTestRule.setContent {
@@ -182,7 +180,7 @@ class StorageFilePickerPlayerTest {
             !viewModel.isLoadingVideos.value
         }
 
-        // Inject short and long videos for filtering check
+        // Inject short and long videos: redesigned Import filters list to 1 min+ automatically
         val field = MainViewModel::class.java.getDeclaredField("_deviceVideos").apply { isAccessible = true }
         @Suppress("UNCHECKED_CAST")
         val stateFlow = field.get(viewModel) as kotlinx.coroutines.flow.MutableStateFlow<List<DeviceVideo>>
@@ -191,14 +189,8 @@ class StorageFilePickerPlayerTest {
         }
         composeTestRule.waitForIdle()
 
-        composeTestRule.onNodeWithTag("video_item_101").assertExists()
-        composeTestRule.onNodeWithTag("video_item_202").assertExists()
-        composeTestRule.onNodeWithText("1:30:25").assertExists()
-
-        composeTestRule.onNodeWithTag("filter_long_videos_chip").performClick()
-        composeTestRule.waitForIdle()
-
         composeTestRule.onNodeWithTag("video_item_101").assertDoesNotExist()
         composeTestRule.onNodeWithTag("video_item_202").assertExists()
+        composeTestRule.onNodeWithText("1:30:25", substring = true).assertExists()
     }
 }

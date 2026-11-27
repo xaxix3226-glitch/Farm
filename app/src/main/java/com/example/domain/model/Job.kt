@@ -45,20 +45,24 @@ data class NormRect(
 
 @Serializable
 data class VideoWindow(
-    val heightPct: Float = 56f, // 30..100% of frame height
-    val positionY: Float = 0.5f, // 0..1 (0=top, 0.5=center, 1=bottom)
+    val heightPct: Float = 56f, // 30..100% of frame height (legacy Layout.Fit)
+    val positionY: Float = 0.5f, // 0..1 (legacy Layout.Fit)
     val cropLeft: Float = 0.0f, // 0..0.4 of source
     val cropTop: Float = 0.0f, // 0..0.4
     val cropRight: Float = 0.0f, // 0..0.4
     val cropBottom: Float = 0.0f, // 0..0.4
-    val cornerRadiusDp: Float = 0.0f, // 0..32 dp
+    val cornerRadiusDp: Float = 0.0f, // 0..40 dp
     val panX: Float = 0.5f,
     val panY: Float = 0.5f,
-    val scale: Float = 1.0f
+    val scale: Float = 1.0f,
+    val rotationDeg: Int = 0, // 0, 90, 180, 270 clockwise
+    val flipHorizontal: Boolean = false
 )
 
 @Serializable
 sealed class Background {
+    @Serializable
+    data object None : Background()
     @Serializable
     data class Blur(val strength: Float = 0.6f) : Background()
     @Serializable
@@ -72,6 +76,8 @@ sealed class Background {
 @Serializable
 sealed class FitBackground {
     @Serializable
+    data object None : FitBackground()
+    @Serializable
     data class Blur(val strength: Float = 0.6f) : FitBackground()
     @Serializable
     data class Solid(val color: Long = 0xFF16181D) : FitBackground()
@@ -81,6 +87,7 @@ sealed class FitBackground {
     data class Image(val uriString: String, val blurStrength: Float = 0.0f) : FitBackground()
 
     fun toBackground(): Background = when (this) {
+        is None -> Background.None
         is Blur -> Background.Blur(strength)
         is Solid -> Background.Color(color)
         is Gradient -> Background.Gradient(startColor, endColor, angleDeg)
@@ -89,6 +96,7 @@ sealed class FitBackground {
 
     companion object {
         fun fromBackground(bg: Background): FitBackground = when (bg) {
+            is Background.None -> None
             is Background.Blur -> Blur(bg.strength)
             is Background.Color -> Solid(bg.argb)
             is Background.Gradient -> Gradient(bg.colorA, bg.colorB, bg.angleDeg)
@@ -98,7 +106,34 @@ sealed class FitBackground {
 }
 
 @Serializable
+enum class SpeakerSmoothness(
+    val label: String,
+    val deadZone: Float,
+    val smoothRadius: Int
+) {
+    LOW("Low", 0.012f, 2),
+    MEDIUM("Medium", 0.025f, 4),
+    HIGH("High", 0.045f, 8)
+}
+
+@Serializable
 sealed class Layout {
+    @Serializable
+    data class Canvas(
+        val window: VideoWindow = VideoWindow(
+            cornerRadiusDp = 0f,
+            panX = 0.5f,
+            panY = 0.5f,
+            scale = 1.0f,
+            rotationDeg = 0,
+            flipHorizontal = false
+        ),
+        val background: Background = Background.None,
+        val followSpeaker: Boolean = false,
+        val speakerSmoothness: SpeakerSmoothness = SpeakerSmoothness.MEDIUM,
+        val showFaceBoxes: Boolean = true
+    ) : Layout()
+
     @Serializable
     data class Fill(
         val window: VideoWindow = VideoWindow(heightPct = 100f, panX = 0.5f, panY = 0.5f, scale = 1.0f),
@@ -156,12 +191,41 @@ sealed class Layout {
     ) : Layout()
 }
 
+fun Layout.toCanvasLayout(): Layout.Canvas = when (this) {
+    is Layout.Canvas -> this
+    is Layout.Fit -> {
+        val w = resolvedWindow()
+        Layout.Canvas(
+            window = w.copy(
+                panX = w.panX.coerceIn(0f, 1f),
+                panY = w.panY.coerceIn(0f, 1f),
+                scale = w.scale.coerceAtLeast(1f),
+                cornerRadiusDp = w.cornerRadiusDp.coerceIn(0f, 40f)
+            ),
+            background = background
+        )
+    }
+    is Layout.Fill -> {
+        val w = resolvedWindow()
+        Layout.Canvas(
+            window = VideoWindow(
+                panX = w.panX.coerceIn(0f, 1f),
+                panY = w.panY.coerceIn(0f, 1f),
+                scale = 100f, // clamps to full frame cover in computeCanvasPlacement
+                cornerRadiusDp = 0f
+            ),
+            background = Background.None
+        )
+    }
+    is Layout.Split -> Layout.Canvas()
+}
+
 @Serializable
 data class Recipe(
     val id: String = java.util.UUID.randomUUID().toString(),
     val name: String,
     val videoWindow: VideoWindow = VideoWindow(),
-    val background: Background = Background.Blur(0.6f),
+    val background: Background = Background.None,
     val audioSettings: AudioSettings = AudioSettings(),
     val sharpeningMode: SharpeningMode = SharpeningMode.AUTO,
     val sharpeningCustomPct: Float = 100f,
@@ -172,8 +236,6 @@ data class Recipe(
     val captionsEnabled: Boolean? = null,
     val captionQuality: String? = null,
     val captionTemplateId: String? = null,
-    val zoomMode: ZoomMode? = null,
-    val zoomIntensity: ZoomIntensity? = null,
     val textCardsEnabled: Boolean? = null,
     val textCardsPace: String? = null,
     val createdAt: Long = System.currentTimeMillis()
@@ -201,9 +263,6 @@ data class ExportDiagnosticSample(
     val uSrcRect: String,
     val uFgDstRect: String,
     val uBgSrcRect: String,
-    val zoomScale: Float,
-    val zoomFocusX: Float,
-    val zoomFocusY: Float,
     val sharpenStrength: Float,
     val scalerQuality: String,
     val presentationTimeUs: Long
@@ -219,7 +278,6 @@ data class ExportDetails(
     val outputWidth: Int,
     val outputHeight: Int,
     val layoutMode: String,
-    val maxZoomUsed: Float,
     val effectiveUpscaleFactor: Float,
     val scalerUsed: String,
     val sharpeningStrength: Float,
@@ -238,6 +296,7 @@ data class RenderedOutput(
     val label: String,
     val uriString: String,
     val filePath: String? = null,
+    val savedLocation: String? = null,
     val createdAt: Long = System.currentTimeMillis(),
     val exportDetails: ExportDetails? = null,
     val fileDeleted: Boolean = false
@@ -280,7 +339,8 @@ data class Word(
     val startMs: Long, // relative to clip start
     val endMs: Long,
     val style: WordStyle? = null,
-    val outsideClip: Boolean = false
+    val outsideClip: Boolean = false,
+    val censorOverride: Boolean? = null
 )
 
 @Serializable
@@ -308,6 +368,43 @@ data class TextCard(
 )
 
 @Serializable
+data class DetectedFaceBox(
+    val centerX: Float,
+    val centerY: Float,
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float,
+    val trackingId: Int? = null,
+    val area: Float = ((right - left).coerceAtLeast(0f) * (bottom - top).coerceAtLeast(0f))
+)
+
+@Serializable
+data class SpeakerTrackFrame(
+    val timeMs: Long,
+    val faces: List<DetectedFaceBox> = emptyList()
+)
+
+@Serializable
+data class SpeakerCropKeyframe(
+    val timeMs: Long,
+    val panX: Float,
+    val panY: Float
+)
+
+@Serializable
+data class SpeakerTrackCache(
+    val rawDetectionKey: String,
+    val sampledFrames: List<SpeakerTrackFrame> = emptyList(),
+    val keyframes: List<SpeakerCropKeyframe> = emptyList(),
+    val chosenTrackingId: Int? = null,
+    val anchorX: Float? = null,
+    val anchorY: Float? = null,
+    val hasFaces: Boolean = false,
+    val fallbackMessage: String? = null
+)
+
+@Serializable
 data class Clip(
     val id: String,
     val title: String,
@@ -321,7 +418,6 @@ data class Clip(
     val renderHash: String? = null,
     val outdated: Boolean = false,
     val layoutOverride: Layout? = null,
-    val zoomMoments: List<ZoomMoment> = emptyList(),
     val textCards: List<TextCard> = emptyList(),
     val status: ClipStatus = ClipStatus.DRAFT,
     val failureReason: String? = null,
@@ -332,7 +428,14 @@ data class Clip(
     val audioOverride: AudioSettings? = null,
     val hookTitle: HookTitle = HookTitle(),
     val snapStartDismissed: Boolean = false,
-    val snapEndDismissed: Boolean = false
+    val snapEndDismissed: Boolean = false,
+    val hasManualTranscriptEdits: Boolean = false,
+    val detectedLanguageCode: String? = null,
+    val detectedLanguageConfidence: Float? = null,
+    val speakerTrackCache: SpeakerTrackCache? = null,
+    val selectedSpeakerId: Int? = null,
+    val selectedSpeakerAnchorX: Float? = null,
+    val selectedSpeakerAnchorY: Float? = null
 )
 
 @Serializable
@@ -352,11 +455,8 @@ data class Job(
     val settings: JobSettings = JobSettings(),
     val currentStepId: String = WizardStep.IMPORT.id,
     val activeClipId: String = "",
-    val inReviewStage: Boolean = false,
-    val reviewActiveClipId: String? = null,
-    val reviewOpenFixEditor: Boolean = false,
-    val inStudioStage: Boolean = false,
     val studioApplyToAllClips: Boolean = true,
+    val layoutApplyToAllClips: Boolean = true,
     val captionStyleOverrides: CaptionStyleOverrides? = null,
     val userSavedTemplates: List<UserSavedTemplate> = emptyList(),
     val userSavedTemplatesJson: List<String> = emptyList(),
@@ -365,21 +465,21 @@ data class Job(
 
 fun computeClipSettingsHash(clip: Clip, settings: JobSettings): String {
     val wordSummary = clip.words.filter { !it.outsideClip }.joinToString(";") {
-        "${it.text}:${it.startMs}:${it.endMs}:${it.style?.textColor}:${it.style?.scale}:${it.style?.bold}:${it.style?.italic}:${it.style?.allCaps}:${it.style?.entryAnimation}:${it.style?.animationSpeed}:${it.style?.fontId}:${it.style?.isKey}"
-    }
-    val zoomSummary = clip.zoomMoments.joinToString(";") {
-        "${it.id}:${it.startMs}:${it.durationMs}:${it.type}:${it.fromScale}:${it.toScale}:${it.holdMs}:${it.returnToStart}:${it.focusX}:${it.focusY}:${it.enabled}"
+        "${it.text}:${it.startMs}:${it.endMs}:${it.censorOverride}:${it.style?.textColor}:${it.style?.scale}:${it.style?.bold}:${it.style?.italic}:${it.style?.allCaps}:${it.style?.entryAnimation}:${it.style?.animationSpeed}:${it.style?.fontId}:${it.style?.isKey}"
     }
     val cardsSummary = clip.textCards.joinToString(";") {
         "${it.id}:${it.startMs}:${it.durationMs}:${it.text}:${it.style}:${it.enabled}"
     }
     val breaksSummary = "${clip.manualBreaks.forcedBreaks.sorted().joinToString(",")}|${clip.manualBreaks.forcedJoins.sorted().joinToString(",")}"
-    val layoutSummary = (clip.layoutOverride ?: settings.layout).toString()
+    val effectiveLayoutForHash = (clip.layoutOverride ?: settings.layout).let { l ->
+        if (l is Layout.Canvas) l.copy(showFaceBoxes = true) else l
+    }
+    val layoutSummary = "${effectiveLayoutForHash}:${clip.selectedSpeakerId}:${clip.selectedSpeakerAnchorX}:${clip.selectedSpeakerAnchorY}"
     val audioSummary = (clip.audioOverride ?: settings.audioSettings).resolvedSummary()
     val hookSummary = "${clip.hookTitle.enabled}:${clip.hookTitle.text}:${clip.hookTitle.style}:${clip.hookTitle.durationMode}:${clip.hookTitle.positionY}"
-    val captionSummary = "${settings.captionSettings.enabled}:${settings.captionSettings.templateId}:${settings.captionSettings.fontIdOverride}:${settings.captionSettings.syncMs}:${settings.captionSettings.sizeScale}:${settings.captionSettings.positionX}:${settings.captionSettings.positionY}:$breaksSummary:${clip.captionStyleOverrides ?: settings.captionStyleOverrides}"
+    val captionSummary = "${settings.captionSettings.enabled}:${settings.captionSettings.templateId}:${settings.captionSettings.fontIdOverride}:${settings.captionSettings.syncMs}:${settings.captionSettings.sizeScale}:${settings.captionSettings.positionX}:${settings.captionSettings.positionY}:${settings.captionSettings.censorProfanity}:${settings.captionSettings.wordsPerCaption}:${settings.captionSettings.languageCode}:${settings.captionSettings.showPunctuation}:${settings.captionSettings.autoContrast}:$breaksSummary:${clip.captionStyleOverrides ?: settings.captionStyleOverrides}"
     val encodingSummary = "${settings.sharpeningMode}:${settings.sharpeningCustomPct}:${settings.encodingQuality}:${settings.useHevc}:${settings.performanceMode}:${settings.basicFramingSafe}"
-    val base = "${clip.startMs}-${clip.endMs}-$layoutSummary-$captionSummary-$audioSummary-$hookSummary-$encodingSummary-${settings.aspect}-${settings.resolution}-${settings.zoomSettings.intensity}-${settings.zoomSettings.output}-$wordSummary-$zoomSummary-$cardsSummary"
+    val base = "${clip.startMs}-${clip.endMs}-$layoutSummary-$captionSummary-$audioSummary-$hookSummary-$encodingSummary-${settings.aspect}-${settings.resolution}-${settings.textCardsEnabled}-${settings.textCardsPace}-$wordSummary-$cardsSummary"
     return base.hashCode().toString()
 }
 
@@ -472,9 +572,11 @@ data class BoxOverride(
 @Serializable
 data class CaptionStyleOverrides(
     val fontId: String? = null,
+    val fontWeight: Int? = null,
     val sizeScale: Float? = null,
-    val textCase: String? = null, // "UPPER", "ORIGINAL", "LOWER"
+    val textCase: String? = null, // "UPPER", "ORIGINAL", "LOWER", "TITLE"
     val letterSpacing: Float? = null, // in fraction of font size
+    val wordSpacing: Float? = null, // -0.10 .. +0.60 em (default 0f)
     val lineSpacing: Float? = null, // in multiplier (1.0 .. 2.0)
     val textColor: Long? = null,
     val textOpacity: Float? = null,
@@ -494,7 +596,9 @@ data class CaptionStyleOverrides(
     val maxWordsPerGroup: Int? = null, // 2 to 6
     val positionX: Float? = null,
     val positionY: Float? = null,
-    val syncMs: Long? = null
+    val syncMs: Long? = null,
+    val showPunctuation: Boolean? = null,
+    val autoContrast: Boolean? = null
 )
 
 @Serializable
@@ -520,11 +624,17 @@ data class CaptionSettings(
     val syncMs: Long = 0L, // -300 .. +300 ms global sync
     val displayModeOverride: DisplayMode? = null, // Kept for schema migration
     val positionX: Float = 0.5f, // 0.0 .. 1.0 fraction
-    val positionY: Float = 0.82f, // 0.0 .. 1.0 fraction (bottom-center safe zone)
+    val positionY: Float = 0.70f, // 0.0 .. 1.0 fraction (above TikTok/Reels/Shorts bottom bar)
     val sizeScale: Float = 1.0f, // 0.7 .. 1.5
     val quality: String = "fast", // "fast", "accurate", "best"
     val mode: TranscriptionMode = TranscriptionMode.ONLINE_CLOUD,
-    val allowMobileData: Boolean = true
+    val allowMobileData: Boolean = true,
+    val languageCode: String = "auto",
+    val censorProfanity: Boolean = false,
+    val wordsPerCaption: Int = 3,
+    val safeZonesEnabled: Boolean = false,
+    val showPunctuation: Boolean? = null,
+    val autoContrast: Boolean = false
 )
 
 @Serializable
@@ -532,7 +642,7 @@ data class CaptionTemplate(
     val id: String,
     val name: String,
     val fontRef: String,
-    val fontSize: Float = 0.044f, // Relative to frame height
+    val fontSize: Float = 0.044f, // Relative to standard 9:16 reference height (frameW * 16/9)
     val allCaps: Boolean = false,
     val textColor: Long = 0xFFFFFFFF,
     val highlightColor: Long = 0xFF5BE49B,
@@ -550,6 +660,7 @@ data class CaptionTemplate(
     val wordReveal: WordRevealMode = WordRevealMode.ALL_AT_ONCE,
     val wordEntry: WordEntryAnimation = WordEntryAnimation.NONE,
     val defaultPositionY: Float? = null,
+    val defaultShowPunctuation: Boolean = false,
     val displayMode: DisplayMode = DisplayMode.FEW_WORDS, // Kept for schema migration
     val entryAnimation: EntryAnimation = EntryAnimation.NONE,
     val exitAnimation: ExitAnimation = ExitAnimation.NONE,
@@ -565,13 +676,13 @@ data class JobSettings(
     val captionStyleOverrides: CaptionStyleOverrides = CaptionStyleOverrides(),
     val customWords: String = "", // Names, brands, terms passed to Whisper
     val aspect: AspectRatio = AspectRatio.NINE_SIXTEEN,
-    val layout: Layout = Layout.Fit(),
+    val layout: Layout = Layout.Canvas(),
     val layoutType: String = "single",
     val aspectRatio: String = "9:16",
-    val zoomFactor: Float = 1.0f,
     val panX: Float = 0.5f,
     val panY: Float = 0.5f,
-    val zoomSettings: ZoomSettings = ZoomSettings(),
+    val textCardsEnabled: Boolean = false,
+    val textCardsPace: String = "Normal",
     val audioSettings: AudioSettings = AudioSettings(),
     val resolution: String = "1080p", // 720p, 1080p, 1440p
     val quality: String = "high",
@@ -585,18 +696,16 @@ data class JobSettings(
 
 enum class WizardStep(val id: String, val title: String) {
     IMPORT("import", "Import"),
-    CLIP("clip", "Clip"),
+    CUT("cut", "Cut"),
     CAPTIONS("captions", "Captions"),
     LAYOUT("layout", "Layout"),
-    ZOOM("zoom", "Zoom"),
-    OUTPUT("output", "Output");
+    EXPORT("export", "Export");
 }
 
 val wizardSteps = listOf(
     WizardStep.IMPORT,
-    WizardStep.CLIP,
+    WizardStep.CUT,
     WizardStep.CAPTIONS,
     WizardStep.LAYOUT,
-    WizardStep.ZOOM,
-    WizardStep.OUTPUT
+    WizardStep.EXPORT
 )

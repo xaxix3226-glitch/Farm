@@ -25,8 +25,6 @@ import com.example.domain.model.Clip
 import com.example.domain.model.JobSettings
 import com.example.domain.model.Layout
 import com.example.domain.model.NormRect
-import com.example.domain.model.ZoomState
-import com.example.domain.zoom.ZoomMath
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
@@ -37,7 +35,7 @@ import kotlin.math.sin
 
 /**
  * Debug helper triggered by long-pressing the Output title.
- * Samples the real full-resolution decoded frame through the shared layout + zoom pipeline
+ * Samples the real full-resolution decoded frame through the shared layout pipeline
  * and writes a PNG comparing Standard (bilinear, no sharpen) on the left vs
  * High (Catmull-Rom bicubic + adaptive thresholded unsharp mask) on the right.
  */
@@ -62,11 +60,6 @@ object SharpnessTestFrameSaver {
         fullResFrame.getPixels(srcPixels, 0, srcW, 0, 0, srcW, srcH)
 
         val activeLayout = clip.layoutOverride ?: settings.layout
-        val zoom = if (activeLayout !is Layout.Split) {
-            ZoomMath.zoomStateAt(clip.zoomMoments, presentationTimeMs)
-        } else {
-            ZoomState(1.0f, 0.5f, 0.5f)
-        }
 
         val calc = layoutRects(
             layout = activeLayout,
@@ -77,8 +70,7 @@ object SharpnessTestFrameSaver {
             aspect = settings.aspect
         )
 
-        val baseU = SharpnessMeter.baseLayoutUpscale(activeLayout, srcW, srcH, outW, outH)
-        val effU = (baseU * zoom.scale).coerceAtLeast(0.1f)
+        val effU = SharpnessMeter.baseLayoutUpscale(activeLayout, srcW, srcH, outW, outH).coerceAtLeast(0.1f)
         val unsharpStrength = SharpnessMeter.computeUnsharpStrength(
             upscaleFactor = effU,
             sharpeningMode = settings.sharpeningMode,
@@ -99,7 +91,7 @@ object SharpnessTestFrameSaver {
         // Left half (x < halfW) = Standard (Bilinear, no sharpen)
         // Right half (x >= halfW) = High (Catmull-Rom + adaptive thresholded unsharp mask)
         when (activeLayout) {
-            is Layout.Fill, is Layout.Fit -> {
+            is Layout.Canvas, is Layout.Fill, is Layout.Fit -> {
                 val fg = calc.layers.firstOrNull { it.type == LayerType.FOREGROUND }
                 if (fg != null) {
                     val baseSrcNorm = NormRect(
@@ -108,7 +100,6 @@ object SharpnessTestFrameSaver {
                         right = fg.srcRight / srcW.toFloat(),
                         bottom = fg.srcBottom / srcH.toFloat()
                     )
-                    val combinedSrc = SharpnessMeter.composeNormalizedSourceRect(baseSrcNorm, zoom)
                     renderRectSingleResampleComparison(
                         srcPixels = srcPixels,
                         srcW = srcW,
@@ -122,7 +113,9 @@ object SharpnessTestFrameSaver {
                         dstRight = fg.dstRight,
                         dstBottom = fg.dstBottom,
                         cornerRadiusPx = fg.cornerRadiusPx,
-                        srcNorm = combinedSrc,
+                        srcNorm = baseSrcNorm,
+                        rotationDeg = fg.rotationDeg,
+                        flipHorizontal = fg.flipHorizontal,
                         unsharpStrength = unsharpStrength
                     )
                 }
@@ -272,11 +265,15 @@ object SharpnessTestFrameSaver {
         outW: Int,
         outH: Int
     ) {
-        if (layout !is Layout.Fit) {
-            canvas.drawColor(Color.BLACK)
-            return
+        val bg: Background = when (layout) {
+            is Layout.Canvas -> layout.background
+            is Layout.Fit -> layout.background
+            else -> Background.None
         }
-        when (val bg = layout.background) {
+        when (bg) {
+            is Background.None -> {
+                canvas.drawColor(Color.BLACK)
+            }
             is Background.Color -> {
                 canvas.drawColor(bg.argb.toInt())
             }
@@ -297,24 +294,33 @@ object SharpnessTestFrameSaver {
             }
             is Background.Blur -> {
                 val bgLayer = calc.layers.firstOrNull { it.type == LayerType.BACKGROUND_BLUR }
-                val srcRect = if (bgLayer != null) {
-                    Rect(
-                        bgLayer.srcLeft.toInt().coerceIn(0, sourceBitmap.width - 1),
-                        bgLayer.srcTop.toInt().coerceIn(0, sourceBitmap.height - 1),
-                        bgLayer.srcRight.toInt().coerceIn(1, sourceBitmap.width),
-                        bgLayer.srcBottom.toInt().coerceIn(1, sourceBitmap.height)
-                    )
-                } else {
-                    Rect(0, 0, sourceBitmap.width, sourceBitmap.height)
+                val rot = normalizeQuarterRotation(bgLayer?.rotationDeg ?: 0)
+                val flipH = bgLayer?.flipHorizontal == true
+                val blurred = BackgroundStorageHelper.blurBitmap(sourceBitmap, bg.strength)
+                val matrix = android.graphics.Matrix().apply {
+                    if (rot != 0) postRotate(rot.toFloat())
+                    if (flipH) postScale(-1f, 1f)
                 }
-                val smallW = (outW / 16).coerceAtLeast(16)
-                val smallH = (outH / 16).coerceAtLeast(16)
-                val small = Bitmap.createBitmap(smallW, smallH, Bitmap.Config.ARGB_8888)
-                val smallCanvas = Canvas(small)
-                smallCanvas.drawBitmap(sourceBitmap, srcRect, Rect(0, 0, smallW, smallH), Paint(Paint.FILTER_BITMAP_FLAG))
-                canvas.drawBitmap(small, null, Rect(0, 0, outW, outH), Paint(Paint.FILTER_BITMAP_FLAG))
-                small.recycle()
-                canvas.drawColor(Color.argb(80, 0, 0, 0))
+                val oriented = if (rot != 0 || flipH) {
+                    Bitmap.createBitmap(blurred, 0, 0, blurred.width, blurred.height, matrix, true)
+                } else {
+                    blurred
+                }
+                val cover = computeNormalizedCoverRect(
+                    srcW = oriented.width.toFloat(),
+                    srcH = oriented.height.toFloat(),
+                    dstW = outW.toFloat(),
+                    dstH = outH.toFloat()
+                )
+                val srcRect = Rect(
+                    (cover.left * oriented.width).toInt().coerceIn(0, oriented.width - 1),
+                    (cover.top * oriented.height).toInt().coerceIn(0, oriented.height - 1),
+                    (cover.right * oriented.width).toInt().coerceIn(1, oriented.width),
+                    (cover.bottom * oriented.height).toInt().coerceIn(1, oriented.height)
+                )
+                canvas.drawBitmap(oriented, srcRect, Rect(0, 0, outW, outH), Paint(Paint.FILTER_BITMAP_FLAG))
+                if (oriented !== blurred) oriented.recycle()
+                if (blurred !== sourceBitmap) blurred.recycle()
             }
             is Background.Image -> {
                 var drawn = false
@@ -324,7 +330,21 @@ object SharpnessTestFrameSaver {
                         BitmapFactory.decodeStream(it)
                     }
                     if (bmp != null) {
-                        canvas.drawBitmap(bmp, null, Rect(0, 0, outW, outH), Paint(Paint.FILTER_BITMAP_FLAG))
+                        val blurred = BackgroundStorageHelper.blurBitmap(bmp, bg.blur)
+                        val cover = computeNormalizedCoverRect(
+                            srcW = blurred.width.toFloat(),
+                            srcH = blurred.height.toFloat(),
+                            dstW = outW.toFloat(),
+                            dstH = outH.toFloat()
+                        )
+                        val srcRect = Rect(
+                            (cover.left * blurred.width).toInt().coerceIn(0, blurred.width - 1),
+                            (cover.top * blurred.height).toInt().coerceIn(0, blurred.height - 1),
+                            (cover.right * blurred.width).toInt().coerceIn(1, blurred.width),
+                            (cover.bottom * blurred.height).toInt().coerceIn(1, blurred.height)
+                        )
+                        canvas.drawBitmap(blurred, srcRect, Rect(0, 0, outW, outH), Paint(Paint.FILTER_BITMAP_FLAG))
+                        if (blurred !== bmp) blurred.recycle()
                         bmp.recycle()
                         drawn = true
                     }
@@ -332,8 +352,8 @@ object SharpnessTestFrameSaver {
                     AppErrorReporter.report("SharpnessTestFrameSaver.drawBackgroundImage", e, AppErrorSeverity.WARNING, showBanner = false)
                 }
                 if (!drawn) {
-                    AppErrorReporter.reportNotice("SharpnessTestFrameSaver.drawBackgroundImage", "Background image unavailable; using solid dark fallback in test frame")
-                    canvas.drawColor(0xFF14161B.toInt())
+                    AppErrorReporter.reportNotice("SharpnessTestFrameSaver.drawBackgroundImage", "Background image unavailable; using black fallback in test frame")
+                    canvas.drawColor(Color.BLACK)
                 }
             }
         }
@@ -353,7 +373,9 @@ object SharpnessTestFrameSaver {
         dstBottom: Float,
         cornerRadiusPx: Float,
         srcNorm: NormRect,
-        unsharpStrength: Float
+        unsharpStrength: Float,
+        rotationDeg: Int = 0,
+        flipHorizontal: Boolean = false
     ) {
         val x0 = dstLeft.toInt().coerceIn(0, outW)
         val x1 = dstRight.toInt().coerceIn(x0, outW)
@@ -366,12 +388,12 @@ object SharpnessTestFrameSaver {
         val uSpan = (srcNorm.right - srcNorm.left) * (srcW - 1).coerceAtLeast(1)
         val vStart = srcNorm.top * (srcH - 1).coerceAtLeast(1)
         val vSpan = (srcNorm.bottom - srcNorm.top) * (srcH - 1).coerceAtLeast(1)
+        val rotQuarter = normalizeQuarterRotation(rotationDeg) / 90
 
         val hasCorners = cornerRadiusPx > 0.5f
 
         for (y in y0 until y1) {
             val ty = (y + 0.5f - dstTop) / dstHSpan
-            val sy = (vStart + ty * vSpan).coerceIn(0f, (srcH - 1).toFloat())
             val rowOffset = y * outW
 
             for (x in x0 until x1) {
@@ -383,8 +405,23 @@ object SharpnessTestFrameSaver {
                 ) {
                     continue
                 }
-                val tx = (x + 0.5f - dstLeft) / dstWSpan
-                val sx = (uStart + tx * uSpan).coerceIn(0f, (srcW - 1).toFloat())
+                val rawTx = (x + 0.5f - dstLeft) / dstWSpan
+                val fx = if (flipHorizontal) 1f - rawTx else rawTx
+                val fy = ty
+                val srcU = when (rotQuarter) {
+                    1 -> fy
+                    2 -> 1f - fx
+                    3 -> 1f - fy
+                    else -> fx
+                }
+                val srcV = when (rotQuarter) {
+                    1 -> 1f - fx
+                    2 -> 1f - fy
+                    3 -> fx
+                    else -> fy
+                }
+                val sx = (uStart + srcU * uSpan).coerceIn(0f, (srcW - 1).toFloat())
+                val sy = (vStart + srcV * vSpan).coerceIn(0f, (srcH - 1).toFloat())
 
                 dstPixels[rowOffset + x] = if (x < halfW) {
                     sampleBilinear(srcPixels, srcW, srcH, sx, sy)

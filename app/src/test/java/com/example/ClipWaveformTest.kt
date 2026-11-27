@@ -8,17 +8,17 @@ import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
-import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTouchInput
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.Configuration
 import androidx.work.WorkManager
 import com.example.data.model.DeviceVideo
-import com.example.data.repository.QueueRepository
+import com.example.data.repository.ThumbnailRepository
 import com.example.data.repository.WaveformExtractor
 import com.example.ui.MainViewModel
-import com.example.ui.components.ClipAudioWaveformOverlay
+import com.example.ui.components.ClipTimeline
 import com.example.ui.components.ClipWaveformMath
+import com.example.ui.components.TimelineSegment
 import com.example.ui.components.WaveformLevel
 import com.example.ui.components.WaveformUiState
 import com.example.ui.screens.ClipScreen
@@ -53,8 +53,6 @@ class ClipWaveformTest {
             )
         }
         WorkManager.getInstance(app).cancelAllWork()
-        val repo = QueueRepository.getInstance(app)
-        repo.jobs.value.forEach { repo.removeJob(it.id) }
     }
 
     @Test
@@ -96,62 +94,84 @@ class ClipWaveformTest {
     }
 
     @Test
-    fun waveformOverlay_displaysLegendAndNoAudioFallback_andTapSeeks() {
+    fun unifiedTimeline_displaysWaveformLegendAndNoAudioFallback_andTapSeeks() {
         var seekedToMs: Long? = null
+        val thumbRepo = ThumbnailRepository(app)
         composeTestRule.setContent {
             ClipFarmTheme {
-                ClipAudioWaveformOverlay(
+                ClipTimeline(
+                    sourceUri = "file:///nonexistent_timeline.mp4",
+                    totalDurationMs = 60_000L,
+                    sourceFps = 30f,
+                    segments = listOf(TimelineSegment("seg_0", 0L, 60_000L)),
+                    selectedSegmentId = "seg_0",
+                    playheadMs = 15_000L,
                     waveformState = WaveformUiState.Ready(
                         bins = listOf(0.05f, 0.45f, 0.92f, 0.10f),
                         hasAudioTrack = true
                     ),
-                    durationMs = 60_000L,
-                    clipStartMs = 10_000L,
-                    clipEndMs = 40_000L,
-                    currentPositionMs = 15_000L,
-                    onSeekTo = { seekedToMs = it }
+                    thumbnailRepository = thumbRepo,
+                    onSelectSegment = {},
+                    onSeekTo = { seekedToMs = it },
+                    onScrubStart = {},
+                    onScrubProgress = {},
+                    onScrubEnd = {},
+                    onTrimStart = {},
+                    onTrimStartEdge = {},
+                    onTrimEndEdge = {}
                 )
             }
         }
 
-        composeTestRule.onNodeWithTag("clip_waveform_overlay").assertIsDisplayed()
-        composeTestRule.onNodeWithText("Audio waveform").assertIsDisplayed()
-        composeTestRule.onNodeWithText("Quiet").assertIsDisplayed()
-        composeTestRule.onNodeWithText("Speech").assertIsDisplayed()
-        composeTestRule.onNodeWithText("Peak").assertIsDisplayed()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("clip_timeline").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Drag track under center line · pinch to zoom").assertIsDisplayed()
 
-        // Tap near the center of the waveform canvas (~30_000ms)
-        composeTestRule.onNodeWithTag("clip_waveform_canvas").performTouchInput {
-            click(Offset(width * 0.5f, height * 0.5f))
+        // Fixed center playhead at 15_000ms: tapping width * 0.75 (+0.25 * 60_000ms = +15_000ms) seeks around 30_000ms
+        composeTestRule.onNodeWithTag("clip_timeline_canvas").performTouchInput {
+            click(Offset(width * 0.75f, height * 0.7f))
         }
         composeTestRule.waitForIdle()
         val seeked = seekedToMs ?: -1L
-        assertTrue("Expected tap near center to seek around 30000ms, got $seeked", seeked in 27_000L..33_000L)
+        assertTrue("Expected tap at 0.75 width to seek around 30000ms, got $seeked", seeked in 27_000L..33_000L)
     }
 
     @Test
-    fun waveformOverlay_showsNoAudioLabelWhenNoAudioTrack() {
+    fun unifiedTimeline_rendersCleanlyWhenNoAudioTrack() {
+        val thumbRepo = ThumbnailRepository(app)
         composeTestRule.setContent {
             ClipFarmTheme {
-                ClipAudioWaveformOverlay(
+                ClipTimeline(
+                    sourceUri = "file:///nonexistent_no_audio.mp4",
+                    totalDurationMs = 30_000L,
+                    sourceFps = 30f,
+                    segments = listOf(TimelineSegment("seg_0", 0L, 30_000L)),
+                    selectedSegmentId = "seg_0",
+                    playheadMs = 0L,
                     waveformState = WaveformUiState.Ready(
                         bins = List(24) { 0f },
                         hasAudioTrack = false
                     ),
-                    durationMs = 30_000L,
-                    clipStartMs = 0L,
-                    clipEndMs = 15_000L,
-                    currentPositionMs = 0L,
-                    onSeekTo = {}
+                    thumbnailRepository = thumbRepo,
+                    onSelectSegment = {},
+                    onSeekTo = {},
+                    onScrubStart = {},
+                    onScrubProgress = {},
+                    onScrubEnd = {},
+                    onTrimStart = {},
+                    onTrimStartEdge = {},
+                    onTrimEndEdge = {}
                 )
             }
         }
 
-        composeTestRule.onNodeWithText("Audio waveform (no audio)").assertIsDisplayed()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("clip_timeline").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("clip_timeline_canvas").assertIsDisplayed()
     }
 
     @Test
-    fun clipScreen_rendersWaveformOverlayBelowTimeline() {
+    fun clipScreen_rendersUnifiedTimelineAndWaveformWithoutScrolling() {
         val viewModel = MainViewModel(app)
         viewModel.selectVideoForPreview(
             DeviceVideo(
@@ -173,8 +193,11 @@ class ClipWaveformTest {
         }
         composeTestRule.waitForIdle()
 
-        composeTestRule.onNodeWithTag("clip_range_slider_card").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("clip_waveform_overlay").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithTag("clip_waveform_canvas").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("clip_preview_container").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("clip_timeline").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("clip_timeline_canvas").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("clip_split_button").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("clip_play_pause_button").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("clip_trim_outside_button").assertIsDisplayed()
     }
 }

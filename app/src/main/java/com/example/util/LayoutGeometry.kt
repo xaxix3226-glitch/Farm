@@ -9,6 +9,7 @@ import com.example.domain.model.VideoWindow
 
 enum class LayerType {
     FOREGROUND,
+    BACKGROUND_NONE,
     BACKGROUND_BLUR,
     BACKGROUND_SOLID,
     BACKGROUND_GRADIENT,
@@ -37,7 +38,11 @@ data class LayerRects(
     val gradientStartColor: Long? = null,
     val gradientEndColor: Long? = null,
     val gradientAngleDeg: Float = 0f,
-    val imageUri: String? = null
+    val imageUri: String? = null,
+    val rotationDeg: Int = 0,
+    val flipHorizontal: Boolean = false,
+    val effectiveSourceWidth: Float = (srcRight - srcLeft).coerceAtLeast(0f),
+    val effectiveSourceHeight: Float = (srcBottom - srcTop).coerceAtLeast(0f)
 ) {
     val srcWidth: Float get() = (srcRight - srcLeft).coerceAtLeast(0f)
     val srcHeight: Float get() = (srcBottom - srcTop).coerceAtLeast(0f)
@@ -49,6 +54,135 @@ data class LayoutCalculation(
     val layers: List<LayerRects>,
     val divider: LayerRects? = null
 )
+
+data class CanvasPlacement(
+    val dstLeft: Float,
+    val dstTop: Float,
+    val dstRight: Float,
+    val dstBottom: Float,
+    val dstWidth: Float,
+    val dstHeight: Float,
+    val fitWidth: Float,
+    val fitHeight: Float,
+    val coverScale: Float,
+    val clampedScale: Float,
+    val clampedCenterNormX: Float,
+    val clampedCenterNormY: Float,
+    val rotationDeg: Int,
+    val flipHorizontal: Boolean,
+    val cornerRadiusDp: Float,
+    val cornerRadiusPx: Float,
+    val effectiveSourceWidth: Float,
+    val effectiveSourceHeight: Float
+)
+
+fun normalizeQuarterRotation(rotationDeg: Int): Int {
+    val mod = ((rotationDeg % 360) + 360) % 360
+    return ((mod + 45) / 90 % 4) * 90
+}
+
+/**
+ * Computes exact CapCut-style canvas placement inside [dstW] x [dstH] for a video of size
+ * [srcW] x [srcH]:
+ * - [scale] == 1.0f means fitted cleanly at native (post-rotation) aspect ratio inside the frame.
+ * - [scale] can pinch up to [coverScale] (where the video fully covers the frame).
+ * - When zoomed larger than the frame on an axis, [clampedCenterNormX]/[clampedCenterNormY] clamps
+ *   so no empty space is exposed on that axis.
+ * - When smaller than the frame on an axis, it moves freely inside [0..dstW] or [0..dstH].
+ */
+fun computeCanvasPlacement(
+    window: VideoWindow,
+    srcW: Int,
+    srcH: Int,
+    dstW: Int,
+    dstH: Int
+): CanvasPlacement {
+    val safeSrcW = srcW.coerceAtLeast(1).toFloat()
+    val safeSrcH = srcH.coerceAtLeast(1).toFloat()
+    val safeDstW = dstW.coerceAtLeast(1).toFloat()
+    val safeDstH = dstH.coerceAtLeast(1).toFloat()
+
+    val normRot = normalizeQuarterRotation(window.rotationDeg)
+    val isQuarterTurn = normRot == 90 || normRot == 270
+    val effSrcW = if (isQuarterTurn) safeSrcH else safeSrcW
+    val effSrcH = if (isQuarterTurn) safeSrcW else safeSrcH
+
+    val effAspect = effSrcW / effSrcH
+    val dstAspect = safeDstW / safeDstH
+
+    val fitW: Float
+    val fitH: Float
+    if (effAspect >= dstAspect) {
+        fitW = safeDstW
+        fitH = (safeDstW / effAspect).coerceAtLeast(1f)
+    } else {
+        fitH = safeDstH
+        fitW = (safeDstH * effAspect).coerceAtLeast(1f)
+    }
+
+    val coverScale = maxOf(safeDstW / fitW, safeDstH / fitH, 1.0f)
+    val clampedScale = window.scale.coerceIn(1.0f, coverScale)
+    val vidW = fitW * clampedScale
+    val vidH = fitH * clampedScale
+
+    val minCx = minOf(vidW * 0.5f, safeDstW - vidW * 0.5f)
+    val maxCx = maxOf(vidW * 0.5f, safeDstW - vidW * 0.5f)
+    val cx = (window.panX.coerceIn(0f, 1f) * safeDstW).coerceIn(minCx, maxCx)
+
+    val minCy = minOf(vidH * 0.5f, safeDstH - vidH * 0.5f)
+    val maxCy = maxOf(vidH * 0.5f, safeDstH - vidH * 0.5f)
+    val cy = (window.panY.coerceIn(0f, 1f) * safeDstH).coerceIn(minCy, maxCy)
+
+    val cornerRadiusDp = window.cornerRadiusDp.coerceIn(0f, 40f)
+    val cornerRadiusPx = cornerRadiusDp * (minOf(safeDstW, safeDstH) / 360f)
+
+    return CanvasPlacement(
+        dstLeft = cx - vidW * 0.5f,
+        dstTop = cy - vidH * 0.5f,
+        dstRight = cx + vidW * 0.5f,
+        dstBottom = cy + vidH * 0.5f,
+        dstWidth = vidW,
+        dstHeight = vidH,
+        fitWidth = fitW,
+        fitHeight = fitH,
+        coverScale = coverScale,
+        clampedScale = clampedScale,
+        clampedCenterNormX = (cx / safeDstW).coerceIn(0f, 1f),
+        clampedCenterNormY = (cy / safeDstH).coerceIn(0f, 1f),
+        rotationDeg = normRot,
+        flipHorizontal = window.flipHorizontal,
+        cornerRadiusDp = cornerRadiusDp,
+        cornerRadiusPx = cornerRadiusPx,
+        effectiveSourceWidth = effSrcW,
+        effectiveSourceHeight = effSrcH
+    )
+}
+
+/**
+ * Returns a normalized (0..1) visual cover rectangle cropping [effAspect] cleanly to cover [dstAspect].
+ */
+fun computeNormalizedCoverRect(
+    srcW: Float,
+    srcH: Float,
+    dstW: Float,
+    dstH: Float
+): NormRect {
+    val safeSrcW = srcW.coerceAtLeast(1f)
+    val safeSrcH = srcH.coerceAtLeast(1f)
+    val safeDstW = dstW.coerceAtLeast(1f)
+    val safeDstH = dstH.coerceAtLeast(1f)
+    val srcAspect = safeSrcW / safeSrcH
+    val dstAspect = safeDstW / safeDstH
+    return if (srcAspect > dstAspect) {
+        val normW = (dstAspect / srcAspect).coerceIn(0.01f, 1f)
+        val left = (1f - normW) * 0.5f
+        NormRect(left = left, top = 0f, right = left + normW, bottom = 1f)
+    } else {
+        val normH = (srcAspect / dstAspect).coerceIn(0.01f, 1f)
+        val top = (1f - normH) * 0.5f
+        NormRect(left = 0f, top = top, right = 1f, bottom = top + normH)
+    }
+}
 
 /**
  * Pure shared geometry function: preview and export both use it.
@@ -74,6 +208,45 @@ fun layoutRects(
     val safeDstH = dstH.coerceAtLeast(1)
 
     return when (layout) {
+        is Layout.Canvas -> {
+            val placement = computeCanvasPlacement(
+                window = layout.window,
+                srcW = safeSrcW,
+                srcH = safeSrcH,
+                dstW = safeDstW,
+                dstH = safeDstH
+            )
+            val fgLayer = LayerRects(
+                type = LayerType.FOREGROUND,
+                srcLeft = 0f,
+                srcTop = 0f,
+                srcRight = safeSrcW.toFloat(),
+                srcBottom = safeSrcH.toFloat(),
+                dstLeft = placement.dstLeft,
+                dstTop = placement.dstTop,
+                dstRight = placement.dstRight,
+                dstBottom = placement.dstBottom,
+                cornerRadiusDp = placement.cornerRadiusDp,
+                cornerRadiusPx = placement.cornerRadiusPx,
+                rotationDeg = placement.rotationDeg,
+                flipHorizontal = placement.flipHorizontal,
+                effectiveSourceWidth = placement.effectiveSourceWidth,
+                effectiveSourceHeight = placement.effectiveSourceHeight
+            )
+            val bgLayer = buildBackgroundLayerRect(
+                background = layout.background,
+                safeSrcW = safeSrcW,
+                safeSrcH = safeSrcH,
+                safeDstW = safeDstW,
+                safeDstH = safeDstH,
+                effSrcW = placement.effectiveSourceWidth,
+                effSrcH = placement.effectiveSourceHeight,
+                rotationDeg = placement.rotationDeg,
+                flipHorizontal = placement.flipHorizontal
+            )
+            LayoutCalculation(layers = listOf(bgLayer, fgLayer))
+        }
+
         is Layout.Fill -> {
             val window = layout.resolvedWindow()
             val fgLayer = computeWindowLayer(
@@ -96,76 +269,17 @@ fun layoutRects(
                 safeDstH = safeDstH
             )
 
-            val bgLayer = when (val bg = layout.background) {
-                is Background.Blur -> {
-                    val bgCrop = cropRect(
-                        srcW = safeSrcW,
-                        srcH = safeSrcH,
-                        dstW = safeDstW,
-                        dstH = safeDstH,
-                        panX = 0.5f,
-                        panY = 0.5f,
-                        scale = 1.0f
-                    )
-                    LayerRects(
-                        type = LayerType.BACKGROUND_BLUR,
-                        srcLeft = bgCrop.left,
-                        srcTop = bgCrop.top,
-                        srcRight = bgCrop.right,
-                        srcBottom = bgCrop.bottom,
-                        dstLeft = 0f,
-                        dstTop = 0f,
-                        dstRight = safeDstW.toFloat(),
-                        dstBottom = safeDstH.toFloat(),
-                        blurStrength = bg.strength.coerceIn(0f, 1f)
-                    )
-                }
-                is Background.Color -> {
-                    LayerRects(
-                        type = LayerType.BACKGROUND_SOLID,
-                        srcLeft = 0f,
-                        srcTop = 0f,
-                        srcRight = safeSrcW.toFloat(),
-                        srcBottom = safeSrcH.toFloat(),
-                        dstLeft = 0f,
-                        dstTop = 0f,
-                        dstRight = safeDstW.toFloat(),
-                        dstBottom = safeDstH.toFloat(),
-                        solidColor = bg.argb
-                    )
-                }
-                is Background.Gradient -> {
-                    LayerRects(
-                        type = LayerType.BACKGROUND_GRADIENT,
-                        srcLeft = 0f,
-                        srcTop = 0f,
-                        srcRight = safeSrcW.toFloat(),
-                        srcBottom = safeSrcH.toFloat(),
-                        dstLeft = 0f,
-                        dstTop = 0f,
-                        dstRight = safeDstW.toFloat(),
-                        dstBottom = safeDstH.toFloat(),
-                        gradientStartColor = bg.colorA,
-                        gradientEndColor = bg.colorB,
-                        gradientAngleDeg = bg.angleDeg
-                    )
-                }
-                is Background.Image -> {
-                    LayerRects(
-                        type = LayerType.BACKGROUND_IMAGE,
-                        srcLeft = 0f,
-                        srcTop = 0f,
-                        srcRight = safeSrcW.toFloat(),
-                        srcBottom = safeSrcH.toFloat(),
-                        dstLeft = 0f,
-                        dstTop = 0f,
-                        dstRight = safeDstW.toFloat(),
-                        dstBottom = safeDstH.toFloat(),
-                        blurStrength = bg.blur,
-                        imageUri = bg.uriString
-                    )
-                }
-            }
+            val bgLayer = buildBackgroundLayerRect(
+                background = layout.background,
+                safeSrcW = safeSrcW,
+                safeSrcH = safeSrcH,
+                safeDstW = safeDstW,
+                safeDstH = safeDstH,
+                effSrcW = safeSrcW.toFloat(),
+                effSrcH = safeSrcH.toFloat(),
+                rotationDeg = 0,
+                flipHorizontal = false
+            )
 
             LayoutCalculation(layers = listOf(bgLayer, fgLayer))
         }
@@ -280,6 +394,100 @@ fun layoutRects(
                 divider = dividerLayer
             )
         }
+    }
+}
+
+private fun buildBackgroundLayerRect(
+    background: Background,
+    safeSrcW: Int,
+    safeSrcH: Int,
+    safeDstW: Int,
+    safeDstH: Int,
+    effSrcW: Float,
+    effSrcH: Float,
+    rotationDeg: Int,
+    flipHorizontal: Boolean
+): LayerRects = when (background) {
+    is Background.None -> {
+        LayerRects(
+            type = LayerType.BACKGROUND_NONE,
+            srcLeft = 0f,
+            srcTop = 0f,
+            srcRight = safeSrcW.toFloat(),
+            srcBottom = safeSrcH.toFloat(),
+            dstLeft = 0f,
+            dstTop = 0f,
+            dstRight = safeDstW.toFloat(),
+            dstBottom = safeDstH.toFloat(),
+            solidColor = 0xFF000000L
+        )
+    }
+    is Background.Blur -> {
+        val coverVis = computeNormalizedCoverRect(
+            srcW = effSrcW,
+            srcH = effSrcH,
+            dstW = safeDstW.toFloat(),
+            dstH = safeDstH.toFloat()
+        )
+        LayerRects(
+            type = LayerType.BACKGROUND_BLUR,
+            srcLeft = coverVis.left * safeSrcW.toFloat(),
+            srcTop = coverVis.top * safeSrcH.toFloat(),
+            srcRight = coverVis.right * safeSrcW.toFloat(),
+            srcBottom = coverVis.bottom * safeSrcH.toFloat(),
+            dstLeft = 0f,
+            dstTop = 0f,
+            dstRight = safeDstW.toFloat(),
+            dstBottom = safeDstH.toFloat(),
+            blurStrength = background.strength.coerceIn(0f, 1f),
+            rotationDeg = rotationDeg,
+            flipHorizontal = flipHorizontal
+        )
+    }
+    is Background.Color -> {
+        LayerRects(
+            type = LayerType.BACKGROUND_SOLID,
+            srcLeft = 0f,
+            srcTop = 0f,
+            srcRight = safeSrcW.toFloat(),
+            srcBottom = safeSrcH.toFloat(),
+            dstLeft = 0f,
+            dstTop = 0f,
+            dstRight = safeDstW.toFloat(),
+            dstBottom = safeDstH.toFloat(),
+            solidColor = background.argb
+        )
+    }
+    is Background.Gradient -> {
+        LayerRects(
+            type = LayerType.BACKGROUND_GRADIENT,
+            srcLeft = 0f,
+            srcTop = 0f,
+            srcRight = safeSrcW.toFloat(),
+            srcBottom = safeSrcH.toFloat(),
+            dstLeft = 0f,
+            dstTop = 0f,
+            dstRight = safeDstW.toFloat(),
+            dstBottom = safeDstH.toFloat(),
+            gradientStartColor = background.colorA,
+            gradientEndColor = background.colorB,
+            gradientAngleDeg = background.angleDeg
+        )
+    }
+    is Background.Image -> {
+        LayerRects(
+            type = LayerType.BACKGROUND_IMAGE,
+            srcLeft = 0f,
+            srcTop = 0f,
+            srcRight = safeSrcW.toFloat(),
+            srcBottom = safeSrcH.toFloat(),
+            dstLeft = 0f,
+            dstTop = 0f,
+            dstRight = safeDstW.toFloat(),
+            dstBottom = safeDstH.toFloat(),
+            blurStrength = background.blur.coerceIn(0f, 1f),
+            imageUri = background.uriString
+        )
     }
 }
 

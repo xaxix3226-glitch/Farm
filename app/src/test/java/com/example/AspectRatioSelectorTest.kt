@@ -7,14 +7,15 @@ import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.unit.height
 import androidx.compose.ui.unit.width
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.Configuration
 import androidx.work.WorkManager
 import com.example.data.model.DeviceVideo
-import com.example.data.repository.QueueRepository
 import com.example.domain.layout.SharpnessMeter
 import com.example.domain.model.AspectRatio
 import com.example.domain.model.Layout
@@ -46,8 +47,6 @@ class AspectRatioSelectorTest {
         } catch (_: IllegalStateException) {
             WorkManager.initialize(app, Configuration.Builder().build())
         }
-        val repo = QueueRepository.getInstance(app)
-        repo.jobs.value.forEach { repo.removeJob(it.id) }
     }
 
     @Test
@@ -196,7 +195,9 @@ class AspectRatioSelectorTest {
             }
         }
 
-        composeTestRule.onNodeWithTag("aspect_ratio_button_four_five").performClick()
+        composeTestRule.onNodeWithText("More options").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("aspect_ratio_button_four_five").performScrollTo().performClick()
         composeTestRule.waitForIdle()
         composeTestRule.mainClock.advanceTimeBy(300L)
         composeTestRule.waitForIdle()

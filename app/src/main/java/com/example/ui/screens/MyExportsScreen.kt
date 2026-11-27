@@ -539,7 +539,7 @@ private fun ExportedVideoRow(
 }
 
 @Composable
-private fun InAppExportPlayerDialog(
+fun InAppExportPlayerDialog(
     item: ExportedVideoItem,
     onDismiss: () -> Unit,
     onDelete: () -> Unit
@@ -642,9 +642,19 @@ private fun InAppExportPlayerDialog(
                 OutlinedButton(
                     onClick = {
                         try {
+                            val rawUri = Uri.parse(item.uriString)
+                            val shareUri = if (rawUri.scheme == "file" && rawUri.path != null) {
+                                androidx.core.content.FileProvider.getUriForFile(
+                                    context,
+                                    "${context.packageName}.fileprovider",
+                                    java.io.File(rawUri.path!!)
+                                )
+                            } else {
+                                rawUri
+                            }
                             val share = Intent(Intent.ACTION_SEND).apply {
                                 type = "video/mp4"
-                                putExtra(Intent.EXTRA_STREAM, Uri.parse(item.uriString))
+                                putExtra(Intent.EXTRA_STREAM, shareUri)
                                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                             }
                             context.startActivity(Intent.createChooser(share, "Share video"))

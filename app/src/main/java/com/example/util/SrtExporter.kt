@@ -25,22 +25,34 @@ object SrtExporter {
         clip: Clip,
         settings: JobSettings
     ): String {
-        val visibleWords = clip.words.filter { !it.outsideClip }
+        val visibleWords = clip.words
+            .filter { !it.outsideClip }
+            .map { w ->
+                val resolved = com.example.domain.transcription.ProfanityFilter.resolveDisplayText(
+                    w,
+                    settings.captionSettings.censorProfanity
+                )
+                if (resolved == w.text) w else w.copy(text = resolved)
+            }
         if (visibleWords.isEmpty()) return ""
 
         val baseTemplate = BuiltInTemplates.getById(settings.captionSettings.templateId)
         val overrides = clip.captionStyleOverrides ?: settings.captionStyleOverrides
-        val effMaxWords = overrides.maxWordsPerGroup ?: baseTemplate.maxWords
-        val effTemplate = if (effMaxWords != baseTemplate.maxWords) baseTemplate.copy(maxWords = effMaxWords) else baseTemplate
+        val effMaxWords = if (baseTemplate.groupMode == com.example.domain.model.CaptionGroupMode.SINGLE_WORD) {
+            1
+        } else {
+            (overrides.maxWordsPerGroup ?: settings.captionSettings.wordsPerCaption).coerceIn(1, 6)
+        }
         val effSyncMs = overrides.syncMs ?: settings.captionSettings.syncMs
         val is916 = settings.aspect.isPortraitOrSquare
 
         val groups = CaptionGrouper.group(
             words = visibleWords,
-            template = effTemplate,
+            template = baseTemplate,
             manualBreaks = clip.manualBreaks,
             syncMs = effSyncMs,
-            is916 = is916
+            is916 = is916,
+            wordsPerCaption = effMaxWords
         )
 
         val sb = StringBuilder()

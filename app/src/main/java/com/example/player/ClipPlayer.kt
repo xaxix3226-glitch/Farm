@@ -15,8 +15,8 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.extractor.DefaultExtractorsFactory
-import com.example.ui.components.ClipPrecisionMath
-import com.example.ui.components.CutPreviewLoopMode
+import com.example.util.AppErrorReporter
+import com.example.util.AppErrorSeverity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -27,9 +27,15 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 @OptIn(UnstableApi::class)
 class ClipPlayer(private val context: Context) {
+
+    companion object {
+        const val MIN_SCRUB_SEEK_INTERVAL_MS = 30L
+        const val MIN_SCRUB_SEEK_DELTA_MS = 16L
+    }
 
     private val isLowRamDevice: Boolean =
         (context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager)
@@ -75,23 +81,14 @@ class ClipPlayer(private val context: Context) {
     private val _playerError = MutableStateFlow<String?>(null)
     val playerError: StateFlow<String?> = _playerError.asStateFlow()
 
-    private val _isHoldToPlayActive = MutableStateFlow(false)
-    val isHoldToPlayActive: StateFlow<Boolean> = _isHoldToPlayActive.asStateFlow()
-
-    private val _cutPreviewLoopMode = MutableStateFlow(CutPreviewLoopMode.NONE)
-    val cutPreviewLoopMode: StateFlow<CutPreviewLoopMode> = _cutPreviewLoopMode.asStateFlow()
-
-    private val _audioScrubEnabled = MutableStateFlow(true)
-    val audioScrubEnabled: StateFlow<Boolean> = _audioScrubEnabled.asStateFlow()
-
     private val _activeSeekParameters = MutableStateFlow(SeekParameters.EXACT)
     val activeSeekParameters: StateFlow<SeekParameters> = _activeSeekParameters.asStateFlow()
 
     private val playerScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private var audioSnippetJob: Job? = null
-    @Volatile
-    private var audioScrubBurstActive = false
-    private var lastAudioScrubSnippetWallMs = 0L
+    private var trailingScrubSeekJob: Job? = null
+    private var lastScrubSeekWallMs = 0L
+    private var lastScrubSeekTargetMs = -1L
+    private var latestPendingScrubTargetMs = 0L
     private var savedUserVolume = 1.0f
 
     // Drag / gesture tracking so player updates never override active user scrubbing
@@ -99,15 +96,9 @@ class ClipPlayer(private val context: Context) {
     var isUserScrubbing = false
         private set
 
-    // Clip playback boundary (for previewing only the clip's range)
+    // Clip playback boundary (for previewing only the selected clip's range)
     private var clipBounds: Pair<Long, Long>? = null
     private var isLoopingClip = false
-    private var cutLoopBounds: Pair<Long, Long>? = null
-    private var momentLoopBounds: Pair<Long, Long>? = null
-
-    // Edge check state: 1 = start edge, 2 = end edge, 0 = none
-    private var edgeCheckPhase = 0
-    private var edgeCheckClip: Pair<Long, Long>? = null
 
     private val frameCallback = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
@@ -151,7 +142,9 @@ class ClipPlayer(private val context: Context) {
         }
 
         override fun onPlayerError(error: PlaybackException) {
-            _playerError.value = error.localizedMessage ?: "Unable to play video (${error.errorCodeName})"
+            val msg = error.localizedMessage ?: "Unable to play video (${error.errorCodeName})"
+            _playerError.value = msg
+            AppErrorReporter.report("ClipPlayer", error, msg, AppErrorSeverity.ERROR, showBanner = true)
         }
 
         override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
@@ -193,14 +186,13 @@ class ClipPlayer(private val context: Context) {
     }
 
     fun stopAndClear() {
-        cancelAudioScrub()
-        stopCutPreviewLoop()
-        _isHoldToPlayActive.value = false
+        trailingScrubSeekJob?.cancel()
+        trailingScrubSeekJob = null
+        isUserScrubbing = false
         Choreographer.getInstance().removeFrameCallback(frameCallback)
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
         clearClipBounds()
-        clearMomentLoopBounds()
         clearVideoEffects()
         setSeekParametersInternal(SeekParameters.EXACT)
         _loadedSourceUri.value = null
@@ -218,21 +210,12 @@ class ClipPlayer(private val context: Context) {
         exoPlayer.setSeekParameters(params)
     }
 
-    fun setAudioScrubEnabled(enabled: Boolean) {
-        _audioScrubEnabled.value = enabled
-        if (!enabled) {
-            cancelAudioScrub()
-        }
-    }
-
     fun play() {
         exoPlayer.play()
     }
 
     fun pause() {
-        cancelAudioScrub()
-        stopCutPreviewLoop()
-        _isHoldToPlayActive.value = false
+        trailingScrubSeekJob?.cancel()
         exoPlayer.volume = savedUserVolume
         exoPlayer.pause()
     }
@@ -241,9 +224,9 @@ class ClipPlayer(private val context: Context) {
         if (exoPlayer.isPlaying) {
             pause()
         } else {
-            // If at clip end, restart from clip start
             clipBounds?.let { (start, end) ->
-                if (exoPlayer.currentPosition >= end || exoPlayer.currentPosition < start) {
+                val cur = _currentPositionMs.value
+                if (cur >= end || cur < start) {
                     seekTo(start)
                 }
             }
@@ -252,35 +235,54 @@ class ClipPlayer(private val context: Context) {
     }
 
     fun onScrubStart() {
-        cancelAudioScrub()
-        stopCutPreviewLoop()
-        _isHoldToPlayActive.value = false
+        trailingScrubSeekJob?.cancel()
+        trailingScrubSeekJob = null
         if (exoPlayer.isPlaying) {
             exoPlayer.pause()
         }
         isUserScrubbing = true
+        lastScrubSeekWallMs = 0L
+        lastScrubSeekTargetMs = -1L
         setSeekParametersInternal(SeekParameters.CLOSEST_SYNC)
-        lastAudioScrubSnippetWallMs = 0L
     }
 
     fun onScrubProgress(targetMs: Long) {
-        onScrubProgress(targetMs, deltaMediaMs = 0L, deltaWallMs = 0L)
-    }
-
-    fun onScrubProgress(targetMs: Long, deltaMediaMs: Long, deltaWallMs: Long) {
         val clamped = targetMs.coerceAtLeast(0L)
         if (_activeSeekParameters.value != SeekParameters.CLOSEST_SYNC) {
             setSeekParametersInternal(SeekParameters.CLOSEST_SYNC)
         }
         _currentPositionMs.value = clamped
-        if (!audioScrubBurstActive) {
+        latestPendingScrubTargetMs = clamped
+
+        val now = SystemClock.elapsedRealtime()
+        val elapsedSinceLast = now - lastScrubSeekWallMs
+        val deltaFromLast = if (lastScrubSeekTargetMs < 0L) Long.MAX_VALUE else abs(clamped - lastScrubSeekTargetMs)
+
+        if (elapsedSinceLast >= MIN_SCRUB_SEEK_INTERVAL_MS && deltaFromLast >= MIN_SCRUB_SEEK_DELTA_MS) {
+            trailingScrubSeekJob?.cancel()
+            trailingScrubSeekJob = null
+            lastScrubSeekWallMs = now
+            lastScrubSeekTargetMs = clamped
             exoPlayer.seekTo(clamped)
+        } else if (trailingScrubSeekJob?.isActive != true) {
+            val waitMs = (MIN_SCRUB_SEEK_INTERVAL_MS - elapsedSinceLast).coerceIn(10L, MIN_SCRUB_SEEK_INTERVAL_MS)
+            trailingScrubSeekJob = playerScope.launch {
+                delay(waitMs)
+                if (isUserScrubbing) {
+                    val pending = latestPendingScrubTargetMs
+                    if (lastScrubSeekTargetMs < 0L || abs(pending - lastScrubSeekTargetMs) >= MIN_SCRUB_SEEK_DELTA_MS) {
+                        lastScrubSeekWallMs = SystemClock.elapsedRealtime()
+                        lastScrubSeekTargetMs = pending
+                        exoPlayer.seekTo(pending)
+                    }
+                }
+            }
         }
-        maybeTriggerAudioScrub(clamped, deltaMediaMs, deltaWallMs)
     }
 
     fun onScrubEnd(exactMs: Long) {
-        cancelAudioScrub()
+        trailingScrubSeekJob?.cancel()
+        trailingScrubSeekJob = null
         if (exoPlayer.isPlaying) {
             exoPlayer.pause()
         }
@@ -288,161 +290,29 @@ class ClipPlayer(private val context: Context) {
         val clamped = exactMs.coerceAtLeast(0L)
         setSeekParametersInternal(SeekParameters.EXACT)
         _currentPositionMs.value = clamped
+        lastScrubSeekTargetMs = clamped
         exoPlayer.seekTo(clamped)
         isUserScrubbing = false
-    }
-
-    private fun maybeTriggerAudioScrub(targetMs: Long, deltaMediaMs: Long, deltaWallMs: Long) {
-        if (!_audioScrubEnabled.value || _isHoldToPlayActive.value || !isUserScrubbing) return
-        val nowMs = SystemClock.elapsedRealtime()
-        val elapsedSinceLast = if (lastAudioScrubSnippetWallMs == 0L) {
-            ClipPrecisionMath.AUDIO_SCRUB_COOLDOWN_MS
-        } else {
-            nowMs - lastAudioScrubSnippetWallMs
-        }
-        if (!ClipPrecisionMath.shouldTriggerAudioScrub(
-                enabled = _audioScrubEnabled.value,
-                deltaMediaMs = deltaMediaMs,
-                deltaWallMs = deltaWallMs,
-                timeSinceLastSnippetMs = elapsedSinceLast
-            )
-        ) {
-            return
-        }
-        lastAudioScrubSnippetWallMs = nowMs
-        audioSnippetJob?.cancel()
-        audioScrubBurstActive = true
-        exoPlayer.volume = savedUserVolume.coerceAtLeast(0.85f)
-        exoPlayer.seekTo(targetMs)
-        exoPlayer.play()
-        audioSnippetJob = playerScope.launch {
-            delay(ClipPrecisionMath.AUDIO_SCRUB_SNIPPET_MS)
-            if (isUserScrubbing && !_isHoldToPlayActive.value) {
-                exoPlayer.pause()
-                exoPlayer.volume = savedUserVolume
-            }
-            audioScrubBurstActive = false
-        }
-    }
-
-    private fun cancelAudioScrub() {
-        audioSnippetJob?.cancel()
-        audioSnippetJob = null
-        if (audioScrubBurstActive) {
-            audioScrubBurstActive = false
-            exoPlayer.pause()
-            exoPlayer.volume = savedUserVolume
-        }
-    }
-
-    fun startHoldToPlay(fromMs: Long) {
-        cancelAudioScrub()
-        stopCutPreviewLoop()
-        edgeCheckPhase = 0
-        edgeCheckClip = null
-        isUserScrubbing = false
-        _isHoldToPlayActive.value = true
-        val clamped = fromMs.coerceAtLeast(0L)
-        setSeekParametersInternal(SeekParameters.EXACT)
-        exoPlayer.volume = savedUserVolume.coerceAtLeast(0.85f)
-        _currentPositionMs.value = clamped
-        exoPlayer.seekTo(clamped)
-        exoPlayer.play()
-    }
-
-    fun stopHoldToPlay() {
-        if (!_isHoldToPlayActive.value) return
-        exoPlayer.pause()
-        exoPlayer.volume = savedUserVolume
-        val stoppedPos = exoPlayer.currentPosition.coerceAtLeast(0L)
-        _isHoldToPlayActive.value = false
-        isUserScrubbing = false
-        setSeekParametersInternal(SeekParameters.EXACT)
-        _currentPositionMs.value = stoppedPos
-        exoPlayer.seekTo(stoppedPos)
-    }
-
-    fun togglePlayAroundStart(startMs: Long, totalDurationMs: Long) {
-        if (_cutPreviewLoopMode.value == CutPreviewLoopMode.PLAY_START) {
-            stopCutPreviewLoop()
-            exoPlayer.pause()
-            return
-        }
-        cancelAudioScrub()
-        _isHoldToPlayActive.value = false
-        isUserScrubbing = false
-        edgeCheckPhase = 0
-        edgeCheckClip = null
-        val bounds = ClipPrecisionMath.playAroundStartBounds(startMs, totalDurationMs)
-        cutLoopBounds = bounds
-        _cutPreviewLoopMode.value = CutPreviewLoopMode.PLAY_START
-        setSeekParametersInternal(SeekParameters.EXACT)
-        exoPlayer.volume = savedUserVolume.coerceAtLeast(0.85f)
-        _currentPositionMs.value = bounds.first
-        exoPlayer.seekTo(bounds.first)
-        exoPlayer.play()
-    }
-
-    fun togglePlayAroundEnd(endMs: Long, totalDurationMs: Long) {
-        if (_cutPreviewLoopMode.value == CutPreviewLoopMode.PLAY_END) {
-            stopCutPreviewLoop()
-            exoPlayer.pause()
-            return
-        }
-        cancelAudioScrub()
-        _isHoldToPlayActive.value = false
-        isUserScrubbing = false
-        edgeCheckPhase = 0
-        edgeCheckClip = null
-        val bounds = ClipPrecisionMath.playAroundEndBounds(endMs, totalDurationMs)
-        cutLoopBounds = bounds
-        _cutPreviewLoopMode.value = CutPreviewLoopMode.PLAY_END
-        setSeekParametersInternal(SeekParameters.EXACT)
-        exoPlayer.volume = savedUserVolume.coerceAtLeast(0.85f)
-        _currentPositionMs.value = bounds.first
-        exoPlayer.seekTo(bounds.first)
-        exoPlayer.play()
-    }
-
-    fun updateCutPreviewLoopIfActive(startMs: Long, endMs: Long, totalDurationMs: Long) {
-        when (_cutPreviewLoopMode.value) {
-            CutPreviewLoopMode.PLAY_START -> {
-                cutLoopBounds = ClipPrecisionMath.playAroundStartBounds(startMs, totalDurationMs)
-            }
-            CutPreviewLoopMode.PLAY_END -> {
-                cutLoopBounds = ClipPrecisionMath.playAroundEndBounds(endMs, totalDurationMs)
-            }
-            CutPreviewLoopMode.NONE -> Unit
-        }
-    }
-
-    fun stopCutPreviewLoop() {
-        cutLoopBounds = null
-        if (_cutPreviewLoopMode.value != CutPreviewLoopMode.NONE) {
-            _cutPreviewLoopMode.value = CutPreviewLoopMode.NONE
-        }
     }
 
     fun seekTo(timeMs: Long) {
+        trailingScrubSeekJob?.cancel()
+        trailingScrubSeekJob = null
         setSeekParametersInternal(SeekParameters.EXACT)
-        val clamped = timeMs.coerceIn(0L, _durationMs.value.coerceAtLeast(timeMs))
+        val maxBound = _durationMs.value.coerceAtLeast(timeMs)
+        val clamped = timeMs.coerceIn(0L, maxBound)
         _currentPositionMs.value = clamped
         exoPlayer.seekTo(clamped)
     }
 
     fun jumpBy(deltaMs: Long) {
-        val target = (_currentPositionMs.value + deltaMs).coerceIn(0L, _durationMs.value)
+        val maxBound = _durationMs.value.coerceAtLeast(0L)
+        val target = if (maxBound > 0L) {
+            (_currentPositionMs.value + deltaMs).coerceIn(0L, maxBound)
+        } else {
+            (_currentPositionMs.value + deltaMs).coerceAtLeast(0L)
+        }
         seekTo(target)
-    }
-
-    fun nudge(deltaMs: Long) {
-        jumpBy(deltaMs)
-    }
-
-    fun nudgeFrame(forward: Boolean) {
-        // ~30 fps is ~33ms per frame
-        val delta = if (forward) 33L else -33L
-        nudge(delta)
     }
 
     fun setClipBounds(startMs: Long, endMs: Long, loop: Boolean = false) {
@@ -450,33 +320,32 @@ class ClipPlayer(private val context: Context) {
         isLoopingClip = loop
     }
 
+    private var hasActiveVideoEffects = false
+
     fun setVideoEffects(effects: List<androidx.media3.common.Effect>) {
+        if (effects.isEmpty()) {
+            clearVideoEffects()
+            return
+        }
         try {
+            hasActiveVideoEffects = true
             exoPlayer.setVideoEffects(effects)
             if (!exoPlayer.isPlaying && exoPlayer.playbackState == Player.STATE_READY) {
                 exoPlayer.seekTo(exoPlayer.currentPosition)
             }
         } catch (e: Exception) {
-            com.example.util.AppErrorReporter.report("ClipPlayer.setVideoEffects", e, com.example.util.AppErrorSeverity.WARNING, showBanner = false)
+            AppErrorReporter.report("ClipPlayer.setVideoEffects", e, AppErrorSeverity.WARNING, showBanner = false)
         }
     }
 
     fun clearVideoEffects() {
+        if (!hasActiveVideoEffects) return
         try {
+            hasActiveVideoEffects = false
             exoPlayer.setVideoEffects(emptyList())
         } catch (e: Exception) {
-            com.example.util.AppErrorReporter.report("ClipPlayer.clearVideoEffects", e, com.example.util.AppErrorSeverity.WARNING, showBanner = false)
+            AppErrorReporter.report("ClipPlayer.clearVideoEffects", e, AppErrorSeverity.WARNING, showBanner = false)
         }
-    }
-
-    fun setMomentLoopBounds(startMs: Long, endMs: Long) {
-        val safeStart = startMs.coerceAtLeast(0L)
-        val safeEnd = endMs.coerceAtLeast(safeStart + 250L)
-        momentLoopBounds = safeStart to safeEnd
-    }
-
-    fun clearMomentLoopBounds() {
-        momentLoopBounds = null
     }
 
     fun setAudioPreview(volumePct: Float, muted: Boolean) {
@@ -487,66 +356,9 @@ class ClipPlayer(private val context: Context) {
     fun clearClipBounds() {
         clipBounds = null
         isLoopingClip = false
-        stopCutPreviewLoop()
-        clearMomentLoopBounds()
-        edgeCheckPhase = 0
-        edgeCheckClip = null
-    }
-
-    fun startEdgeCheck(startMs: Long, endMs: Long) {
-        stopCutPreviewLoop()
-        _isHoldToPlayActive.value = false
-        edgeCheckClip = Pair(startMs, endMs)
-        edgeCheckPhase = 1 // Start edge check
-        val seekTarget = (startMs - 1500L).coerceAtLeast(0L)
-        seekTo(seekTarget)
-        play()
     }
 
     private fun handlePlaybackBounds(currentPos: Long) {
-        // Hold-to-Play plays freely with sound until released
-        if (_isHoldToPlayActive.value) return
-
-        // Looping "Play start" / "Play end" around cut mode
-        cutLoopBounds?.let { (loopStart, loopEnd) ->
-            if (currentPos >= loopEnd) {
-                seekTo(loopStart)
-            }
-            return
-        }
-
-        // Check "Check edges" mode: 3 seconds around start, then 3 seconds around end
-        edgeCheckClip?.let { (clipStart, clipEnd) ->
-            if (edgeCheckPhase == 1) {
-                // Phase 1: 3s around start (clipStart - 1.5s to clipStart + 1.5s)
-                if (currentPos >= clipStart + 1500L) {
-                    edgeCheckPhase = 2
-                    val endSeek = (clipEnd - 1500L).coerceAtLeast(0L)
-                    seekTo(endSeek)
-                }
-                return
-            } else if (edgeCheckPhase == 2) {
-                // Phase 2: 3s around end (clipEnd - 1.5s to clipEnd + 1.5s)
-                val maxEnd = (clipEnd + 1500L).coerceAtMost(_durationMs.value)
-                if (currentPos >= maxEnd) {
-                    edgeCheckPhase = 0
-                    edgeCheckClip = null
-                    pause()
-                    seekTo(clipEnd)
-                }
-                return
-            }
-        }
-
-        // Loop selected zoom moment when "Loop this moment" is active
-        momentLoopBounds?.let { (loopStart, loopEnd) ->
-            if (currentPos >= loopEnd) {
-                seekTo(loopStart)
-            }
-            return
-        }
-
-        // Normal clip bounds enforcement
         clipBounds?.let { (start, end) ->
             if (currentPos >= end) {
                 if (isLoopingClip) {
@@ -560,7 +372,7 @@ class ClipPlayer(private val context: Context) {
     }
 
     fun release() {
-        cancelAudioScrub()
+        trailingScrubSeekJob?.cancel()
         playerScope.cancel()
         Choreographer.getInstance().removeFrameCallback(frameCallback)
         exoPlayer.removeListener(playerListener)

@@ -417,7 +417,7 @@ private fun assessSourceQuality(
     return when {
         minSide >= 2160 -> SourceQualityVerdict(
             headline = "Ultra High Quality Source",
-            summary = "4K footage preserves crisp detail even when reframing or zooming.",
+            summary = "4K footage preserves crisp detail even when reframing or cropping.",
             tint = Accent,
             isHighOrHd = true
         )
@@ -428,7 +428,7 @@ private fun assessSourceQuality(
                 summary = if (lowBitrate) {
                     "Full HD resolution, though low bitrate compression may soften fine detail."
                 } else if (frameRate >= 50f) {
-                    "Sharp Full HD high-framerate footage ideal for smooth clips & auto-zoom."
+                    "Sharp Full HD high-framerate footage ideal for smooth clips & exports."
                 } else {
                     "Full HD footage gives strong clarity across vertical and landscape exports."
                 },
@@ -438,7 +438,7 @@ private fun assessSourceQuality(
         }
         minSide >= 720 -> SourceQualityVerdict(
             headline = "Standard HD Source",
-            summary = "Good for 720p exports; avoid heavy crop/zoom to prevent softness.",
+            summary = "Good for 720p exports; avoid heavy cropping to prevent softness.",
             tint = TextPrimary,
             isHighOrHd = true
         )

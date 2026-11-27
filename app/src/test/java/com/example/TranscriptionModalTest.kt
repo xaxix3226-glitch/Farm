@@ -15,11 +15,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.work.Configuration
 import androidx.work.WorkManager
 import com.example.data.model.DeviceVideo
-import com.example.data.repository.QueueRepository
-import com.example.domain.layout.SharpnessMeter
-import com.example.domain.model.Layout
 import com.example.domain.model.TranscriptionMode
-import com.example.domain.model.ZoomType
 import com.example.domain.transcription.WhisperModelManager
 import com.example.ui.MainViewModel
 import com.example.ui.components.TranscriptionSettingsSheet
@@ -52,8 +48,6 @@ class TranscriptionModalTest {
         } catch (_: IllegalStateException) {
             WorkManager.initialize(app, Configuration.Builder().build())
         }
-        val repo = QueueRepository.getInstance(app)
-        repo.jobs.value.forEach { repo.removeJob(it.id) }
     }
 
     private fun prepareTestViewModel(): MainViewModel {
@@ -136,7 +130,9 @@ class TranscriptionModalTest {
             }
         }
 
-        composeTestRule.onNodeWithTag("quality_option_fast").performClick()
+        composeTestRule.onNodeWithTag("quality_option_fast")
+            .performScrollTo()
+            .performClick()
         composeTestRule.waitForIdle()
 
         assertEquals("fast", viewModel.whisperModelManager.selectedModelId.value)
@@ -145,52 +141,20 @@ class TranscriptionModalTest {
     }
 
     @Test
-    fun outputScreen_workItOutWithoutModelInOnDeviceMode_requiresDownloadOrSwitchOnline() {
+    fun outputScreen_displaysSinglePassExportButtonWithoutLegacyQueueButtons() {
         val viewModel = prepareTestViewModel()
-        viewModel.setTranscriptionMode(TranscriptionMode.ON_DEVICE_WHISPER)
-        viewModel.deleteWhisperModel("accurate")
 
         composeTestRule.setContent {
             ClipFarmTheme {
                 OutputScreen(viewModel = viewModel)
             }
         }
-
-        composeTestRule.onNodeWithTag("work_it_out_and_review_button")
-            .performScrollTo()
-            .performClick()
         composeTestRule.waitForIdle()
 
-        composeTestRule.onNodeWithTag("transcription_settings_sheet").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("require_model_download_notice")
-            .performScrollTo()
+        composeTestRule.onNodeWithTag("output_export_button")
             .assertIsDisplayed()
-        composeTestRule.onNodeWithTag("continue_without_download_button").assertDoesNotExist()
-    }
-
-    @Test
-    fun outputScreen_workItOutWhenOnlineConnected_alwaysAsksOnlineOrOnDevice() {
-        val app = ApplicationProvider.getApplicationContext<Application>()
-        setCellularNetwork(app)
-        val viewModel = prepareTestViewModel()
-        viewModel.networkMonitor.refresh()
-        assertEquals(NetworkStatus.ONLINE_CELLULAR, viewModel.networkMonitor.currentStatus())
-
-        composeTestRule.setContent {
-            ClipFarmTheme {
-                OutputScreen(viewModel = viewModel)
-            }
-        }
-
-        composeTestRule.onNodeWithTag("work_it_out_and_review_button")
-            .performScrollTo()
-            .performClick()
-        composeTestRule.waitForIdle()
-
-        composeTestRule.onNodeWithTag("transcription_settings_sheet").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("continue_online_button")
-            .performScrollTo()
-            .assertIsDisplayed()
+        composeTestRule.onNodeWithTag("work_it_out_and_review_button").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("add_to_queue_button").assertDoesNotExist()
     }
 
     @Test
@@ -243,64 +207,6 @@ class TranscriptionModalTest {
             .assertIsDisplayed()
         composeTestRule.onNodeWithTag("captions_retry_button").assertIsDisplayed()
         composeTestRule.onNodeWithTag("captions_switch_engine_button").assertIsDisplayed()
-    }
-
-    @Test
-    fun mainViewModel_enforcesSoftZoomCapOnManualMoments() {
-        val viewModel = prepareTestViewModel()
-        val job = viewModel.currentJob.value!!
-        val clip = job.clips.first()
-
-        // 1920x1080 source in 9:16 Fill layout -> softCapScale is 1.0f, but floor is 1.12f so zoom stays visible
-        viewModel.updateActiveLayout(Layout.Fill())
-        viewModel.addMomentAtPlayhead(clip.id)
-        val clipAfterFill = viewModel.currentJob.value!!.clips.first()
-        assertTrue(
-            "Expected manual zoom moment added with >= 1.12f scale in Fill",
-            clipAfterFill.zoomMoments.isNotEmpty()
-        )
-        assertEquals(1.12f, clipAfterFill.zoomMoments.first().toScale, 0.001f)
-
-        // Switch to Fit Blur -> softCapScale > 1.12f -> trying 2.2x should clamp cleanly to cap
-        val fitLayout = Layout.Fit()
-        viewModel.updateActiveLayout(fitLayout)
-        val (outW, outH) = SharpnessMeter.outputDimensions(job.settings.resolution, job.settings.aspect)
-        val expectedCap = SharpnessMeter.softZoomCapScale(fitLayout, job.sourceWidth, job.sourceHeight, outW, outH)
-        viewModel.addMomentAtPlayhead(clip.id)
-        val addedMoment = viewModel.currentJob.value!!.clips.first().zoomMoments.first()
-        viewModel.updateMomentScale(clip.id, addedMoment.id, 2.2f)
-
-        val clampedMoment = viewModel.currentJob.value!!.clips.first().zoomMoments.first()
-        assertTrue(
-            "Expected clamped scale <= $expectedCap, got ${clampedMoment.toScale}",
-            clampedMoment.toScale <= expectedCap + 0.001f
-        )
-        assertTrue(
-            "Expected clamped scale >= 1.12f, got ${clampedMoment.toScale}",
-            clampedMoment.toScale >= 1.12f - 0.001f
-        )
-    }
-
-    @Test
-    fun outputScreen_onlineModeWhenOffline_promptsTranscriptionModal() {
-        val app = ApplicationProvider.getApplicationContext<Application>()
-        setOfflineNetwork(app)
-        val viewModel = prepareTestViewModel()
-        viewModel.networkMonitor.refresh()
-        assertEquals(NetworkStatus.OFFLINE, viewModel.networkMonitor.currentStatus())
-
-        composeTestRule.setContent {
-            ClipFarmTheme {
-                OutputScreen(viewModel = viewModel)
-            }
-        }
-
-        composeTestRule.onNodeWithTag("work_it_out_and_review_button")
-            .performScrollTo()
-            .performClick()
-        composeTestRule.waitForIdle()
-
-        composeTestRule.onNodeWithTag("transcription_settings_sheet").assertIsDisplayed()
     }
 
     @Test

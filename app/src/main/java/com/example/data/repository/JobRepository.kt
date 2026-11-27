@@ -57,7 +57,14 @@ class JobRepository(private val context: Context) {
         val resolvedName = loaded.name.ifBlank {
             loaded.sourceName.substringBeforeLast(".").ifBlank { "Untitled Project" }
         }
-        return loaded.copy(name = resolvedName, clips = sanitizedClips)
+        val resolvedStepId = when (loaded.currentStepId) {
+            "clip" -> WizardStep.CUT.id
+            "hook" -> WizardStep.CAPTIONS.id
+            "zoom" -> WizardStep.LAYOUT.id
+            "output" -> WizardStep.EXPORT.id
+            else -> loaded.currentStepId
+        }
+        return loaded.copy(name = resolvedName, clips = sanitizedClips, currentStepId = resolvedStepId)
     }
 
     private fun loadPersistedJob() {
@@ -102,16 +109,32 @@ class JobRepository(private val context: Context) {
     }
 
     fun updateJob(job: Job) {
-        val normalized = job.copy(
-            name = job.name.ifBlank {
-                job.sourceName.substringBeforeLast(".").ifBlank { "Untitled Project" }
-            },
-            lastEditedAt = System.currentTimeMillis()
-        )
+        val normalized = normalizeJob(job)
         _currentJob.value = normalized
         upsertProjectInMemory(normalized)
         scheduleAutosave(normalized)
     }
+
+    /**
+     * Updates state immediately and flushes to disk without waiting for the 500ms debounce
+     * so generated captions and manual edits survive crashes or sudden closes.
+     */
+    fun updateJobAndPersistImmediately(job: Job) {
+        val normalized = normalizeJob(job)
+        _currentJob.value = normalized
+        upsertProjectInMemory(normalized)
+        autosaveJob?.cancel()
+        autosaveJob = scope.launch {
+            saveToDisk(normalized)
+        }
+    }
+
+    private fun normalizeJob(job: Job): Job = job.copy(
+        name = job.name.ifBlank {
+            job.sourceName.substringBeforeLast(".").ifBlank { "Untitled Project" }
+        },
+        lastEditedAt = System.currentTimeMillis()
+    )
 
     private fun upsertProjectInMemory(job: Job) {
         synchronized(lock) {
@@ -130,14 +153,65 @@ class JobRepository(private val context: Context) {
 
     suspend fun saveImmediately(job: Job) {
         withContext(Dispatchers.IO) {
-            val normalized = job.copy(
-                name = job.name.ifBlank {
-                    job.sourceName.substringBeforeLast(".").ifBlank { "Untitled Project" }
-                },
-                lastEditedAt = System.currentTimeMillis()
-            )
+            autosaveJob?.cancel()
+            val normalized = normalizeJob(job)
+            if (_currentJob.value?.id == normalized.id || _currentJob.value == null) {
+                _currentJob.value = normalized
+            }
             upsertProjectInMemory(normalized)
             saveToDisk(normalized)
+        }
+    }
+
+    fun findJobById(jobId: String): Job? {
+        if (jobId.isBlank()) return null
+        _recentProjects.value.find { it.id == jobId }?.let { return it }
+        _currentJob.value?.takeIf { it.id == jobId }?.let { return it }
+        return synchronized(lock) {
+            try {
+                if (projectsFile.exists()) {
+                    val content = projectsFile.readText()
+                    if (content.isNotBlank()) {
+                        json.decodeFromString<List<Job>>(content)
+                            .find { it.id == jobId }
+                            ?.let { return@synchronized sanitizeLoadedJob(it) }
+                    }
+                }
+                if (jobFile.exists()) {
+                    val content = jobFile.readText()
+                    if (content.isNotBlank()) {
+                        val loaded = json.decodeFromString<Job>(content)
+                        if (loaded.id == jobId) return@synchronized sanitizeLoadedJob(loaded)
+                    }
+                }
+            } catch (_: Exception) {
+            }
+            null
+        }
+    }
+
+    /**
+     * Persists updates from a background worker ([ExportWorker]) into [projectsFile] without
+     * overwriting [last_job.json] or [_currentJob] if the user has already moved on to another
+     * project or tapped "New video".
+     */
+    suspend fun saveBackgroundJobUpdate(job: Job) {
+        withContext(Dispatchers.IO) {
+            val normalized = normalizeJob(job)
+            synchronized(lock) {
+                val filtered = _recentProjects.value.filterNot { it.id == normalized.id }
+                _recentProjects.value = (listOf(normalized) + filtered).sortedByDescending { it.lastEditedAt }
+                val cur = _currentJob.value
+                if (cur?.id == normalized.id) {
+                    _currentJob.value = normalized
+                    try {
+                        jobFile.writeText(json.encodeToString(normalized))
+                    } catch (e: Exception) {
+                        AppErrorReporter.report("JobRepository", e, "Failed to update active job: ${e.localizedMessage}")
+                    }
+                }
+                saveProjectsListOnlyLocked()
+            }
         }
     }
 
@@ -176,8 +250,7 @@ class JobRepository(private val context: Context) {
     }
 
     fun isProjectFinished(job: Job): Boolean {
-        return job.inReviewStage &&
-            job.clips.isNotEmpty() &&
+        return job.clips.isNotEmpty() &&
             job.clips.all { c ->
                 c.status == ClipStatus.DONE &&
                     !c.outdated &&
@@ -238,11 +311,7 @@ class JobRepository(private val context: Context) {
             name = "${src.name.ifBlank { src.sourceName.substringBeforeLast(".") }} (Copy)",
             lastEditedAt = now,
             clips = copyClips,
-            activeClipId = copyClips.firstOrNull()?.id.orEmpty(),
-            inReviewStage = false,
-            reviewActiveClipId = null,
-            reviewOpenFixEditor = false,
-            inStudioStage = false
+            activeClipId = copyClips.firstOrNull()?.id.orEmpty()
         )
         synchronized(lock) {
             _recentProjects.value = (listOf(dup) + _recentProjects.value).sortedByDescending { it.lastEditedAt }
@@ -321,9 +390,9 @@ class JobRepository(private val context: Context) {
     ): Job {
         val initialClip = Clip(
             id = "clip_1",
-            title = "Hook Highlight",
+            title = "Clip 1",
             startMs = 0L,
-            endMs = (30_000L).coerceAtMost(durationMs)
+            endMs = durationMs.coerceAtLeast(1_000L)
         )
         val projectName = sourceName.substringBeforeLast(".").ifBlank { "Untitled Project" }
         val newJob = Job(
@@ -339,7 +408,7 @@ class JobRepository(private val context: Context) {
             sourceRotationDeg = sourceRotationDeg,
             clips = listOf(initialClip),
             settings = JobSettings(),
-            currentStepId = WizardStep.CLIP.id,
+            currentStepId = WizardStep.CUT.id,
             activeClipId = initialClip.id
         )
         updateJob(newJob)

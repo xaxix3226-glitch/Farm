@@ -227,23 +227,28 @@ fun EditWordsSheet(
     if (showConfirmReTranscribe) {
         AlertDialog(
             onDismissRequest = { showConfirmReTranscribe = false },
-            title = { Text("Re-transcribe Clip?", color = TextPrimary) },
+            title = { Text("Manual edits will be lost", color = TextPrimary) },
             text = {
                 Text(
-                    text = "This will overwrite your manual word edits and re-run audio transcription.",
+                    text = "Re-transcribing this clip will overwrite your manual word edits.",
                     fontSize = 13.sp,
                     color = TextSecondary
                 )
             },
             confirmButton = {
-                Button(
-                    onClick = {
-                        showConfirmReTranscribe = false
-                        onReTranscribe()
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = AccentYellow, contentColor = Color(0xFF121212))
-                ) {
-                    Text("Confirm")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { showConfirmReTranscribe = false }) {
+                        Text("Keep my edits", color = AccentYellow)
+                    }
+                    Button(
+                        onClick = {
+                            showConfirmReTranscribe = false
+                            onReTranscribe()
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentYellow, contentColor = Color(0xFF121212))
+                    ) {
+                        Text("Overwrite")
+                    }
                 }
             },
             dismissButton = {

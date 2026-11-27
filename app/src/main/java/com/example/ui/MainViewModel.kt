@@ -11,88 +11,70 @@ import com.example.data.repository.ClipFarmStorageSummary
 import com.example.data.repository.ExportedVideoItem
 import com.example.data.repository.JobRepository
 import com.example.data.repository.MediaDeleteOutcome
-import com.example.data.repository.QueueRepository
 import com.example.data.repository.ThumbnailRepository
 import com.example.data.repository.VideoRepository
 import com.example.data.repository.WaveformExtractor
 import com.example.util.AppErrorReporter
 import com.example.util.AppErrorSeverity
+import com.example.util.FontRepository
+import com.example.util.FontSelfCheckResult
 import com.example.domain.caption.BuiltInTemplates
+import com.example.domain.caption.CaptionSafeZones
 import com.example.domain.caption.CaptionTimingCheckResult
 import com.example.domain.caption.CaptionTimingChecker
 import com.example.domain.caption.HookTitleSuggester
 import com.example.domain.job.JobDependencyMap
-import com.example.domain.job.JobRedoSummary
 import com.example.domain.model.AspectRatio
 import com.example.domain.model.AudioSettings
 import com.example.domain.model.Background
 import com.example.domain.model.CaptionSettings
 import com.example.domain.model.CaptionStyleOverrides
 import com.example.domain.model.Clip
-import com.example.domain.model.ClipPhase
-import com.example.domain.model.ClipQueueProgress
+import com.example.domain.model.DetectedFaceBox
 import com.example.domain.model.HookTitle
-import com.example.domain.model.JobStepType
-import com.example.domain.model.QueueJobStatus
-import com.example.domain.model.QueueMode
-import com.example.domain.model.QueueSettings
-import com.example.domain.model.QueuedJob
-import com.example.domain.model.UserSavedTemplate
 import com.example.domain.model.DisplayMode
-import com.example.domain.model.FitBackground
 import com.example.domain.model.Job
 import com.example.domain.model.JobSettings
 import com.example.domain.model.Layout
-import com.example.domain.model.NormRect
 import com.example.domain.model.Recipe
 import com.example.domain.model.VideoWindow
 import com.example.domain.model.WizardStep
 import com.example.domain.model.Word
-import com.example.domain.model.ZoomIntensity
-import com.example.domain.model.ZoomMode
-import com.example.domain.model.ZoomMoment
-import com.example.domain.model.ZoomOutputOption
-import com.example.domain.model.ZoomSettings
-import com.example.domain.model.ZoomStrength
-import com.example.domain.model.ZoomType
 import com.example.domain.model.TranscriptionMode
 import com.example.domain.model.wizardSteps
-import com.example.domain.zoom.ZoomMath
 import com.example.domain.transcription.ClipAudioRange
 import com.example.domain.transcription.CloudTranscriptionProvider
+import com.example.domain.transcription.CustomWordCorrector
 import com.example.domain.transcription.MicAudioRecorder
+import com.example.domain.transcription.ProfanityFilter
 import com.example.domain.transcription.SentenceSnapper
 import com.example.domain.transcription.TranscriptionDiagnostics
-import com.example.domain.transcription.TranscriptionProvider
+import com.example.domain.transcription.TranscriptionLanguages
+import com.example.domain.transcription.TranscriptionProgressUpdate
+import com.example.domain.transcription.TranscriptionResult
+import com.example.domain.transcription.TranscriptionStage
 import com.example.domain.transcription.WhisperModelManager
 import com.example.domain.transcription.WhisperProvider
-import com.example.domain.card.TextCardPlanner
-import com.example.domain.model.TextCard
-import com.example.domain.model.TextCardStyle
 import com.example.domain.layout.SharpnessMeter
-import com.example.domain.model.RenderedOutput
-import com.example.domain.zoom.AutoZoomPlanner
+import com.example.domain.layout.SpeakerTracker
+import com.example.export.BatteryOptimizationHelper
 import com.example.export.ExportManager
+import com.example.export.ExportQueueItem
+import com.example.export.ExportQueueRepository
 import com.example.export.ExportState
-import com.example.export.FadeVideoEffect
-import com.example.export.QueueScheduler
-import com.example.export.TrimExportState
-import com.example.export.TrimmedClipExporter
+import com.example.export.QueueItemStatus
 import com.example.player.ClipPlayer
+import com.example.ui.components.ClipTimelineMath
+import com.example.ui.components.TimelineSegment
 import com.example.ui.components.WaveformUiState
 import com.example.domain.model.ClipStatus
-import com.example.domain.model.WordStyle
-import com.example.domain.model.EntryAnimation
-import com.example.domain.model.AnimationSpeed
-import com.example.domain.model.isUpToDate
 import com.example.util.CaptionTestFrameSaver
-import com.example.util.DevicePerformance
 import com.example.util.NetworkMonitor
 import com.example.util.NetworkStatus
+import com.example.util.PasteClipParseResult
+import com.example.util.PasteClipRangesParser
 import com.example.util.SharpnessTestFrameSaver
 import com.example.util.SrtExporter
-import com.example.util.ZoomTestFrameSaver
-import com.example.util.ReviewTestFrameSaver
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job as CoroutineJob
 import kotlinx.coroutines.delay
@@ -103,17 +85,18 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.io.File
 import java.util.UUID
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val jobRepository = JobRepository(application)
-    val queueRepository = QueueRepository.getInstance(application)
     val videoRepository = VideoRepository(application)
     val thumbnailRepository = ThumbnailRepository(application)
     val clipPlayer = ClipPlayer(application)
     val exportManager = ExportManager(application)
-    private val trimmedClipExporter = TrimmedClipExporter(application)
+    val exportQueueRepository = ExportQueueRepository(application)
+    val queueItems: StateFlow<List<ExportQueueItem>> = exportQueueRepository.items
 
     val whisperModelManager = WhisperModelManager(application)
     val whisperProvider = WhisperProvider(application, whisperModelManager)
@@ -123,10 +106,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val micAudioRecorder = MicAudioRecorder(application)
     val micAmplitude: StateFlow<Float> = micAudioRecorder.amplitude
 
+    private val recipesJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private val recipesFile = File(application.filesDir, "recipes.json")
+    private val _savedRecipes = MutableStateFlow<List<Recipe>>(loadRecipesFromDisk())
+    val savedRecipes: StateFlow<List<Recipe>> = _savedRecipes.asStateFlow()
+
     val currentJob: StateFlow<Job?> = jobRepository.currentJob
-    val queueJobs: StateFlow<List<QueuedJob>> = queueRepository.jobs
-    val queueSettings: StateFlow<QueueSettings> = queueRepository.settings
-    val savedRecipes: StateFlow<List<Recipe>> = queueRepository.recipes
 
     private val _currentStep = MutableStateFlow(WizardStep.IMPORT)
     val currentStep: StateFlow<WizardStep> = _currentStep.asStateFlow()
@@ -156,10 +141,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val transcriptionDiagnostics: StateFlow<TranscriptionDiagnostics?> = _transcriptionDiagnostics.asStateFlow()
 
     enum class PendingTranscriptionAction {
-        TRANSCRIBE_ACTIVE_CLIP,
-        PREPARE_STUDIO,
-        ENQUEUE_REVIEW_FIRST,
-        ENQUEUE_AUTO_EXPORT
+        TRANSCRIBE_ACTIVE_CLIP
     }
 
     data class PendingTranscriptionRequest(
@@ -174,21 +156,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val modeLabel: String,
             val clipIndex: Int = 1,
             val totalClips: Int = 1,
-            val clipId: String? = null
+            val clipId: String? = null,
+            val stage: TranscriptionStage = TranscriptionStage.TRANSCRIBE,
+            val stageLabel: String = stage.label,
+            val transcribedAudioSec: Float = 0f,
+            val totalAudioSec: Float = 0f,
+            val isGranular: Boolean = true,
+            val startedAtMs: Long = System.currentTimeMillis(),
+            val lastProgressAtMs: Long = startedAtMs,
+            val partialWords: List<Word> = emptyList()
         ) : ClipTranscriptionState
         data class Success(
             val wordCount: Int,
             val isSpeechEmpty: Boolean,
-            val totalJobWords: Int = wordCount
+            val totalJobWords: Int = wordCount,
+            val detectedLanguageCode: String? = null,
+            val languageConfidence: Float? = null,
+            val lowConfidenceLanguage: Boolean = false
         ) : ClipTranscriptionState
         data class Error(val message: String, val attemptedMode: TranscriptionMode, val clipId: String? = null) : ClipTranscriptionState
     }
 
-    sealed interface PreparationState {
-        data object Idle : PreparationState
-        data class Running(val progress: Float, val message: String) : PreparationState
-        data class Error(val message: String, val attemptedMode: TranscriptionMode) : PreparationState
-    }
+    private data class TranscriptEditSnapshot(
+        val words: List<Word>,
+        val hasManualEdits: Boolean
+    )
 
     private val _pendingTranscriptionRequest = MutableStateFlow<PendingTranscriptionRequest?>(null)
     val pendingTranscriptionRequest: StateFlow<PendingTranscriptionRequest?> = _pendingTranscriptionRequest.asStateFlow()
@@ -196,17 +188,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _clipTranscriptionState = MutableStateFlow<ClipTranscriptionState>(ClipTranscriptionState.Idle)
     val clipTranscriptionState: StateFlow<ClipTranscriptionState> = _clipTranscriptionState.asStateFlow()
 
-    private val _preparationState = MutableStateFlow<PreparationState>(PreparationState.Idle)
-    val preparationState: StateFlow<PreparationState> = _preparationState.asStateFlow()
+    private val _pendingRegenerateConfirmationClipId = MutableStateFlow<String?>(null)
+    val pendingRegenerateConfirmationClipId: StateFlow<String?> = _pendingRegenerateConfirmationClipId.asStateFlow()
+
+    private val transcriptUndoByClip = HashMap<String, ArrayDeque<TranscriptEditSnapshot>>()
+    private val transcriptRedoByClip = HashMap<String, ArrayDeque<TranscriptEditSnapshot>>()
+    private val _canUndoTranscript = MutableStateFlow(false)
+    val canUndoTranscript: StateFlow<Boolean> = _canUndoTranscript.asStateFlow()
+    private val _canRedoTranscript = MutableStateFlow(false)
+    val canRedoTranscript: StateFlow<Boolean> = _canRedoTranscript.asStateFlow()
 
     private var autoTranscriptionJob: CoroutineJob? = null
     private var transcriptionGenerationId: Long = 0L
     private var activeTranscriptionSignature: String? = null
     private var clipRangeDirtyInClipStep: Boolean = false
-
-    private val _isWaitingForCaptionsReplan = MutableStateFlow(false)
-    val isWaitingForCaptionsReplan: StateFlow<Boolean> = _isWaitingForCaptionsReplan.asStateFlow()
-    private var pendingZoomReplanClipId: String? = null
 
     sealed interface MicDictationState {
         data object Idle : MicDictationState
@@ -226,78 +221,53 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _selectedLayoutClipId = MutableStateFlow<String?>(null)
     val selectedLayoutClipId: StateFlow<String?> = _selectedLayoutClipId.asStateFlow()
 
-    private val _selectedZoomClipId = MutableStateFlow<String?>(null)
-    val selectedZoomClipId: StateFlow<String?> = _selectedZoomClipId.asStateFlow()
+    private val _layoutGestureHudActive = MutableStateFlow(false)
+    val layoutGestureHudActive: StateFlow<Boolean> = _layoutGestureHudActive.asStateFlow()
 
-    private val _selectedZoomMomentId = MutableStateFlow<String?>(null)
-    val selectedZoomMomentId: StateFlow<String?> = _selectedZoomMomentId.asStateFlow()
+    private val _isDetectingSpeaker = MutableStateFlow(false)
+    val isDetectingSpeaker: StateFlow<Boolean> = _isDetectingSpeaker.asStateFlow()
 
-    private val _isPreviewZoomEnabled = MutableStateFlow(true)
-    val isPreviewZoomEnabled: StateFlow<Boolean> = _isPreviewZoomEnabled.asStateFlow()
+    private val _speakerTrackingNotice = MutableStateFlow<String?>(null)
+    val speakerTrackingNotice: StateFlow<String?> = _speakerTrackingNotice.asStateFlow()
 
-    private val _isLoopingZoomMoment = MutableStateFlow(false)
-    val isLoopingZoomMoment: StateFlow<Boolean> = _isLoopingZoomMoment.asStateFlow()
-
-    private val _testZoomMoment = MutableStateFlow<ZoomMoment?>(null)
-    val testZoomMoment: StateFlow<ZoomMoment?> = _testZoomMoment.asStateFlow()
-    private var testZoomClearJob: CoroutineJob? = null
+    private val _homeConfirmationMessage = MutableStateFlow<String?>(null)
+    val homeConfirmationMessage: StateFlow<String?> = _homeConfirmationMessage.asStateFlow()
 
     private val _showFpsCounter = MutableStateFlow(false)
     val showFpsCounter: StateFlow<Boolean> = _showFpsCounter.asStateFlow()
 
-    // REVIEW & FIX EDITOR STATE
-    private val _selectedWordIndices = MutableStateFlow<Set<Int>>(emptySet())
-    val selectedWordIndices: StateFlow<Set<Int>> = _selectedWordIndices.asStateFlow()
-
-    private val _copiedWordStyle = MutableStateFlow<WordStyle?>(null)
-    val copiedWordStyle: StateFlow<WordStyle?> = _copiedWordStyle.asStateFlow()
-
-    private val _reviewPlayerActiveOutputIndex = MutableStateFlow(0)
-    val reviewPlayerActiveOutputIndex: StateFlow<Int> = _reviewPlayerActiveOutputIndex.asStateFlow()
-
-    private val _fixEditorInitialTab = MutableStateFlow(0)
-    val fixEditorInitialTab: StateFlow<Int> = _fixEditorInitialTab.asStateFlow()
-
-    private val _isUpdatingSingleClip = MutableStateFlow(false)
-    val isUpdatingSingleClip: StateFlow<Boolean> = _isUpdatingSingleClip.asStateFlow()
-
-    private val undoStacks = mutableMapOf<String, ArrayDeque<Clip>>()
-    private val redoStacks = mutableMapOf<String, ArrayDeque<Clip>>()
-
-    private val _canUndo = MutableStateFlow(false)
-    val canUndo: StateFlow<Boolean> = _canUndo.asStateFlow()
-
-    private val _canRedo = MutableStateFlow(false)
-    val canRedo: StateFlow<Boolean> = _canRedo.asStateFlow()
-
     val exportState: StateFlow<ExportState> = exportManager.exportState
-
-    private val _trimExportState = MutableStateFlow<TrimExportState>(TrimExportState.Idle)
-    val trimExportState: StateFlow<TrimExportState> = _trimExportState.asStateFlow()
-    private var trimExportJob: CoroutineJob? = null
 
     private val _waveformState = MutableStateFlow<WaveformUiState>(WaveformUiState.Idle)
     val waveformState: StateFlow<WaveformUiState> = _waveformState.asStateFlow()
     private var waveformJob: CoroutineJob? = null
     private var lastWaveformSourceKey: String? = null
 
-    // CAPTION STUDIO & QUEUE PREPARATION STATE
-    private val _isStudioExporting = MutableStateFlow(false)
-    val isStudioExporting: StateFlow<Boolean> = _isStudioExporting.asStateFlow()
+    // CLIP TIMELINE SEGMENT STATE (non-destructive Split / Delete / Trim / Undo)
+    private data class ClipTimelineSnapshot(
+        val segments: List<TimelineSegment>,
+        val selectedSegmentId: String?,
+        val playheadMs: Long
+    )
 
-    private val _studioExportProgress = MutableStateFlow(0)
-    val studioExportProgress: StateFlow<Int> = _studioExportProgress.asStateFlow()
+    private val _clipSegments = MutableStateFlow<List<TimelineSegment>>(emptyList())
+    val clipSegments: StateFlow<List<TimelineSegment>> = _clipSegments.asStateFlow()
 
-    private val _isPreparingQueue = MutableStateFlow(false)
-    val isPreparingQueue: StateFlow<Boolean> = _isPreparingQueue.asStateFlow()
-    private var preparationJob: CoroutineJob? = null
-    private var studioExportObserverJob: CoroutineJob? = null
+    private val _selectedClipSegmentId = MutableStateFlow<String?>(null)
+    val selectedClipSegmentId: StateFlow<String?> = _selectedClipSegmentId.asStateFlow()
 
-    private val _prepProgressFraction = MutableStateFlow(0f)
-    val prepProgressFraction: StateFlow<Float> = _prepProgressFraction.asStateFlow()
+    private val _canUndoClipTimeline = MutableStateFlow(false)
+    val canUndoClipTimeline: StateFlow<Boolean> = _canUndoClipTimeline.asStateFlow()
 
-    private val _prepStatusMessage = MutableStateFlow<String?>("Preparing clips...")
-    val prepStatusMessage: StateFlow<String?> = _prepStatusMessage.asStateFlow()
+    private val _canContinueFromClip = MutableStateFlow(true)
+    val canContinueFromClip: StateFlow<Boolean> = _canContinueFromClip.asStateFlow()
+
+    private val _clipContinueLengthMs = MutableStateFlow(0L)
+    val clipContinueLengthMs: StateFlow<Long> = _clipContinueLengthMs.asStateFlow()
+
+    private val clipTimelineUndoStack = ArrayDeque<ClipTimelineSnapshot>()
+    private var clipTimelineNextSegSeq = 1
+    private var clipTimelineLoadedKey: String? = null
 
     private val _isSelfTestOpen = MutableStateFlow(false)
     val isSelfTestOpen: StateFlow<Boolean> = _isSelfTestOpen.asStateFlow()
@@ -305,11 +275,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _isHomeOpen = MutableStateFlow(true)
     val isHomeOpen: StateFlow<Boolean> = _isHomeOpen.asStateFlow()
 
+    private val _isQueueOpen = MutableStateFlow(false)
+    val isQueueOpen: StateFlow<Boolean> = _isQueueOpen.asStateFlow()
+
     private val _isMyExportsOpen = MutableStateFlow(false)
     val isMyExportsOpen: StateFlow<Boolean> = _isMyExportsOpen.asStateFlow()
 
     private val _isSettingsDiagnosticsOpen = MutableStateFlow(false)
     val isSettingsDiagnosticsOpen: StateFlow<Boolean> = _isSettingsDiagnosticsOpen.asStateFlow()
+
+    private val _isFontCheckOpen = MutableStateFlow(false)
+    val isFontCheckOpen: StateFlow<Boolean> = _isFontCheckOpen.asStateFlow()
+
+    private val _fontSelfCheckResult = MutableStateFlow<FontSelfCheckResult?>(null)
+    val fontSelfCheckResult: StateFlow<FontSelfCheckResult?> = _fontSelfCheckResult.asStateFlow()
 
     private val _captionTimingCheckResult = MutableStateFlow<CaptionTimingCheckResult?>(null)
     val captionTimingCheckResult: StateFlow<CaptionTimingCheckResult?> = _captionTimingCheckResult.asStateFlow()
@@ -331,6 +310,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _unfinishedJob = MutableStateFlow(jobRepository.mostRecentUnfinishedJob())
     val unfinishedJob: StateFlow<Job?> = _unfinishedJob.asStateFlow()
 
+    private val _showBatteryOptimizationPrompt = MutableStateFlow(false)
+    val showBatteryOptimizationPrompt: StateFlow<Boolean> = _showBatteryOptimizationPrompt.asStateFlow()
+
+    private val _notificationPermissionNotice = MutableStateFlow<String?>(null)
+    val notificationPermissionNotice: StateFlow<String?> = _notificationPermissionNotice.asStateFlow()
+
     data class PendingMediaDelete(
         val intentSender: IntentSender,
         val pendingUris: List<String>,
@@ -342,25 +327,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _pendingMediaDelete = MutableStateFlow<PendingMediaDelete?>(null)
     val pendingMediaDelete: StateFlow<PendingMediaDelete?> = _pendingMediaDelete.asStateFlow()
 
-    private val _isQueueScreenOpen = MutableStateFlow(false)
-    val isQueueScreenOpen: StateFlow<Boolean> = _isQueueScreenOpen.asStateFlow()
-
-    private val _selectedQueueJobId = MutableStateFlow<String?>(null)
-    val selectedQueueJobId: StateFlow<String?> = _selectedQueueJobId.asStateFlow()
-
-    private val _editingJobStep = MutableStateFlow<JobStepType?>(null)
-    val editingJobStep: StateFlow<JobStepType?> = _editingJobStep.asStateFlow()
-
-    private var editingOriginalJobSnapshot: QueuedJob? = null
-    private var previousWizardJobSnapshot: Job? = null
-    private var activeQueuedJobContextId: String? = null
-
-    private val _isRunSettingsSheetOpen = MutableStateFlow(false)
-    val isRunSettingsSheetOpen: StateFlow<Boolean> = _isRunSettingsSheetOpen.asStateFlow()
-
-    private val _addedToQueueJobId = MutableStateFlow<String?>(null)
-    val addedToQueueJobId: StateFlow<String?> = _addedToQueueJobId.asStateFlow()
-
     fun openSelfTest() {
         _isSelfTestOpen.value = true
     }
@@ -371,10 +337,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         AppErrorReporter.init(application)
+        FontRepository.registerOptionalWeights(application)
 
-        // Recover interrupted background queue jobs after any process kill & re-schedule if pending
-        queueRepository.recoverInterruptedJobs()
-        QueueScheduler.enqueueIfNeeded(application)
+        runCatching { exportQueueRepository.markUnfinishedInterruptedOnStartup() }
 
         viewModelScope.launch {
             jobRepository.recentProjects.collect {
@@ -382,11 +347,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
+        viewModelScope.launch {
+            var prevDoneCount = exportQueueRepository.items.value.count { it.status == QueueItemStatus.DONE }
+            exportQueueRepository.items.collect { items ->
+                val doneCount = items.count { it.status == QueueItemStatus.DONE }
+                if (doneCount > prevDoneCount) {
+                    refreshMyExportsAndStorage()
+                    loadDeviceVideos()
+                }
+                prevDoneCount = doneCount
+            }
+        }
+
+        viewModelScope.launch {
+            exportManager.exportState.collect { state ->
+                if (state is ExportState.Completed) {
+                    syncExportResultsIntoCurrentJob(state.results)
+                    refreshMyExportsAndStorage()
+                    loadDeviceVideos()
+                }
+            }
+        }
+
         // Restore step from persisted job if present
         currentJob.value?.let { job ->
             if (job.sourceUri.isNotBlank()) {
                 clipPlayer.setSource(job.sourceUri)
-                val restoredStep = wizardSteps.find { it.id == job.currentStepId } ?: WizardStep.CLIP
+                val restoredStep = wizardSteps.find { it.id == job.currentStepId } ?: WizardStep.CUT
                 _currentStep.value = restoredStep
 
                 // Apply active clip bounds if available
@@ -394,6 +381,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 activeClip?.let {
                     clipPlayer.setClipBounds(it.startMs, it.endMs)
                 }
+                initClipTimelineFromJob(job, resetHistory = true)
                 val effAudio = activeClip?.audioOverride ?: job.settings.audioSettings
                 clipPlayer.setAudioPreview(effAudio.volumePct, effAudio.muted)
 
@@ -445,16 +433,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun startNewVideoFromHome() {
         cancelActiveTranscription(clearError = true)
+        clearAllTranscriptUndoRedo()
         clipRangeDirtyInClipStep = false
-        activeQueuedJobContextId = null
+        _layoutGestureHudActive.value = false
+        _speakerTrackingNotice.value = null
+        _homeConfirmationMessage.value = null
         _selectedImportVideo.value = null
+        releaseClipTimelineResources()
         clipPlayer.stopAndClear()
         jobRepository.clearJob()
+        exportManager.resetExportState()
         _currentStep.value = WizardStep.IMPORT
+        _isQueueOpen.value = false
         _isMyExportsOpen.value = false
         _isSettingsDiagnosticsOpen.value = false
-        _isQueueScreenOpen.value = false
-        _selectedQueueJobId.value = null
+        _isFontCheckOpen.value = false
         _isHomeOpen.value = false
     }
 
@@ -466,13 +459,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun resumeProjectFromHome(projectId: String) {
         val resumed = jobRepository.resumeProject(projectId) ?: return
         cancelActiveTranscription(clearError = true)
+        clearAllTranscriptUndoRedo()
         clipRangeDirtyInClipStep = false
-        activeQueuedJobContextId = null
+        _layoutGestureHudActive.value = false
+        _speakerTrackingNotice.value = null
+        _homeConfirmationMessage.value = null
+        _isQueueOpen.value = false
         _isMyExportsOpen.value = false
         _isSettingsDiagnosticsOpen.value = false
-        _isQueueScreenOpen.value = false
-        _selectedQueueJobId.value = null
+        _isFontCheckOpen.value = false
         _isHomeOpen.value = false
+        exportManager.resetExportState()
 
         val step = wizardSteps.find { it.id == resumed.currentStepId } ?: WizardStep.IMPORT
         _currentStep.value = step
@@ -491,18 +488,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
             clipPlayer.setSource(resumed.sourceUri)
             val activeClip = resumed.clips.find { it.id == resumed.activeClipId } ?: resumed.clips.firstOrNull()
-            if (activeClip != null && step != WizardStep.IMPORT && !resumed.inReviewStage) {
-                val loopClip = step == WizardStep.CAPTIONS || step == WizardStep.LAYOUT || step == WizardStep.ZOOM || resumed.inStudioStage
+            initClipTimelineFromJob(resumed, resetHistory = true)
+            if (activeClip != null && step != WizardStep.IMPORT) {
+                val loopClip = step == WizardStep.LAYOUT || step == WizardStep.CAPTIONS || step == WizardStep.EXPORT
                 clipPlayer.setClipBounds(activeClip.startMs, activeClip.endMs, loop = loopClip)
                 clipPlayer.seekTo(activeClip.startMs)
             }
             val effAudio = activeClip?.audioOverride ?: resumed.settings.audioSettings
             clipPlayer.setAudioPreview(effAudio.volumePct, effAudio.muted)
-            if (resumed.inStudioStage || step == WizardStep.LAYOUT || step == WizardStep.ZOOM || step == WizardStep.OUTPUT) {
+            if (step == WizardStep.LAYOUT || step == WizardStep.CAPTIONS || step == WizardStep.EXPORT) {
                 applyCurrentLayoutEffect()
             }
         } else {
             _selectedImportVideo.value = null
+            releaseClipTimelineResources()
             clipPlayer.stopAndClear()
         }
     }
@@ -534,38 +533,183 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (autoTranscriptionJob?.isActive == true) {
             cancelActiveTranscription(clearError = false)
         }
+        releaseClipTimelineResources()
+        _layoutGestureHudActive.value = false
         clipPlayer.pause()
         val job = currentJob.value
         if (job != null) {
             viewModelScope.launch { jobRepository.saveImmediately(job) }
         }
-        _isQueueScreenOpen.value = false
-        _selectedQueueJobId.value = null
+        _isQueueOpen.value = false
         _isMyExportsOpen.value = false
         _isSettingsDiagnosticsOpen.value = false
+        _isFontCheckOpen.value = false
         _isHomeOpen.value = true
         refreshMyExportsAndStorage()
     }
 
     fun doneToHome() {
+        _layoutGestureHudActive.value = false
         clipPlayer.pause()
         val job = currentJob.value
         if (job != null) {
             viewModelScope.launch { jobRepository.saveImmediately(job) }
         }
-        activeQueuedJobContextId = null
-        _isQueueScreenOpen.value = false
-        _selectedQueueJobId.value = null
+        _isQueueOpen.value = false
         _isMyExportsOpen.value = false
         _isSettingsDiagnosticsOpen.value = false
+        _isFontCheckOpen.value = false
         _isHomeOpen.value = true
         refreshMyExportsAndStorage()
     }
 
+    fun openQueue() {
+        _isHomeOpen.value = false
+        _isMyExportsOpen.value = false
+        _isSettingsDiagnosticsOpen.value = false
+        _isFontCheckOpen.value = false
+        _isQueueOpen.value = true
+    }
+
+    fun closeQueue() {
+        _isQueueOpen.value = false
+        _isHomeOpen.value = true
+        refreshMyExportsAndStorage()
+    }
+
+    fun enqueueCurrentJob() {
+        val job = currentJob.value ?: return
+        if (job.clips.isEmpty()) return
+        viewModelScope.launch {
+            jobRepository.saveImmediately(job)
+            val queued = exportQueueRepository.enqueueJobClips(job, job.clips)
+            _paritySavedMessage.value = if (queued.size == 1) {
+                "Added clip to Queue"
+            } else {
+                "Added ${queued.size} clips to Queue"
+            }
+        }
+    }
+
+    fun exportCurrentJobWithWorker(runLater: Boolean = false) {
+        val job = currentJob.value ?: return
+        if (job.clips.isEmpty()) return
+        if (exportQueueRepository.hasActiveJob(job.id)) {
+            _paritySavedMessage.value = "Already queued in exports"
+            _homeConfirmationMessage.value = "Already queued in exports"
+            _isQueueOpen.value = false
+            _isMyExportsOpen.value = false
+            _isSettingsDiagnosticsOpen.value = false
+            _isFontCheckOpen.value = false
+            _isHomeOpen.value = true
+            return
+        }
+        clipPlayer.pause()
+        _layoutGestureHudActive.value = false
+        viewModelScope.launch {
+            jobRepository.saveImmediately(job)
+            val queued = exportQueueRepository.enqueueJob(
+                job = job,
+                runLater = runLater,
+                enqueueWithWorkManager = true
+            )
+            if (queued.isNotEmpty()) {
+                val msg = if (runLater) "Added to exports (Run later)" else "Added to exports"
+                _paritySavedMessage.value = msg
+                _homeConfirmationMessage.value = msg
+            }
+            if (!runLater) {
+                triggerBatteryOptimizationPromptIfNeeded()
+            }
+            _isQueueOpen.value = false
+            _isMyExportsOpen.value = false
+            _isSettingsDiagnosticsOpen.value = false
+            _isFontCheckOpen.value = false
+            _isHomeOpen.value = true
+            refreshMyExportsAndStorage()
+        }
+    }
+
+    fun dismissHomeConfirmation() {
+        _homeConfirmationMessage.value = null
+    }
+
+    fun onNotificationPermissionResult(granted: Boolean) {
+        _notificationPermissionNotice.value = if (granted) {
+            null
+        } else {
+            "Notifications are off — export continues with live progress shown here in the app."
+        }
+    }
+
+    fun dismissNotificationPermissionNotice() {
+        _notificationPermissionNotice.value = null
+    }
+
+    fun triggerBatteryOptimizationPromptIfNeeded() {
+        if (BatteryOptimizationHelper.shouldShowOneTimePrompt(getApplication())) {
+            _showBatteryOptimizationPrompt.value = true
+        }
+    }
+
+    fun dismissBatteryOptimizationPrompt() {
+        BatteryOptimizationHelper.markPromptShown(getApplication())
+        _showBatteryOptimizationPrompt.value = false
+    }
+
+    fun startAllDeferredExports() {
+        viewModelScope.launch {
+            val startedJobs = exportQueueRepository.startAllDeferred(enqueueWithWorkManager = true)
+            if (startedJobs > 0) {
+                _paritySavedMessage.value = "Started $startedJobs queued export${if (startedJobs == 1) "" else "s"}"
+                triggerBatteryOptimizationPromptIfNeeded()
+            }
+        }
+    }
+
+    fun deleteExportQueueItem(item: ExportQueueItem) {
+        exportQueueRepository.removeItem(item.id)
+        viewModelScope.launch {
+            val uris = mutableListOf<String>()
+            item.outputUriString?.takeIf { it.isNotBlank() }?.let { uris.add(it) }
+            var deletedLocalFile = false
+            item.outputFilePath?.takeIf { it.isNotBlank() }?.let { path ->
+                val f = File(path)
+                if (f.exists() && f.delete()) {
+                    deletedLocalFile = true
+                }
+            }
+            if (uris.isNotEmpty()) {
+                val outcome = videoRepository.deleteExportedUrisByString(uris)
+                handleMediaDeleteOutcome(outcome)
+            } else if (deletedLocalFile) {
+                refreshMyExportsAndStorage()
+                loadDeviceVideos()
+            }
+        }
+    }
+
+    fun cancelQueueItem(itemId: String) {
+        exportQueueRepository.cancelItem(itemId)
+    }
+
+    fun retryQueueItem(itemId: String) {
+        exportQueueRepository.retryItem(itemId)
+    }
+
+    fun removeQueueItem(itemId: String) {
+        exportQueueRepository.removeItem(itemId)
+    }
+
+    fun clearFinishedQueueItems() {
+        exportQueueRepository.clearFinished()
+    }
+
     fun openMyExports() {
         _isHomeOpen.value = false
+        _isQueueOpen.value = false
         _isSettingsDiagnosticsOpen.value = false
-        _isQueueScreenOpen.value = false
+        _isFontCheckOpen.value = false
         _isMyExportsOpen.value = true
         refreshMyExportsAndStorage()
     }
@@ -578,14 +722,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openSettingsDiagnostics() {
         _isHomeOpen.value = false
+        _isQueueOpen.value = false
         _isMyExportsOpen.value = false
-        _isQueueScreenOpen.value = false
+        _isFontCheckOpen.value = false
         _isSettingsDiagnosticsOpen.value = true
     }
 
     fun closeSettingsDiagnostics() {
+        _isFontCheckOpen.value = false
         _isSettingsDiagnosticsOpen.value = false
         _isHomeOpen.value = true
+    }
+
+    fun openFontCheck() {
+        _isFontCheckOpen.value = true
+        runFontCheck()
+    }
+
+    fun closeFontCheck() {
+        _isFontCheckOpen.value = false
+    }
+
+    fun runFontCheck() {
+        _fontSelfCheckResult.value = FontRepository.runFontSelfCheck(getApplication(), reportWarnings = true)
     }
 
     fun checkCurrentClipCaptionTiming() {
@@ -640,7 +799,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             overrides = overrides,
             syncMs = syncMs,
             manualBreaks = activeClip.manualBreaks,
-            is916 = is916
+            is916 = is916,
+            wordsPerCaption = job.settings.captionSettings.wordsPerCaption
         )
         _captionTimingCheckResult.value = result
 
@@ -721,7 +881,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (outcome.alreadyDeletedUris.isNotEmpty()) {
                     val uriSet = outcome.alreadyDeletedUris.toSet()
                     jobRepository.markOutputsDeletedByUri(uriSet)
-                    queueRepository.markOutputsDeletedByUri(uriSet)
                 }
                 _pendingMediaDelete.value = PendingMediaDelete(
                     intentSender = outcome.intentSender,
@@ -742,7 +901,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val uriSet = deletedUris.toSet()
         if (uriSet.isNotEmpty()) {
             jobRepository.markOutputsDeletedByUri(uriSet)
-            queueRepository.markOutputsDeletedByUri(uriSet)
         }
         refreshMyExportsAndStorage()
         loadDeviceVideos()
@@ -822,11 +980,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openSelectedVideoInEditor() {
-        if (_editingJobStep.value != null) return
         val video = _selectedImportVideo.value ?: return
         cancelActiveTranscription(clearError = true)
+        clearAllTranscriptUndoRedo()
         clipRangeDirtyInClipStep = false
         _isHomeOpen.value = false
+        exportManager.resetExportState()
         val job = jobRepository.createNewJob(
             sourceUri = video.uri,
             sourceName = video.title,
@@ -838,10 +997,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             sourceRotationDeg = video.rotationDeg
         )
         clipPlayer.setSource(video.uri)
+        initClipTimelineFromJob(job, resetHistory = true)
         job.clips.firstOrNull()?.let {
             clipPlayer.setClipBounds(it.startMs, it.endMs)
         }
-        _currentStep.value = WizardStep.CLIP
+        _currentStep.value = WizardStep.CUT
     }
 
     fun selectVideo(video: DeviceVideo) {
@@ -864,61 +1024,52 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun goToStep(step: WizardStep) {
         val prevStep = _currentStep.value
-        if (step != WizardStep.ZOOM) {
-            clearTransientZoomPlaybackState()
-        }
         _currentStep.value = step
         currentJob.value?.let { job ->
             jobRepository.updateJob(job.copy(currentStepId = step.id))
         }
 
-        // Configure playback bounds based on step
+        if (prevStep == WizardStep.LAYOUT && step != WizardStep.LAYOUT) {
+            _layoutGestureHudActive.value = false
+        }
+
+        // Release full-length Cut thumbnails, waveform data, and timeline decoder immediately on leaving Cut step
+        if (prevStep == WizardStep.CUT && step != WizardStep.CUT) {
+            releaseClipTimelineResources()
+        }
+
+        // Configure playback bounds based on step — all steps after Cut work strictly on the selected clip range
         when (step) {
             WizardStep.IMPORT -> {
                 clipPlayer.pause()
             }
-            WizardStep.CLIP -> {
+            WizardStep.CUT -> {
                 val job = currentJob.value
+                if (job != null) {
+                    initClipTimelineFromJob(job, resetHistory = false)
+                }
                 val activeClip = job?.clips?.find { it.id == job.activeClipId } ?: job?.clips?.firstOrNull()
                 if (activeClip != null) {
                     clipPlayer.setClipBounds(activeClip.startMs, activeClip.endMs, loop = false)
                     clipPlayer.seekTo(activeClip.startMs)
                 }
             }
-            WizardStep.CAPTIONS -> {
+            WizardStep.CAPTIONS,
+            WizardStep.LAYOUT,
+            WizardStep.EXPORT -> {
                 val job = currentJob.value
                 val activeClip = job?.clips?.find { it.id == job.activeClipId } ?: job?.clips?.firstOrNull()
                 if (activeClip != null) {
                     clipPlayer.setClipBounds(activeClip.startMs, activeClip.endMs, loop = true)
                     clipPlayer.seekTo(activeClip.startMs)
+                } else {
+                    clipPlayer.clearClipBounds()
                 }
-            }
-            WizardStep.LAYOUT -> {
-                val job = currentJob.value
-                val activeClip = job?.clips?.find { it.id == job.activeClipId } ?: job?.clips?.firstOrNull()
-                if (activeClip != null) {
-                    clipPlayer.setClipBounds(activeClip.startMs, activeClip.endMs, loop = true)
-                    clipPlayer.seekTo(activeClip.startMs)
-                }
-                applyCurrentLayoutEffect()
-            }
-            WizardStep.ZOOM -> {
-                val job = currentJob.value
-                val activeClip = job?.clips?.find { it.id == job.activeClipId } ?: job?.clips?.firstOrNull()
-                if (activeClip != null) {
-                    clipPlayer.setClipBounds(activeClip.startMs, activeClip.endMs, loop = true)
-                    clipPlayer.seekTo(activeClip.startMs)
-                }
-                ensureInitialZoomPlan()
-                applyCurrentLayoutEffect()
-            }
-            WizardStep.OUTPUT -> {
-                clipPlayer.clearClipBounds()
                 applyCurrentLayoutEffect()
             }
         }
 
-        val leftClipAfterBoundsChange = prevStep == WizardStep.CLIP && step != WizardStep.CLIP && clipRangeDirtyInClipStep
+        val leftClipAfterBoundsChange = prevStep == WizardStep.CUT && step != WizardStep.CUT && clipRangeDirtyInClipStep
         if (leftClipAfterBoundsChange) {
             clipRangeDirtyInClipStep = false
         }
@@ -945,11 +1096,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val job = currentJob.value ?: return
         val clip = job.clips.find { it.id == clipId } ?: return
         jobRepository.updateJob(job.copy(activeClipId = clipId))
-        clipPlayer.setClipBounds(clip.startMs, clip.endMs, loop = (_currentStep.value == WizardStep.CAPTIONS || job.inStudioStage))
+        refreshTranscriptUndoRedoFlags(clipId)
+        val loopClip = _currentStep.value != WizardStep.IMPORT && _currentStep.value != WizardStep.CUT
+        clipPlayer.setClipBounds(
+            clip.startMs,
+            clip.endMs,
+            loop = loopClip
+        )
         clipPlayer.seekTo(clip.startMs)
         val effAudio = clip.audioOverride ?: job.settings.audioSettings
         clipPlayer.setAudioPreview(effAudio.volumePct, effAudio.muted)
-        if (job.inStudioStage || _currentStep.value == WizardStep.LAYOUT || _currentStep.value == WizardStep.ZOOM || _currentStep.value == WizardStep.OUTPUT) {
+        if (loopClip) {
             applyCurrentLayoutEffect()
         }
     }
@@ -966,13 +1123,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val boundsChanged = currentTarget != null &&
             (currentTarget.startMs != clampedStart || currentTarget.endMs != clampedEnd)
 
-        // Clear transcript hash when bounds change so words are marked stale
+        // Shift words cleanly and enforce no mid-word cut at trim boundaries.
+        // Clear transcript hash when auto-transcribed so bounds changes stay in sync.
         val updatedClips = job.clips.map {
             if (it.id == activeClipId) {
+                val remapped = if (it.words.isNotEmpty() && boundsChanged) {
+                    SentenceSnapper.remapWordsForNewBounds(
+                        words = it.words,
+                        oldStartMs = it.startMs,
+                        newStartMs = clampedStart,
+                        newEndMs = clampedEnd
+                    )
+                } else {
+                    it.words
+                }
                 it.copy(
                     startMs = clampedStart,
                     endMs = clampedEnd,
-                    transcriptHash = null,
+                    words = remapped,
+                    transcriptHash = if (it.hasManualTranscriptEdits) it.transcriptHash else null,
                     sourceHash = null
                 )
             } else {
@@ -982,12 +1151,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         jobRepository.updateJob(job.copy(clips = updatedClips))
         clipPlayer.setClipBounds(clampedStart, clampedEnd)
-        clipPlayer.updateCutPreviewLoopIfActive(clampedStart, clampedEnd, maxDuration)
 
         if (boundsChanged) {
             val wasRunning = autoTranscriptionJob?.isActive == true
             cancelActiveTranscription(clearError = true)
-            if (_currentStep.value == WizardStep.CLIP) {
+            if (_currentStep.value == WizardStep.CUT) {
                 clipRangeDirtyInClipStep = true
             } else if (wasRunning || _currentStep.value != WizardStep.IMPORT) {
                 autoGenerateCaptionsIfNeeded(forceRestart = true)
@@ -995,68 +1163,195 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun setInToPlayhead() {
-        val job = currentJob.value ?: return
+    fun initClipTimelineFromJob(job: Job, resetHistory: Boolean = false) {
         val activeClip = job.clips.find { it.id == job.activeClipId } ?: job.clips.firstOrNull() ?: return
-        val currentMs = clipPlayer.currentPositionMs.value
-        if (currentMs < activeClip.endMs) {
-            updateActiveClipBounds(currentMs, activeClip.endMs)
+        val totalDur = maxOf(job.sourceDurationMs, clipPlayer.durationMs.value, activeClip.endMs).coerceAtLeast(1_000L)
+        val key = "${job.id}|${activeClip.id}|${job.sourceUri}"
+        if (!resetHistory && clipTimelineLoadedKey == key && _clipSegments.value.isNotEmpty()) {
+            // Keep existing multi-segment split state while on Clip step, or sync if single segment changed externally
+            if (_clipSegments.value.size == 1) {
+                val cur = _clipSegments.value.first()
+                if (cur.startMs != activeClip.startMs || cur.endMs != activeClip.endMs) {
+                    val synced = ClipTimelineMath.initialSegments(activeClip.startMs, activeClip.endMs, totalDur)
+                    _clipSegments.value = synced
+                    _selectedClipSegmentId.value = synced.first().id
+                    updateClipContinueState(synced)
+                }
+            }
+            return
+        }
+
+        clipTimelineLoadedKey = key
+        clipTimelineUndoStack.clear()
+        clipTimelineNextSegSeq = 1
+        val initial = ClipTimelineMath.initialSegments(activeClip.startMs, activeClip.endMs, totalDur)
+        _clipSegments.value = initial
+        _selectedClipSegmentId.value = initial.firstOrNull()?.id
+        _canUndoClipTimeline.value = false
+        updateClipContinueState(initial)
+    }
+
+    private fun updateClipContinueState(segments: List<TimelineSegment>) {
+        val valid = ClipTimelineMath.isSingleValidSegment(segments)
+        _canContinueFromClip.value = valid
+        _clipContinueLengthMs.value = if (valid) segments.first().durationMs else 0L
+        val selected = segments.find { it.id == _selectedClipSegmentId.value } ?: segments.firstOrNull()
+        if (selected != null) {
+            clipPlayer.setClipBounds(selected.startMs, selected.endMs, loop = false)
         }
     }
 
-    fun setOutToPlayhead() {
-        val job = currentJob.value ?: return
-        val activeClip = job.clips.find { it.id == job.activeClipId } ?: job.clips.firstOrNull() ?: return
-        val currentMs = clipPlayer.currentPositionMs.value
-        if (currentMs > activeClip.startMs) {
-            updateActiveClipBounds(activeClip.startMs, currentMs)
+    private fun pushClipTimelineUndo() {
+        if (clipTimelineUndoStack.size >= 50) {
+            clipTimelineUndoStack.removeFirst()
         }
-    }
-
-    fun nudgeStart(deltaMs: Long) {
-        val job = currentJob.value ?: return
-        val activeClip = job.clips.find { it.id == job.activeClipId } ?: job.clips.firstOrNull() ?: return
-        updateActiveClipBounds(activeClip.startMs + deltaMs, activeClip.endMs)
-        clipPlayer.seekTo(activeClip.startMs + deltaMs)
-    }
-
-    fun nudgeEnd(deltaMs: Long) {
-        val job = currentJob.value ?: return
-        val activeClip = job.clips.find { it.id == job.activeClipId } ?: job.clips.firstOrNull() ?: return
-        updateActiveClipBounds(activeClip.startMs, activeClip.endMs + deltaMs)
-        clipPlayer.seekTo(activeClip.endMs + deltaMs)
-    }
-
-    fun checkEdges() {
-        val job = currentJob.value ?: return
-        val activeClip = job.clips.find { it.id == job.activeClipId } ?: job.clips.firstOrNull() ?: return
-        clipPlayer.startEdgeCheck(activeClip.startMs, activeClip.endMs)
-    }
-
-    fun addNewClipAtPlayhead(durationMs: Long = 30_000L) {
-        val job = currentJob.value ?: return
-        val playhead = clipPlayer.currentPositionMs.value
-        val maxDuration = job.sourceDurationMs.coerceAtLeast(1000L)
-
-        val start = playhead.coerceIn(0L, maxDuration - 1000L)
-        val end = (start + durationMs).coerceAtMost(maxDuration)
-
-        val newId = "clip_${UUID.randomUUID().toString().take(6)}"
-        val newClip = Clip(
-            id = newId,
-            title = "Clip ${job.clips.size + 1}",
-            startMs = start,
-            endMs = end
+        clipTimelineUndoStack.addLast(
+            ClipTimelineSnapshot(
+                segments = _clipSegments.value,
+                selectedSegmentId = _selectedClipSegmentId.value,
+                playheadMs = clipPlayer.currentPositionMs.value
+            )
         )
+        _canUndoClipTimeline.value = clipTimelineUndoStack.isNotEmpty()
+    }
 
-        val updatedList = job.clips + newClip
-        jobRepository.updateJob(job.copy(clips = updatedList, activeClipId = newId))
-        setActiveClip(newId)
-        if (_currentStep.value == WizardStep.CLIP) {
-            clipRangeDirtyInClipStep = true
-        } else if (autoTranscriptionJob?.isActive == true) {
-            autoGenerateCaptionsIfNeeded(forceRestart = true)
+    fun selectClipSegment(segmentId: String) {
+        val seg = _clipSegments.value.find { it.id == segmentId } ?: return
+        _selectedClipSegmentId.value = segmentId
+        clipPlayer.setClipBounds(seg.startMs, seg.endMs, loop = false)
+    }
+
+    fun splitClipAtPlayhead(playheadMs: Long = clipPlayer.currentPositionMs.value) {
+        val current = _clipSegments.value
+        val newId = "seg_${clipTimelineNextSegSeq++}"
+        val (updated, selectedRightId) = ClipTimelineMath.splitAt(current, playheadMs, newId)
+        if (selectedRightId == null) return
+        pushClipTimelineUndo()
+        _clipSegments.value = updated
+        _selectedClipSegmentId.value = selectedRightId
+        updateClipContinueState(updated)
+    }
+
+    fun deleteSelectedClipSegment() {
+        val current = _clipSegments.value
+        val selectedId = _selectedClipSegmentId.value
+        val (updated, nextSelectedId) = ClipTimelineMath.deleteSegment(current, selectedId)
+        if (updated.size == current.size) return
+        pushClipTimelineUndo()
+        _clipSegments.value = updated
+        _selectedClipSegmentId.value = nextSelectedId
+        updateClipContinueState(updated)
+        if (updated.size == 1) {
+            val only = updated.first()
+            updateActiveClipBounds(only.startMs, only.endMs)
         }
+    }
+
+    /**
+     * Keeps only the currently selected segment and discards everything outside its bounds.
+     */
+    fun trimOutsideSelectedSegment() {
+        val current = _clipSegments.value
+        val target = current.find { it.id == _selectedClipSegmentId.value } ?: current.firstOrNull() ?: return
+        if (current.size > 1) {
+            pushClipTimelineUndo()
+            val kept = listOf(target)
+            _clipSegments.value = kept
+            _selectedClipSegmentId.value = target.id
+            updateClipContinueState(kept)
+        }
+        updateActiveClipBounds(target.startMs, target.endMs)
+        clipPlayer.seekTo(target.startMs)
+    }
+
+    /**
+     * Parses pasted `mm:ss-mm:ss` timestamp lines into project clips.
+     */
+    fun applyPastedClipRanges(rawText: String): PasteClipParseResult {
+        val job = currentJob.value ?: return PasteClipParseResult(emptyList(), listOf("No project loaded."))
+        val totalDur = maxOf(job.sourceDurationMs, clipPlayer.durationMs.value, 1_000L)
+        val parsed = PasteClipRangesParser.parse(rawText, totalDur)
+        if (parsed.ranges.isEmpty() || parsed.errors.isNotEmpty()) {
+            return parsed
+        }
+        cancelActiveTranscription(clearError = true)
+        clearAllTranscriptUndoRedo()
+        val newClips = parsed.ranges.mapIndexed { idx, r ->
+            Clip(
+                id = UUID.randomUUID().toString(),
+                title = r.label ?: "Clip ${idx + 1}",
+                startMs = r.startMs,
+                endMs = r.endMs
+            )
+        }
+        val firstClip = newClips.first()
+        val updatedJob = job.copy(
+            clips = newClips,
+            activeClipId = firstClip.id
+        )
+        jobRepository.updateJobAndPersistImmediately(updatedJob)
+        initClipTimelineFromJob(updatedJob, resetHistory = true)
+        clipRangeDirtyInClipStep = true
+        clipPlayer.setClipBounds(firstClip.startMs, firstClip.endMs, loop = false)
+        clipPlayer.seekTo(firstClip.startMs)
+        _paritySavedMessage.value = "Created ${newClips.size} clip${if (newClips.size == 1) "" else "s"} from pasted ranges"
+        return parsed
+    }
+
+    fun beginClipSegmentTrim() {
+        pushClipTimelineUndo()
+    }
+
+    fun trimSelectedClipSegment(newStartMs: Long? = null, newEndMs: Long? = null) {
+        val job = currentJob.value ?: return
+        val selectedId = _selectedClipSegmentId.value ?: return
+        val totalDur = maxOf(job.sourceDurationMs, clipPlayer.durationMs.value).coerceAtLeast(1_000L)
+        var updated = _clipSegments.value
+        if (newStartMs != null) {
+            updated = ClipTimelineMath.trimSegmentStart(updated, selectedId, newStartMs, totalDur)
+        }
+        if (newEndMs != null) {
+            updated = ClipTimelineMath.trimSegmentEnd(updated, selectedId, newEndMs, totalDur)
+        }
+        if (updated == _clipSegments.value) return
+        _clipSegments.value = updated
+        updateClipContinueState(updated)
+        if (updated.size == 1) {
+            val only = updated.first()
+            updateActiveClipBounds(only.startMs, only.endMs)
+        }
+    }
+
+    fun setClipSegmentEdgeTime(isStartEdge: Boolean, newTimeMs: Long) {
+        pushClipTimelineUndo()
+        if (isStartEdge) {
+            trimSelectedClipSegment(newStartMs = newTimeMs)
+        } else {
+            trimSelectedClipSegment(newEndMs = newTimeMs)
+        }
+        clipPlayer.seekTo(newTimeMs)
+    }
+
+    fun undoClipTimelineEdit() {
+        if (clipTimelineUndoStack.isEmpty()) return
+        val prev = clipTimelineUndoStack.removeLast()
+        _canUndoClipTimeline.value = clipTimelineUndoStack.isNotEmpty()
+        _clipSegments.value = prev.segments
+        _selectedClipSegmentId.value = prev.selectedSegmentId
+        updateClipContinueState(prev.segments)
+        if (prev.segments.size == 1) {
+            val only = prev.segments.first()
+            updateActiveClipBounds(only.startMs, only.endMs)
+        }
+        clipPlayer.seekTo(prev.playheadMs)
+    }
+
+    fun releaseClipTimelineResources() {
+        waveformJob?.cancel()
+        waveformJob = null
+        lastWaveformSourceKey = null
+        _waveformState.value = WaveformUiState.Idle
+        thumbnailRepository.clearTimelineCache()
     }
 
     fun renameClip(clipId: String, newTitle: String) {
@@ -1110,7 +1405,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setCaptionTemplate(templateId: String) {
-        updateCaptionSettings { it.copy(templateId = templateId) }
+        val job = currentJob.value ?: return
+        val updatedSettings = job.settings.copy(
+            captionSettings = job.settings.captionSettings.copy(
+                templateId = templateId,
+                fontIdOverride = null
+            ),
+            captionStyleOverrides = clearTemplateStylingOverrides(job.settings.captionStyleOverrides)
+        )
+        val updatedClips = job.clips.map { clip ->
+            clip.copy(
+                captionStyleOverrides = clip.captionStyleOverrides?.let { clearTemplateStylingOverrides(it) }
+            )
+        }
+        jobRepository.updateJob(
+            job.copy(
+                settings = updatedSettings,
+                captionStyleOverrides = job.captionStyleOverrides?.let { clearTemplateStylingOverrides(it) },
+                clips = updatedClips
+            )
+        )
+    }
+
+    private fun clearTemplateStylingOverrides(o: CaptionStyleOverrides): CaptionStyleOverrides {
+        return o.copy(
+            fontId = null,
+            textCase = null,
+            textColor = null,
+            highlightColor = null,
+            activeWordStyle = null,
+            emphasisColor = null,
+            outlineColor = null,
+            outlineWidth = null,
+            outlineOpacity = null,
+            shadow = null,
+            box = null,
+            entryAnimation = null,
+            exitAnimation = null,
+            wordReveal = null,
+            wordEntry = null,
+            animationSpeed = null
+        )
     }
 
     fun setDisplayModeOverride(override: DisplayMode?) {
@@ -1126,16 +1461,106 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setCaptionPosition(x: Float, y: Float) {
+        val (clampedX, clampedY) = CaptionSafeZones.clampCaptionPosition(x, y)
         updateCaptionSettings {
             it.copy(
-                positionX = x.coerceIn(0.05f, 0.95f),
-                positionY = y.coerceIn(0.10f, 0.90f)
+                positionX = clampedX,
+                positionY = clampedY
             )
         }
     }
 
     fun resetCaptionPosition() {
-        setCaptionPosition(0.5f, 0.82f)
+        setCaptionPosition(
+            CaptionSafeZones.DEFAULT_SAFE_CAPTION_X,
+            CaptionSafeZones.DEFAULT_SAFE_CAPTION_Y
+        )
+    }
+
+    fun setSafeZonesEnabled(enabled: Boolean) {
+        updateCaptionSettings { it.copy(safeZonesEnabled = enabled) }
+    }
+
+    fun setShowPunctuation(enabled: Boolean) {
+        val job = currentJob.value ?: return
+        val activeClip = job.clips.find { it.id == job.activeClipId } ?: job.clips.firstOrNull()
+        val applyAll = job.studioApplyToAllClips || activeClip == null
+        val updatedSettings = if (applyAll) {
+            job.settings.copy(
+                captionSettings = job.settings.captionSettings.copy(showPunctuation = enabled),
+                captionStyleOverrides = job.settings.captionStyleOverrides.copy(showPunctuation = null)
+            )
+        } else {
+            job.settings
+        }
+        val updatedClips = if (applyAll) {
+            job.clips.map { clip ->
+                clip.copy(
+                    captionStyleOverrides = clip.captionStyleOverrides?.copy(showPunctuation = null),
+                    renderedSettingsHash = null
+                )
+            }
+        } else {
+            job.clips.map { clip ->
+                if (clip.id == activeClip?.id) {
+                    val baseOverrides = clip.captionStyleOverrides ?: job.captionStyleOverrides ?: job.settings.captionStyleOverrides
+                    clip.copy(
+                        captionStyleOverrides = baseOverrides.copy(showPunctuation = enabled),
+                        renderedSettingsHash = null
+                    )
+                } else {
+                    clip
+                }
+            }
+        }
+        jobRepository.updateJobAndPersistImmediately(
+            job.copy(
+                settings = updatedSettings,
+                captionStyleOverrides = if (applyAll) job.captionStyleOverrides?.copy(showPunctuation = null) else job.captionStyleOverrides,
+                clips = updatedClips
+            )
+        )
+    }
+
+    fun setAutoContrast(enabled: Boolean) {
+        val job = currentJob.value ?: return
+        val activeClip = job.clips.find { it.id == job.activeClipId } ?: job.clips.firstOrNull()
+        val applyAll = job.studioApplyToAllClips || activeClip == null
+        val updatedSettings = if (applyAll) {
+            job.settings.copy(
+                captionSettings = job.settings.captionSettings.copy(autoContrast = enabled),
+                captionStyleOverrides = job.settings.captionStyleOverrides.copy(autoContrast = null)
+            )
+        } else {
+            job.settings
+        }
+        val updatedClips = if (applyAll) {
+            job.clips.map { clip ->
+                clip.copy(
+                    captionStyleOverrides = clip.captionStyleOverrides?.copy(autoContrast = null),
+                    renderedSettingsHash = null
+                )
+            }
+        } else {
+            job.clips.map { clip ->
+                if (clip.id == activeClip?.id) {
+                    val baseOverrides = clip.captionStyleOverrides ?: job.captionStyleOverrides ?: job.settings.captionStyleOverrides
+                    clip.copy(
+                        captionStyleOverrides = baseOverrides.copy(autoContrast = enabled),
+                        renderedSettingsHash = null
+                    )
+                } else {
+                    clip
+                }
+            }
+        }
+        jobRepository.updateJobAndPersistImmediately(
+            job.copy(
+                settings = updatedSettings,
+                captionStyleOverrides = if (applyAll) job.captionStyleOverrides?.copy(autoContrast = null) else job.captionStyleOverrides,
+                clips = updatedClips
+            )
+        )
     }
 
     fun setCaptionSyncMs(syncMs: Long) {
@@ -1153,87 +1578,80 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (wasRunning) {
             cancelActiveTranscription(clearError = true)
         }
-        jobRepository.updateJob(
-            job.copy(settings = job.settings.copy(customWords = words))
+        val newSettings = job.settings.copy(customWords = words)
+        val correctedClips = job.clips.map { clip ->
+            if (clip.words.isEmpty()) {
+                clip
+            } else {
+                val updatedWords = CustomWordCorrector.applyToWords(clip.words, words)
+                val updatedHash = if (clip.transcriptHash != null) {
+                    JobDependencyMap.computeTranscriptHash(job.sourceUri, clip, newSettings)
+                } else {
+                    null
+                }
+                clip.copy(
+                    words = updatedWords,
+                    transcriptHash = updatedHash,
+                    renderedSettingsHash = null
+                )
+            }
+        }
+        jobRepository.updateJobAndPersistImmediately(
+            job.copy(settings = newSettings, clips = correctedClips)
         )
         if (wasRunning) {
             autoGenerateCaptionsIfNeeded(forceRestart = true)
         }
     }
 
-    fun forceBreakBeforeWord(wordIndex: Int, clipId: String? = null) {
+    fun setCaptionLanguageCode(languageCode: String) {
         val job = currentJob.value ?: return
-        val targetClipId = clipId ?: job.activeClipId
-        val clip = job.clips.find { it.id == targetClipId } ?: return
-        pushUndoSnapshot(clip)
-
-        val updatedForcedBreaks = clip.manualBreaks.forcedBreaks + wordIndex
-        val updatedForcedJoins = clip.manualBreaks.forcedJoins - wordIndex
-        val newBreaks = clip.manualBreaks.copy(
-            forcedBreaks = updatedForcedBreaks,
-            forcedJoins = updatedForcedJoins
+        val normalized = TranscriptionLanguages.normalizeCode(languageCode)
+        if (job.settings.captionSettings.languageCode == normalized) return
+        val wasRunning = autoTranscriptionJob?.isActive == true
+        if (wasRunning) {
+            cancelActiveTranscription(clearError = true)
+        }
+        val newSettings = job.settings.copy(
+            captionSettings = job.settings.captionSettings.copy(languageCode = normalized)
         )
-
-        val updatedClips = job.clips.map { c ->
-            if (c.id == clip.id) c.copy(manualBreaks = newBreaks, renderedSettingsHash = null) else c
+        jobRepository.updateJobAndPersistImmediately(job.copy(settings = newSettings))
+        val activeClip = job.clips.find { it.id == job.activeClipId } ?: job.clips.firstOrNull()
+        val hasProtectedEdits = activeClip?.hasManualTranscriptEdits == true && activeClip.words.isNotEmpty()
+        if (!hasProtectedEdits && (_currentStep.value == WizardStep.CAPTIONS || wasRunning)) {
+            autoGenerateCaptionsIfNeeded(forceRestart = true)
         }
-        jobRepository.updateJob(job.copy(clips = updatedClips))
     }
 
-    fun forceJoinWithPrevious(wordIndex: Int, clipId: String? = null) {
+    fun setCensorProfanity(enabled: Boolean) {
         val job = currentJob.value ?: return
-        val targetClipId = clipId ?: job.activeClipId
-        val clip = job.clips.find { it.id == targetClipId } ?: return
-        pushUndoSnapshot(clip)
-
-        val updatedForcedJoins = clip.manualBreaks.forcedJoins + wordIndex
-        val updatedForcedBreaks = clip.manualBreaks.forcedBreaks - wordIndex
-        val newBreaks = clip.manualBreaks.copy(
-            forcedBreaks = updatedForcedBreaks,
-            forcedJoins = updatedForcedJoins
+        if (job.settings.captionSettings.censorProfanity == enabled) return
+        val newSettings = job.settings.copy(
+            captionSettings = job.settings.captionSettings.copy(censorProfanity = enabled),
+            captionsEnabled = job.settings.captionSettings.enabled
         )
-
-        val updatedClips = job.clips.map { c ->
-            if (c.id == clip.id) c.copy(manualBreaks = newBreaks, renderedSettingsHash = null) else c
-        }
-        jobRepository.updateJob(job.copy(clips = updatedClips))
+        jobRepository.updateJobAndPersistImmediately(job.copy(settings = newSettings))
     }
 
-    fun retimeWordStart(wordIndex: Int, newStartMs: Long, clipId: String? = null) {
+    fun setWordsPerCaption(count: Int) {
+        val clamped = count.coerceIn(1, 6)
         val job = currentJob.value ?: return
-        val targetClipId = clipId ?: job.activeClipId
-        val clip = job.clips.find { it.id == targetClipId } ?: return
-        if (wordIndex !in clip.words.indices) return
-
-        pushUndoSnapshot(clip)
-        val updatedWords = clip.words.mapIndexed { idx, w ->
-            if (idx == wordIndex) w.copy(startMs = newStartMs) else w
-        }
-        val updatedClips = job.clips.map { c ->
-            if (c.id == clip.id) c.copy(words = updatedWords, renderedSettingsHash = null) else c
-        }
-        jobRepository.updateJob(job.copy(clips = updatedClips))
-    }
-
-    fun replaceAllWordOccurrences(targetWord: String, replacementText: String, clipId: String? = null) {
-        val job = currentJob.value ?: return
-        val targetClipId = clipId ?: job.activeClipId
-        val clip = job.clips.find { it.id == targetClipId } ?: return
-
-        pushUndoSnapshot(clip)
-        val cleanTarget = targetWord.trim()
-        val updatedWords = clip.words.map { w ->
-            if (w.text.trim().equals(cleanTarget, ignoreCase = true)) {
-                w.copy(text = replacementText)
-            } else {
-                w
+        val newCaptionSettings = job.settings.captionSettings.copy(wordsPerCaption = clamped)
+        val newOverrides = job.settings.captionStyleOverrides.copy(maxWordsPerGroup = null)
+        val updatedJob = job.copy(
+            settings = job.settings.copy(
+                captionSettings = newCaptionSettings,
+                captionStyleOverrides = newOverrides
+            ),
+            captionStyleOverrides = job.captionStyleOverrides?.copy(maxWordsPerGroup = null),
+            clips = job.clips.map { clip ->
+                clip.copy(
+                    captionStyleOverrides = clip.captionStyleOverrides?.copy(maxWordsPerGroup = null),
+                    renderedSettingsHash = null
+                )
             }
-        }
-        val updatedClips = job.clips.map { c ->
-            if (c.id == clip.id) c.copy(words = updatedWords, renderedSettingsHash = null) else c
-        }
-        jobRepository.updateJob(job.copy(clips = updatedClips))
-        _paritySavedMessage.value = "Updated all matching words in clip"
+        )
+        jobRepository.updateJobAndPersistImmediately(updatedJob)
     }
 
     fun setTranscriptionMode(mode: TranscriptionMode) {
@@ -1245,7 +1663,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _clipTranscriptionState.value = ClipTranscriptionState.Idle
         }
         updateCaptionSettings { it.copy(mode = mode) }
-        if (prevMode != mode && (_currentStep.value != WizardStep.CLIP && _currentStep.value != WizardStep.IMPORT || wasRunning)) {
+        if (prevMode != mode && (_currentStep.value != WizardStep.CUT && _currentStep.value != WizardStep.IMPORT || wasRunning)) {
             autoGenerateCaptionsIfNeeded(forceRestart = true)
         }
     }
@@ -1328,29 +1746,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _micDictationState.value = MicDictationState.Idle
     }
 
-    private suspend fun transcribeClipRange(
+    private suspend fun transcribeClipRangeDetailed(
         job: Job,
         paddedStart: Long,
         paddedEnd: Long,
-        onProgress: (Float) -> Unit
-    ): List<Word> {
+        onProgressUpdate: (TranscriptionProgressUpdate) -> Unit
+    ): TranscriptionResult {
         val cs = job.settings.captionSettings
         return if (cs.mode == TranscriptionMode.ONLINE_CLOUD) {
-            val words = cloudTranscriptionProvider.transcribeOnline(
+            val result = cloudTranscriptionProvider.transcribeOnlineDetailed(
                 clipAudioRange = ClipAudioRange(job.sourceUri, paddedStart, paddedEnd),
                 customWords = job.settings.customWords,
                 allowMobileData = cs.allowMobileData,
-                onProgress = onProgress
+                languageCode = cs.languageCode,
+                onProgressUpdate = onProgressUpdate
             )
             _transcriptionDiagnostics.value = cloudTranscriptionProvider.lastDiagnostics
-            words
+            result
         } else {
-            val words = whisperProvider.transcribe(
+            val result = whisperProvider.transcribeDetailed(
                 clipAudioRange = ClipAudioRange(job.sourceUri, paddedStart, paddedEnd),
-                onProgress = onProgress
+                languageCode = cs.languageCode,
+                customWords = job.settings.customWords,
+                onProgressUpdate = onProgressUpdate
             )
             _transcriptionDiagnostics.value = whisperProvider.lastDiagnostics
-            words
+            result
         }
     }
 
@@ -1375,15 +1796,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             PendingTranscriptionAction.TRANSCRIBE_ACTIVE_CLIP -> {
                 transcribeClipById(req.clipId, clearTranscriptHash = true)
             }
-            PendingTranscriptionAction.PREPARE_STUDIO -> {
-                prepareClipsAndOpenStudio()
-            }
-            PendingTranscriptionAction.ENQUEUE_REVIEW_FIRST -> {
-                enqueueFromOutput(QueueMode.REVIEW_FIRST)
-            }
-            PendingTranscriptionAction.ENQUEUE_AUTO_EXPORT -> {
-                enqueueFromOutput(QueueMode.AUTO_EXPORT)
-            }
         }
     }
 
@@ -1396,9 +1808,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun clipNeedsTranscription(job: Job, clip: Clip): Boolean {
+        // Never overwrite manual edits silently during automatic caption checks.
+        if (clip.hasManualTranscriptEdits && clip.words.isNotEmpty()) return false
         val expectedTranscriptHash = JobDependencyMap.computeTranscriptHash(job.sourceUri, clip, job.settings)
         val expectedSourceHash = JobDependencyMap.computeSourceHash(job.sourceUri, clip)
         return clip.transcriptHash != expectedTranscriptHash || clip.sourceHash != expectedSourceHash
+    }
+
+    private fun buildSuccessStateForJob(job: Job): ClipTranscriptionState.Success {
+        val activeClip = job.clips.find { it.id == job.activeClipId } ?: job.clips.firstOrNull()
+        val activeWords = activeClip?.words?.count { !it.outsideClip } ?: 0
+        val totalWords = job.clips.sumOf { c -> c.words.count { !it.outsideClip } }
+        val detectedLang = activeClip?.detectedLanguageCode
+        val langConf = activeClip?.detectedLanguageConfidence
+        val autoMode = TranscriptionLanguages.normalizeCode(job.settings.captionSettings.languageCode) == TranscriptionLanguages.AUTO_DETECT_CODE
+        val lowConf = autoMode &&
+            activeWords > 0 &&
+            langConf != null &&
+            langConf < TranscriptionLanguages.LOW_CONFIDENCE_THRESHOLD
+        return ClipTranscriptionState.Success(
+            wordCount = activeWords,
+            isSpeechEmpty = activeWords == 0,
+            totalJobWords = totalWords,
+            detectedLanguageCode = detectedLang,
+            languageConfidence = langConf,
+            lowConfidenceLanguage = lowConf
+        )
     }
 
     fun cancelActiveTranscription(clearError: Boolean = false) {
@@ -1407,8 +1842,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         autoTranscriptionJob = null
         activeTranscriptionSignature = null
         _isTranscribingClip.value = false
-        _isWaitingForCaptionsReplan.value = false
-        pendingZoomReplanClipId = null
         if (clearError || _clipTranscriptionState.value is ClipTranscriptionState.Running) {
             _clipTranscriptionState.value = ClipTranscriptionState.Idle
             _transcriptionStatusMessage.value = null
@@ -1417,7 +1850,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /**
      * Automatically transcribes all clips in the job whose transcript hash is missing or stale,
-     * one clip at a time in the background. Skips clips whose words hash already matches.
+     * one clip at a time in the background. Skips clips whose words hash already matches
+     * or whose words were manually edited.
      */
     fun autoGenerateCaptionsIfNeeded(forceRestart: Boolean = false) {
         val job = currentJob.value ?: return
@@ -1426,24 +1860,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         val staleClips = job.clips.filter { clipNeedsTranscription(job, it) }
         if (staleClips.isEmpty()) {
-            val activeClip = job.clips.find { it.id == job.activeClipId } ?: job.clips.firstOrNull()
-            val activeWords = activeClip?.words?.count { !it.outsideClip } ?: 0
-            val totalWords = job.clips.sumOf { c -> c.words.count { !it.outsideClip } }
-            _clipTranscriptionState.value = ClipTranscriptionState.Success(
-                wordCount = activeWords,
-                isSpeechEmpty = activeWords == 0,
-                totalJobWords = totalWords
-            )
-            _transcriptionStatusMessage.value = if (totalWords == 0) {
+            val success = buildSuccessStateForJob(job)
+            _clipTranscriptionState.value = success
+            _transcriptionStatusMessage.value = if (success.wordCount == 0 && success.totalJobWords == 0) {
                 "No speech detected in this clip"
             } else {
-                "Captions ready: $activeWords words"
-            }
-            if (_isWaitingForCaptionsReplan.value) {
-                val targetId = pendingZoomReplanClipId
-                _isWaitingForCaptionsReplan.value = false
-                pendingZoomReplanClipId = null
-                performZoomPlanNow(targetId)
+                "Captions ready: ${success.wordCount} words"
             }
             return
         }
@@ -1452,6 +1874,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             append(job.id).append('|').append(job.sourceUri)
             append('|').append(job.settings.captionSettings.mode)
             append('|').append(job.settings.captionSettings.quality)
+            append('|').append(job.settings.captionSettings.languageCode)
             append('|').append(job.settings.customWords.trim())
             staleClips.forEach { append('|').append(it.id).append(':').append(it.startMs).append('-').append(it.endMs) }
         }
@@ -1486,30 +1909,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 if (allSucceeded && genId == transcriptionGenerationId) {
                     val newestJob = currentJob.value ?: job
-                    val activeClip = newestJob.clips.find { it.id == newestJob.activeClipId } ?: newestJob.clips.firstOrNull()
-                    val activeWords = activeClip?.words?.count { !it.outsideClip } ?: 0
-                    val totalWords = newestJob.clips.sumOf { c -> c.words.count { !it.outsideClip } }
-                    _clipTranscriptionState.value = ClipTranscriptionState.Success(
-                        wordCount = activeWords,
-                        isSpeechEmpty = activeWords == 0,
-                        totalJobWords = totalWords
-                    )
-                    _transcriptionStatusMessage.value = if (totalWords == 0) {
+                    val success = buildSuccessStateForJob(newestJob)
+                    _clipTranscriptionState.value = success
+                    _transcriptionStatusMessage.value = if (success.wordCount == 0 && success.totalJobWords == 0) {
                         "No speech detected in this clip"
                     } else {
-                        "Captions ready: $activeWords words"
-                    }
-                    if (_isWaitingForCaptionsReplan.value) {
-                        val targetId = pendingZoomReplanClipId
-                        _isWaitingForCaptionsReplan.value = false
-                        pendingZoomReplanClipId = null
-                        performZoomPlanNow(targetId)
+                        "Captions ready: ${success.wordCount} words"
                     }
                 }
             } catch (ce: CancellationException) {
                 if (genId == transcriptionGenerationId) {
-                    _isWaitingForCaptionsReplan.value = false
-                    pendingZoomReplanClipId = null
                     if (_clipTranscriptionState.value is ClipTranscriptionState.Running) {
                         _clipTranscriptionState.value = ClipTranscriptionState.Idle
                     }
@@ -1527,7 +1936,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * Transcribes the active clip right inside the Captions/Review step so the user can preview real words.
+     * Transcribes the active clip right inside the Captions step so the user can preview real words.
      */
     fun generateCaptionsForActiveClip() {
         transcribeClipById(clipId = null, clearTranscriptHash = false)
@@ -1537,11 +1946,68 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         transcribeClipById(clipId = clipId, clearTranscriptHash = false)
     }
 
+    fun requestRegenerateCaptions(clipId: String? = null) {
+        val job = currentJob.value ?: return
+        val targetClip = (clipId?.let { id -> job.clips.find { it.id == id } })
+            ?: job.clips.find { it.id == job.activeClipId }
+            ?: job.clips.firstOrNull()
+            ?: return
+        if (targetClip.hasManualTranscriptEdits && targetClip.words.isNotEmpty()) {
+            _pendingRegenerateConfirmationClipId.value = targetClip.id
+            return
+        }
+        proceedWithRegenerateClip(targetClip.id)
+    }
+
+    fun dismissRegenerateWarning() {
+        _pendingRegenerateConfirmationClipId.value = null
+    }
+
+    fun keepEditsOnRegenerate() {
+        _pendingRegenerateConfirmationClipId.value = null
+        val job = currentJob.value ?: return
+        _clipTranscriptionState.value = buildSuccessStateForJob(job)
+    }
+
+    fun confirmOverwriteAndRegenerate() {
+        val clipId = _pendingRegenerateConfirmationClipId.value ?: return
+        _pendingRegenerateConfirmationClipId.value = null
+        val job = currentJob.value ?: return
+        val resetClips = job.clips.map {
+            if (it.id == clipId) it.copy(hasManualTranscriptEdits = false, transcriptHash = null) else it
+        }
+        jobRepository.updateJobAndPersistImmediately(job.copy(clips = resetClips))
+        proceedWithRegenerateClip(clipId)
+    }
+
+    private fun proceedWithRegenerateClip(clipId: String) {
+        val latest = currentJob.value ?: return
+        if (latest.settings.captionSettings.mode == TranscriptionMode.ON_DEVICE_WHISPER &&
+            !whisperModelManager.isModelDownloaded(latest.settings.captionSettings.quality)
+        ) {
+            requestTranscriptionChooser(
+                PendingTranscriptionAction.TRANSCRIBE_ACTIVE_CLIP,
+                clipId
+            )
+            return
+        }
+        transcribeClipById(clipId = clipId, clearTranscriptHash = true)
+    }
+
     fun retryCaptions() {
         val job = currentJob.value ?: return
         val failedClipId = (_clipTranscriptionState.value as? ClipTranscriptionState.Error)?.clipId
             ?: job.activeClipId.takeIf { it.isNotBlank() }
             ?: job.clips.firstOrNull()?.id
+
+        val targetClip = failedClipId?.let { id -> job.clips.find { it.id == id } }
+        if (_clipTranscriptionState.value !is ClipTranscriptionState.Error &&
+            targetClip?.hasManualTranscriptEdits == true &&
+            targetClip.words.isNotEmpty()
+        ) {
+            _pendingRegenerateConfirmationClipId.value = targetClip.id
+            return
+        }
 
         if (failedClipId != null) {
             val resetClips = job.clips.map {
@@ -1588,32 +2054,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 if (ok && genId == transcriptionGenerationId) {
                     val newestJob = currentJob.value ?: job
-                    val updatedTarget = newestJob.clips.find { it.id == targetClip.id } ?: targetClip
-                    val insideCount = updatedTarget.words.count { !it.outsideClip }
-                    val totalWords = newestJob.clips.sumOf { c -> c.words.count { !it.outsideClip } }
-                    _clipTranscriptionState.value = ClipTranscriptionState.Success(
-                        wordCount = insideCount,
-                        isSpeechEmpty = insideCount == 0,
-                        totalJobWords = totalWords
-                    )
-                    _transcriptionStatusMessage.value = if (insideCount == 0) {
+                    val success = buildSuccessStateForJob(newestJob)
+                    _clipTranscriptionState.value = success
+                    _transcriptionStatusMessage.value = if (success.wordCount == 0 && success.totalJobWords == 0) {
                         "No speech detected in this clip"
                     } else {
-                        "Captions ready: $insideCount words"
-                    }
-                    if (_isWaitingForCaptionsReplan.value &&
-                        (pendingZoomReplanClipId == null || pendingZoomReplanClipId == targetClip.id)
-                    ) {
-                        val targetReplan = pendingZoomReplanClipId
-                        _isWaitingForCaptionsReplan.value = false
-                        pendingZoomReplanClipId = null
-                        performZoomPlanNow(targetReplan)
+                        "Captions ready: ${success.wordCount} words"
                     }
                 }
             } catch (ce: CancellationException) {
                 if (genId == transcriptionGenerationId) {
-                    _isWaitingForCaptionsReplan.value = false
-                    pendingZoomReplanClipId = null
                     if (_clipTranscriptionState.value is ClipTranscriptionState.Running) {
                         _clipTranscriptionState.value = ClipTranscriptionState.Idle
                     }
@@ -1648,11 +2098,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val activeMode = latestJob.settings.captionSettings.mode
-        val modeLabel = if (activeMode == TranscriptionMode.ONLINE_CLOUD) {
-            "Online (${networkMonitor.currentStatus().label})"
+        val langTag = if (latestJob.settings.captionSettings.languageCode == TranscriptionLanguages.AUTO_DETECT_CODE) {
+            "Auto"
         } else {
-            "On-device (${whisperModelManager.selectedModelId.value})"
+            TranscriptionLanguages.displayNameFor(latestJob.settings.captionSettings.languageCode)
         }
+        val modeLabel = if (activeMode == TranscriptionMode.ONLINE_CLOUD) {
+            "Online (${networkMonitor.currentStatus().label}) • $langTag"
+        } else {
+            "On-device (${whisperModelManager.selectedModelId.value}) • $langTag"
+        }
+
+        val startedAtMs = System.currentTimeMillis()
+        var lastProgressAtMs = startedAtMs
+        var lastProgressVal = -1f
+        var latestPartialWords: List<Word> = emptyList()
+        val paddedStart = (freshClip.startMs - SentenceSnapper.PADDING_MS).coerceAtLeast(0L)
+        val rawPaddedEnd = freshClip.endMs + SentenceSnapper.PADDING_MS
+        val paddedEnd = if (latestJob.sourceDurationMs > 0L) rawPaddedEnd.coerceAtMost(latestJob.sourceDurationMs) else rawPaddedEnd
+        val totalAudioSec = ((paddedEnd - paddedStart) / 1000f).coerceAtLeast(0.1f)
 
         if (genId == transcriptionGenerationId) {
             _transcriptionProgress.value = 0f
@@ -1661,33 +2125,70 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 modeLabel = modeLabel,
                 clipIndex = clipIndex,
                 totalClips = totalClips,
-                clipId = freshClip.id
+                clipId = freshClip.id,
+                stage = TranscriptionStage.EXTRACT_AUDIO,
+                stageLabel = TranscriptionStage.EXTRACT_AUDIO.label,
+                transcribedAudioSec = 0f,
+                totalAudioSec = totalAudioSec,
+                isGranular = true,
+                startedAtMs = startedAtMs,
+                lastProgressAtMs = lastProgressAtMs,
+                partialWords = emptyList()
             )
-            _transcriptionStatusMessage.value = "Transcribing 0% (clip $clipIndex of $totalClips)"
+            _transcriptionStatusMessage.value = "Extracting audio... 0%"
         }
 
         return try {
-            val paddedStart = (freshClip.startMs - SentenceSnapper.PADDING_MS).coerceAtLeast(0L)
-            val rawPaddedEnd = freshClip.endMs + SentenceSnapper.PADDING_MS
-            val paddedEnd = if (latestJob.sourceDurationMs > 0L) rawPaddedEnd.coerceAtMost(latestJob.sourceDurationMs) else rawPaddedEnd
-
-            val rawWords = transcribeClipRange(
+            val result = transcribeClipRangeDetailed(
                 job = latestJob,
                 paddedStart = paddedStart,
                 paddedEnd = paddedEnd,
-                onProgress = { p ->
+                onProgressUpdate = { update ->
                     if (genId == transcriptionGenerationId) {
-                        val clamped = p.coerceIn(0f, 1f)
+                        val clamped = update.overallProgress.coerceIn(0f, 1f)
+                        val now = System.currentTimeMillis()
+                        if (kotlin.math.abs(clamped - lastProgressVal) >= 0.005f || update.partialWords != null) {
+                            lastProgressAtMs = now
+                            lastProgressVal = clamped
+                        }
+                        if (update.partialWords != null) {
+                            val taggedPartial = SentenceSnapper.tagWordsForClipBounds(
+                                wordsRelativeToPaddedStart = update.partialWords,
+                                paddedStartMs = paddedStart,
+                                clipStartMs = freshClip.startMs,
+                                clipEndMs = freshClip.endMs
+                            )
+                            latestPartialWords = taggedPartial
+                            val partialJob = currentJob.value
+                            if (partialJob != null && partialJob.id == latestJob.id) {
+                                val updatedClips = partialJob.clips.map { c ->
+                                    if (c.id == freshClip.id && !c.hasManualTranscriptEdits) {
+                                        c.copy(words = taggedPartial)
+                                    } else {
+                                        c
+                                    }
+                                }
+                                jobRepository.updateJobAndPersistImmediately(partialJob.copy(clips = updatedClips))
+                            }
+                        }
                         _transcriptionProgress.value = clamped
                         _clipTranscriptionState.value = ClipTranscriptionState.Running(
                             progress = clamped,
                             modeLabel = modeLabel,
                             clipIndex = clipIndex,
                             totalClips = totalClips,
-                            clipId = freshClip.id
+                            clipId = freshClip.id,
+                            stage = update.stage,
+                            stageLabel = update.stage.label,
+                            transcribedAudioSec = update.transcribedAudioSec,
+                            totalAudioSec = if (update.totalAudioSec > 0f) update.totalAudioSec else totalAudioSec,
+                            isGranular = update.isGranular,
+                            startedAtMs = startedAtMs,
+                            lastProgressAtMs = lastProgressAtMs,
+                            partialWords = latestPartialWords
                         )
                         _transcriptionStatusMessage.value =
-                            "Transcribing ${(clamped * 100f).toInt()}% (clip $clipIndex of $totalClips)"
+                            "${update.stage.label} ${(clamped * 100f).toInt()}% (clip $clipIndex of $totalClips)"
                     }
                 }
             )
@@ -1696,7 +2197,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (genId != transcriptionGenerationId) return false
 
             val words = SentenceSnapper.tagWordsForClipBounds(
-                wordsRelativeToPaddedStart = rawWords,
+                wordsRelativeToPaddedStart = result.words,
                 paddedStartMs = paddedStart,
                 clipStartMs = freshClip.startMs,
                 clipEndMs = freshClip.endMs
@@ -1705,43 +2206,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val newestJob = currentJob.value ?: latestJob
             if (newestJob.id != latestJob.id) return false
 
-            val (outW, outH) = SharpnessMeter.outputDimensions(newestJob.settings.resolution, newestJob.settings.aspect)
-            val shouldPlanZoomNow = newestJob.settings.zoomSettings.mode == ZoomMode.AUTO &&
-                (_isWaitingForCaptionsReplan.value &&
-                    (pendingZoomReplanClipId == null || pendingZoomReplanClipId == freshClip.id))
-
             val updatedClips = newestJob.clips.map {
                 if (it.id == freshClip.id) {
                     val suggestedTitle = if (it.hookTitle.text.isBlank()) HookTitleSuggester.suggest(words) else it.hookTitle.text
-                    val plannedZooms = when {
-                        newestJob.settings.zoomSettings.mode == ZoomMode.AUTO && (it.zoomMoments.isEmpty() || shouldPlanZoomNow) -> {
-                            val manual = it.zoomMoments.filter { m -> !m.auto }
-                            val activeLayout = it.layoutOverride ?: newestJob.settings.layout
-                            val cap = SharpnessMeter.softZoomCapScale(activeLayout, newestJob.sourceWidth, newestJob.sourceHeight, outW, outH)
-                            val auto = AutoZoomPlanner.plan(
-                                words = words,
-                                clipDurationMs = (it.endMs - it.startMs).coerceAtLeast(1000L),
-                                settings = newestJob.settings.zoomSettings,
-                                softCapScale = cap
-                            )
-                            ZoomMath.relinkMoments(manual + auto)
-                        }
-                        else -> it.zoomMoments
-                    }
                     it.copy(
                         words = words,
                         sourceHash = expectedSourceHash,
                         transcriptHash = expectedTranscriptHash,
-                        hookTitle = it.hookTitle.copy(text = suggestedTitle),
-                        zoomMoments = plannedZooms
+                        hasManualTranscriptEdits = false,
+                        detectedLanguageCode = result.detectedLanguageCode,
+                        detectedLanguageConfidence = result.languageConfidence,
+                        hookTitle = it.hookTitle.copy(text = suggestedTitle)
                     )
                 } else it
             }
-            jobRepository.updateJob(newestJob.copy(clips = updatedClips))
-            if (shouldPlanZoomNow && pendingZoomReplanClipId == freshClip.id) {
-                _isWaitingForCaptionsReplan.value = false
-                pendingZoomReplanClipId = null
-            }
+            jobRepository.updateJobAndPersistImmediately(newestJob.copy(clips = updatedClips))
+            refreshTranscriptUndoRedoFlags(freshClip.id)
             applyCurrentLayoutEffect()
             true
         } catch (ce: CancellationException) {
@@ -1756,8 +2236,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     attemptedMode = activeMode,
                     clipId = freshClip.id
                 )
-                _isWaitingForCaptionsReplan.value = false
-                pendingZoomReplanClipId = null
             }
             false
         }
@@ -1773,57 +2251,284 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // WORD EDITING ACTIONS
-    fun updateWordInActiveClip(index: Int, updatedWord: Word) {
-        val job = currentJob.value ?: return
-        val activeClip = job.clips.find { it.id == job.activeClipId } ?: job.clips.firstOrNull() ?: return
-        if (index !in activeClip.words.indices) return
-
-        val newWords = activeClip.words.toMutableList()
-        newWords[index] = updatedWord
-        val updatedClips = job.clips.map {
-            if (it.id == activeClip.id) it.copy(words = newWords) else it
-        }
-        jobRepository.updateJob(job.copy(clips = updatedClips))
+    fun reTranscribeActiveClip() {
+        requestRegenerateCaptions(clipId = null)
     }
 
-    fun deleteWordInActiveClip(index: Int) {
-        val job = currentJob.value ?: return
-        val activeClip = job.clips.find { it.id == job.activeClipId } ?: job.clips.firstOrNull() ?: return
-        if (index !in activeClip.words.indices) return
+    // -------------------------------------------------------------------------
+    // TRANSCRIPT MANUAL EDITS, PROFANITY OVERRIDE, CUSTOM SPELLING & UNDO/REDO
+    // -------------------------------------------------------------------------
 
-        val newWords = activeClip.words.toMutableList().apply { removeAt(index) }
-        val updatedClips = job.clips.map {
-            if (it.id == activeClip.id) it.copy(words = newWords) else it
-        }
-        jobRepository.updateJob(job.copy(clips = updatedClips))
+    private fun clearAllTranscriptUndoRedo() {
+        transcriptUndoByClip.clear()
+        transcriptRedoByClip.clear()
+        _canUndoTranscript.value = false
+        _canRedoTranscript.value = false
     }
 
-    fun mergeWordsInActiveClip(index1: Int, index2: Int) {
-        val job = currentJob.value ?: return
-        val activeClip = job.clips.find { it.id == job.activeClipId } ?: job.clips.firstOrNull() ?: return
-        if (index1 !in activeClip.words.indices || index2 !in activeClip.words.indices) return
+    private fun refreshTranscriptUndoRedoFlags(clipId: String?) {
+        val targetId = clipId ?: currentJob.value?.activeClipId
+        _canUndoTranscript.value = targetId != null && !transcriptUndoByClip[targetId].isNullOrEmpty()
+        _canRedoTranscript.value = targetId != null && !transcriptRedoByClip[targetId].isNullOrEmpty()
+    }
 
-        val w1 = activeClip.words[index1]
-        val w2 = activeClip.words[index2]
-        val mergedWord = Word(
-            text = "${w1.text} ${w2.text}",
-            startMs = minOf(w1.startMs, w2.startMs),
-            endMs = maxOf(w1.endMs, w2.endMs)
+    private fun mutateClipWordsWithUndo(
+        clipId: String,
+        markManual: Boolean = true,
+        transform: (List<Word>) -> List<Word>
+    ) {
+        val job = currentJob.value ?: return
+        val clip = job.clips.find { it.id == clipId } ?: return
+
+        val undoStack = transcriptUndoByClip.getOrPut(clipId) { ArrayDeque() }
+        if (undoStack.size >= 50) undoStack.removeFirst()
+        undoStack.addLast(
+            TranscriptEditSnapshot(
+                words = clip.words,
+                hasManualEdits = clip.hasManualTranscriptEdits
+            )
+        )
+        transcriptRedoByClip[clipId]?.clear()
+
+        val updatedWords = transform(clip.words)
+        val expectedHash = clip.transcriptHash ?: JobDependencyMap.computeTranscriptHash(job.sourceUri, clip, job.settings)
+        val updatedClips = job.clips.map { c ->
+            if (c.id == clipId) {
+                c.copy(
+                    words = updatedWords,
+                    hasManualTranscriptEdits = markManual || c.hasManualTranscriptEdits,
+                    transcriptHash = expectedHash,
+                    renderedSettingsHash = null
+                )
+            } else c
+        }
+        val updatedJob = job.copy(clips = updatedClips)
+        jobRepository.updateJobAndPersistImmediately(updatedJob)
+        refreshTranscriptUndoRedoFlags(clipId)
+        if (_clipTranscriptionState.value !is ClipTranscriptionState.Running) {
+            _clipTranscriptionState.value = buildSuccessStateForJob(updatedJob)
+        }
+    }
+
+    fun toggleWordCensor(clipId: String, wordIndex: Int) {
+        val job = currentJob.value ?: return
+        val clip = job.clips.find { it.id == clipId } ?: return
+        val target = clip.words.getOrNull(wordIndex) ?: return
+        val currentlyCensored = ProfanityFilter.isWordCensored(target, job.settings.captionSettings.censorProfanity)
+        mutateClipWordsWithUndo(clipId) { words ->
+            words.mapIndexed { idx, w ->
+                if (idx == wordIndex) w.copy(censorOverride = !currentlyCensored) else w
+            }
+        }
+    }
+
+    fun updateWordText(clipId: String, wordIndex: Int, newText: String) {
+        val clean = newText.trim()
+        if (clean.isBlank()) return
+        mutateClipWordsWithUndo(clipId) { words ->
+            words.mapIndexed { idx, w ->
+                if (idx == wordIndex) w.copy(text = clean) else w
+            }
+        }
+    }
+
+    fun deleteWord(clipId: String, wordIndex: Int) {
+        mutateClipWordsWithUndo(clipId) { words ->
+            words.filterIndexed { idx, _ -> idx != wordIndex }
+        }
+    }
+
+    fun mergeWords(clipId: String, index1: Int, index2: Int) {
+        mutateClipWordsWithUndo(clipId) { words ->
+            val lo = minOf(index1, index2)
+            val hi = maxOf(index1, index2)
+            val w1 = words.getOrNull(lo) ?: return@mutateClipWordsWithUndo words
+            val w2 = words.getOrNull(hi) ?: return@mutateClipWordsWithUndo words
+            if (lo == hi) return@mutateClipWordsWithUndo words
+            val merged = w1.copy(
+                text = "${w1.text.trim()} ${w2.text.trim()}".trim(),
+                startMs = minOf(w1.startMs, w2.startMs),
+                endMs = maxOf(w1.endMs, w2.endMs)
+            )
+            words.mapIndexedNotNull { idx, w ->
+                when (idx) {
+                    lo -> merged
+                    hi -> null
+                    else -> w
+                }
+            }
+        }
+    }
+
+    fun addManualCaptionWords(clipId: String, rawSentence: String) {
+        val tokens = rawSentence.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+        if (tokens.isEmpty()) return
+        val job = currentJob.value ?: return
+        val clip = job.clips.find { it.id == clipId } ?: return
+        val clipDurMs = (clip.endMs - clip.startMs).coerceAtLeast(1_000L)
+        val existingEnd = clip.words.filter { !it.outsideClip }.maxOfOrNull { it.endMs } ?: 0L
+        val slotStart = existingEnd.coerceIn(0L, (clipDurMs - 400L).coerceAtLeast(0L))
+        val availableMs = (clipDurMs - slotStart).coerceAtLeast(400L)
+        val perWordMs = (availableMs / tokens.size).coerceIn(180L, 900L)
+
+        val generated = tokens.mapIndexed { idx, token ->
+            val s = (slotStart + idx * perWordMs).coerceAtMost(clipDurMs - 100L)
+            val e = (s + perWordMs - 20L).coerceIn(s + 80L, clipDurMs)
+            Word(text = token, startMs = s, endMs = e, outsideClip = false)
+        }
+        mutateClipWordsWithUndo(clipId, markManual = true) { words ->
+            (words + generated).sortedBy { it.startMs }
+        }
+    }
+
+    fun insertEmojiOnWord(clipId: String, wordIndex: Int = -1, emoji: String) {
+        val job = currentJob.value ?: return
+        val clip = job.clips.find { it.id == clipId } ?: return
+        val visibleIndexed = clip.words.withIndex().filter { !it.value.outsideClip }
+        if (visibleIndexed.isEmpty()) {
+            addManualCaptionWords(clipId, emoji)
+            return
+        }
+        val targetIndex = if (wordIndex in clip.words.indices) {
+            wordIndex
+        } else {
+            val relMs = (clipPlayer.currentPositionMs.value - clip.startMs).coerceAtLeast(0L)
+            (visibleIndexed.find { (_, w) -> relMs in w.startMs..w.endMs }
+                ?: visibleIndexed.minByOrNull { (_, w) -> kotlin.math.abs(w.startMs - relMs) }
+                ?: visibleIndexed.last()).index
+        }
+        mutateClipWordsWithUndo(clipId, markManual = true) { words ->
+            words.mapIndexed { idx, w ->
+                if (idx == targetIndex) {
+                    val trimmed = w.text.trimEnd()
+                    val nextText = if (trimmed.endsWith(emoji)) trimmed else "$trimmed $emoji"
+                    w.copy(text = nextText)
+                } else w
+            }
+        }
+    }
+
+    /**
+     * Long-press "Always spell this way": adds [customSpelling] to job customWords
+     * and applies correction + exact replacement across ALL clips immediately.
+     */
+    fun alwaysSpellThisWay(clipId: String, wordIndex: Int, customSpelling: String) {
+        val clean = customSpelling.trim()
+        if (clean.isBlank()) return
+        val job = currentJob.value ?: return
+        val targetClip = job.clips.find { it.id == clipId } ?: return
+        val origWord = targetClip.words.getOrNull(wordIndex)
+
+        val undoStack = transcriptUndoByClip.getOrPut(clipId) { ArrayDeque() }
+        if (undoStack.size >= 50) undoStack.removeFirst()
+        undoStack.addLast(
+            TranscriptEditSnapshot(
+                words = targetClip.words,
+                hasManualEdits = targetClip.hasManualTranscriptEdits
+            )
+        )
+        transcriptRedoByClip[clipId]?.clear()
+
+        val updatedCustomWords = CustomWordCorrector.addCustomWord(job.settings.customWords, clean)
+        val newSettings = job.settings.copy(customWords = updatedCustomWords)
+
+        val updatedClips = job.clips.map { clip ->
+            val replacedTargetWords = if (clip.id == clipId && origWord != null) {
+                clip.words.mapIndexed { idx, w ->
+                    if (idx == wordIndex) w.copy(text = clean) else w
+                }
+            } else {
+                clip.words
+            }
+            val correctedWords = CustomWordCorrector.applyToWords(replacedTargetWords, updatedCustomWords)
+            val newHash = if (clip.transcriptHash != null) {
+                JobDependencyMap.computeTranscriptHash(job.sourceUri, clip, newSettings)
+            } else {
+                null
+            }
+            clip.copy(
+                words = correctedWords,
+                hasManualTranscriptEdits = if (clip.id == clipId) true else clip.hasManualTranscriptEdits,
+                transcriptHash = newHash,
+                renderedSettingsHash = null
+            )
+        }
+
+        val updatedJob = job.copy(settings = newSettings, clips = updatedClips)
+        jobRepository.updateJobAndPersistImmediately(updatedJob)
+        refreshTranscriptUndoRedoFlags(clipId)
+        if (_clipTranscriptionState.value !is ClipTranscriptionState.Running) {
+            _clipTranscriptionState.value = buildSuccessStateForJob(updatedJob)
+        }
+        _paritySavedMessage.value = "Always spelling \"$clean\" across all clips"
+    }
+
+    fun undoTranscriptEdit(clipId: String? = null) {
+        val job = currentJob.value ?: return
+        val targetId = clipId ?: job.activeClipId.ifBlank { job.clips.firstOrNull()?.id } ?: return
+        val undoStack = transcriptUndoByClip[targetId] ?: return
+        if (undoStack.isEmpty()) return
+        val clip = job.clips.find { it.id == targetId } ?: return
+
+        val redoStack = transcriptRedoByClip.getOrPut(targetId) { ArrayDeque() }
+        if (redoStack.size >= 50) redoStack.removeFirst()
+        redoStack.addLast(
+            TranscriptEditSnapshot(
+                words = clip.words,
+                hasManualEdits = clip.hasManualTranscriptEdits
+            )
         )
 
-        val newWords = activeClip.words.toMutableList()
-        newWords[index1] = mergedWord
-        newWords.removeAt(index2)
-
-        val updatedClips = job.clips.map {
-            if (it.id == activeClip.id) it.copy(words = newWords) else it
+        val prev = undoStack.removeLast()
+        val updatedClips = job.clips.map { c ->
+            if (c.id == targetId) {
+                c.copy(
+                    words = prev.words,
+                    hasManualTranscriptEdits = prev.hasManualEdits,
+                    renderedSettingsHash = null
+                )
+            } else c
         }
-        jobRepository.updateJob(job.copy(clips = updatedClips))
+        val updatedJob = job.copy(clips = updatedClips)
+        jobRepository.updateJobAndPersistImmediately(updatedJob)
+        refreshTranscriptUndoRedoFlags(targetId)
+        if (_clipTranscriptionState.value !is ClipTranscriptionState.Running) {
+            _clipTranscriptionState.value = buildSuccessStateForJob(updatedJob)
+        }
     }
 
-    fun reTranscribeActiveClip() {
-        transcribeClipById(clipId = null, clearTranscriptHash = true)
+    fun redoTranscriptEdit(clipId: String? = null) {
+        val job = currentJob.value ?: return
+        val targetId = clipId ?: job.activeClipId.ifBlank { job.clips.firstOrNull()?.id } ?: return
+        val redoStack = transcriptRedoByClip[targetId] ?: return
+        if (redoStack.isEmpty()) return
+        val clip = job.clips.find { it.id == targetId } ?: return
+
+        val undoStack = transcriptUndoByClip.getOrPut(targetId) { ArrayDeque() }
+        if (undoStack.size >= 50) undoStack.removeFirst()
+        undoStack.addLast(
+            TranscriptEditSnapshot(
+                words = clip.words,
+                hasManualEdits = clip.hasManualTranscriptEdits
+            )
+        )
+
+        val next = redoStack.removeLast()
+        val updatedClips = job.clips.map { c ->
+            if (c.id == targetId) {
+                c.copy(
+                    words = next.words,
+                    hasManualTranscriptEdits = next.hasManualEdits,
+                    renderedSettingsHash = null
+                )
+            } else c
+        }
+        val updatedJob = job.copy(clips = updatedClips)
+        jobRepository.updateJobAndPersistImmediately(updatedJob)
+        refreshTranscriptUndoRedoFlags(targetId)
+        if (_clipTranscriptionState.value !is ClipTranscriptionState.Running) {
+            _clipTranscriptionState.value = buildSuccessStateForJob(updatedJob)
+        }
     }
 
     // MODEL DOWNLOAD & SELECTION
@@ -1888,73 +2593,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _paritySavedMessage.value = null
     }
 
-    fun softZoomCapForClip(clip: Clip?, job: Job? = currentJob.value): Float {
-        val safeJob = job ?: return 1.6f
-        val (outW, outH) = SharpnessMeter.outputDimensions(safeJob.settings.resolution, safeJob.settings.aspect)
-        val activeLayout = clip?.layoutOverride ?: safeJob.settings.layout
-        return SharpnessMeter.softZoomCapScale(
-            layout = activeLayout,
-            srcW = safeJob.sourceWidth,
-            srcH = safeJob.sourceHeight,
-            outW = outW,
-            outH = outH
-        )
-    }
-
-    private fun effectiveZoomCapForClip(clip: Clip?, job: Job? = currentJob.value): Float {
-        return maxOf(AutoZoomPlanner.MIN_VISIBLE_ZOOM_SCALE, softZoomCapForClip(clip, job))
-    }
-
-    private fun clampMomentToCap(moment: ZoomMoment, cap: Float): ZoomMoment {
-        val safeCap = maxOf(AutoZoomPlanner.MIN_VISIBLE_ZOOM_SCALE, cap.coerceIn(1.0f, 2.0f))
-        val isZoomOutType = moment.type == ZoomType.ZOOM_OUT || moment.type == ZoomType.PULL_BACK
-        return if (isZoomOutType) {
-            val clampedFrom = moment.fromScale.coerceIn(AutoZoomPlanner.MIN_VISIBLE_ZOOM_SCALE, safeCap)
-            val (fx, fy) = ZoomMath.clampFocus(moment.focusX, moment.focusY, clampedFrom)
-            moment.copy(fromScale = clampedFrom, toScale = 1.0f, focusX = fx, focusY = fy)
-        } else {
-            val clampedTo = moment.toScale.coerceIn(AutoZoomPlanner.MIN_VISIBLE_ZOOM_SCALE, safeCap)
-            val (fx, fy) = ZoomMath.clampFocus(moment.focusX, moment.focusY, clampedTo)
-            moment.copy(toScale = clampedTo, focusX = fx, focusY = fy)
-        }
-    }
-
-    private fun clampClipZoomMoments(clip: Clip, job: Job): Clip {
-        if (clip.zoomMoments.isEmpty()) return clip
-        val cap = softZoomCapForClip(clip, job)
-        val clamped = clip.zoomMoments.map { clampMomentToCap(it, cap) }
-        val relinked = ZoomMath.relinkMoments(clamped)
-        return if (relinked != clip.zoomMoments) {
-            clip.copy(zoomMoments = relinked, renderedSettingsHash = null)
-        } else {
-            clip
-        }
-    }
-
-    private fun enforceZoomCapAcrossJob(job: Job): Job {
-        val clampedClips = job.clips.map { clampClipZoomMoments(it, job) }
-        return if (clampedClips != job.clips) job.copy(clips = clampedClips) else job
-    }
-
     fun updateSettings(settings: JobSettings) {
         val job = currentJob.value ?: return
-        val updated = enforceZoomCapAcrossJob(job.copy(settings = settings))
-        jobRepository.updateJob(updated)
+        jobRepository.updateJob(job.copy(settings = settings))
         applyCurrentLayoutEffect()
-    }
-
-    fun updatePanAndZoom(panX: Float, panY: Float, zoom: Float) {
-        val job = currentJob.value ?: return
-        val updated = job.settings.copy(
-            panX = panX.coerceIn(0f, 1f),
-            panY = panY.coerceIn(0f, 1f),
-            zoomFactor = zoom.coerceIn(1.0f, 3.5f)
-        )
-        jobRepository.updateJob(job.copy(settings = updated))
-    }
-
-    fun resetPanAndZoom() {
-        updatePanAndZoom(0.5f, 0.5f, 1.0f)
     }
 
     fun selectLayoutClip(clipId: String?) {
@@ -1969,29 +2611,210 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         applyCurrentLayoutEffect()
     }
 
+    private fun resetLayoutScaleAndPan(layout: Layout): Layout = when (layout) {
+        is Layout.Canvas -> layout.copy(
+            window = layout.window.copy(scale = 1.0f, panX = 0.5f, panY = 0.5f)
+        )
+        is Layout.Fit -> {
+            val w = layout.resolvedWindow().copy(scale = 1.0f, panX = 0.5f, panY = 0.5f)
+            Layout.Canvas(window = w, background = layout.background)
+        }
+        is Layout.Fill -> {
+            Layout.Canvas(window = VideoWindow(scale = 1.0f, panX = 0.5f, panY = 0.5f), background = Background.None)
+        }
+        is Layout.Split -> Layout.Canvas()
+    }
+
     fun updateAspect(aspect: AspectRatio) {
         val job = currentJob.value ?: return
+        val newOutDims = SharpnessMeter.outputDimensions(job.settings.resolution, aspect)
+        val rawGlobalLayout = job.settings.layout
+        val activeClip = job.clips.find { it.id == (_selectedLayoutClipId.value ?: job.activeClipId) } ?: job.clips.firstOrNull()
+
+        val (resetGlobalLayout, updatedGlobalFromCache) = recomputeLayoutForAspect(
+            layout = rawGlobalLayout,
+            clipForCache = if (job.layoutApplyToAllClips) activeClip else null,
+            srcW = job.sourceWidth,
+            srcH = job.sourceHeight,
+            dstW = newOutDims.first,
+            dstH = newOutDims.second
+        )
+
+        val (clampedGlobalX, clampedGlobalY) = CaptionSafeZones.clampCaptionPosition(
+            job.settings.captionSettings.positionX,
+            job.settings.captionSettings.positionY
+        )
+        val clampedGlobalOverrides = job.settings.captionStyleOverrides.let { ov ->
+            if (ov.positionX != null || ov.positionY != null) {
+                val (cx, cy) = CaptionSafeZones.clampCaptionPosition(
+                    ov.positionX ?: clampedGlobalX,
+                    ov.positionY ?: clampedGlobalY
+                )
+                ov.copy(positionX = cx, positionY = cy)
+            } else ov
+        }
         val updatedSettings = job.settings.copy(
             aspect = aspect,
-            aspectRatio = aspect.shortLabel
+            aspectRatio = aspect.shortLabel,
+            layout = resetGlobalLayout,
+            captionSettings = job.settings.captionSettings.copy(
+                positionX = clampedGlobalX,
+                positionY = clampedGlobalY
+            ),
+            captionStyleOverrides = clampedGlobalOverrides
         )
-        val updated = enforceZoomCapAcrossJob(job.copy(settings = updatedSettings))
+        val updatedClips = job.clips.map { clip ->
+            val effectiveClipLayout = clip.layoutOverride ?: rawGlobalLayout
+            val shouldRecomputeClip = clip.speakerTrackCache != null &&
+                (effectiveClipLayout is Layout.Canvas && effectiveClipLayout.followSpeaker)
+            val (updatedLayout, updatedCache) = if (shouldRecomputeClip && clip.layoutOverride != null) {
+                recomputeLayoutForAspect(
+                    layout = clip.layoutOverride,
+                    clipForCache = clip,
+                    srcW = job.sourceWidth,
+                    srcH = job.sourceHeight,
+                    dstW = newOutDims.first,
+                    dstH = newOutDims.second
+                )
+            } else if (shouldRecomputeClip && job.layoutApplyToAllClips && clip.id == activeClip?.id && updatedGlobalFromCache != null) {
+                clip.layoutOverride to updatedGlobalFromCache
+            } else {
+                val baseReset = clip.layoutOverride?.let { resetLayoutScaleAndPan(it) } ?: clip.layoutOverride
+                val cacheRecomputed = if (shouldRecomputeClip) {
+                    recomputeLayoutForAspect(
+                        layout = effectiveClipLayout,
+                        clipForCache = clip,
+                        srcW = job.sourceWidth,
+                        srcH = job.sourceHeight,
+                        dstW = newOutDims.first,
+                        dstH = newOutDims.second
+                    ).second
+                } else clip.speakerTrackCache
+                baseReset to cacheRecomputed
+            }
+
+            val updatedCaptionOverrides = clip.captionStyleOverrides?.let { ov ->
+                if (ov.positionX != null || ov.positionY != null) {
+                    val (cx, cy) = CaptionSafeZones.clampCaptionPosition(
+                        ov.positionX ?: clampedGlobalX,
+                        ov.positionY ?: clampedGlobalY
+                    )
+                    ov.copy(positionX = cx, positionY = cy)
+                } else ov
+            }
+            clip.copy(
+                layoutOverride = updatedLayout,
+                speakerTrackCache = updatedCache ?: clip.speakerTrackCache,
+                captionStyleOverrides = updatedCaptionOverrides
+            )
+        }
+        val updatedTopOverrides = job.captionStyleOverrides?.let { ov ->
+            if (ov.positionX != null || ov.positionY != null) {
+                val (cx, cy) = CaptionSafeZones.clampCaptionPosition(
+                    ov.positionX ?: clampedGlobalX,
+                    ov.positionY ?: clampedGlobalY
+                )
+                ov.copy(positionX = cx, positionY = cy)
+            } else ov
+        }
+        jobRepository.updateJob(
+            job.copy(
+                settings = updatedSettings,
+                captionStyleOverrides = updatedTopOverrides,
+                clips = updatedClips
+            )
+        )
+        applyCurrentLayoutEffect()
+    }
+
+    private fun recomputeLayoutForAspect(
+        layout: Layout,
+        clipForCache: Clip?,
+        srcW: Int,
+        srcH: Int,
+        dstW: Int,
+        dstH: Int
+    ): Pair<Layout, com.example.domain.model.SpeakerTrackCache?> {
+        val cache = clipForCache?.speakerTrackCache
+        if (layout is Layout.Canvas && layout.followSpeaker && cache != null && cache.sampledFrames.isNotEmpty()) {
+            val baseWindow = VideoWindow(
+                cornerRadiusDp = layout.window.cornerRadiusDp,
+                rotationDeg = layout.window.rotationDeg,
+                flipHorizontal = layout.window.flipHorizontal,
+                scale = 1.0f,
+                panX = 0.5f,
+                panY = 0.5f
+            )
+            val path = SpeakerTracker.buildSmoothedCropPath(
+                sampledFrames = cache.sampledFrames,
+                baseWindow = baseWindow,
+                srcW = srcW,
+                srcH = srcH,
+                dstW = dstW,
+                dstH = dstH,
+                preferredTrackingId = clipForCache.selectedSpeakerId ?: cache.chosenTrackingId,
+                anchorX = clipForCache.selectedSpeakerAnchorX ?: cache.anchorX,
+                anchorY = clipForCache.selectedSpeakerAnchorY ?: cache.anchorY
+            )
+            return layout.copy(window = path.centeredWindow) to cache.copy(
+                keyframes = path.keyframes,
+                chosenTrackingId = path.chosenTrackingId,
+                hasFaces = path.hasFaces,
+                fallbackMessage = path.fallbackMessage
+            )
+        }
+        return resetLayoutScaleAndPan(layout) to cache
+    }
+
+    fun toggleLayoutApplyToAllClips(applyToAll: Boolean) {
+        val job = currentJob.value ?: return
+        val targetClipId = _selectedLayoutClipId.value
+            ?.takeIf { id -> job.clips.any { it.id == id } }
+            ?: job.activeClipId.ifBlank { job.clips.firstOrNull()?.id.orEmpty() }
+        val activeClip = job.clips.find { it.id == targetClipId }
+        val currentEffective = activeClip?.layoutOverride ?: job.settings.layout
+
+        val updated = if (applyToAll) {
+            job.copy(
+                layoutApplyToAllClips = true,
+                settings = job.settings.copy(layout = currentEffective),
+                clips = job.clips.map { it.copy(layoutOverride = null) }
+            )
+        } else {
+            val updatedClips = job.clips.map { clip ->
+                if (clip.id == targetClipId) {
+                    clip.copy(layoutOverride = clip.layoutOverride ?: currentEffective)
+                } else {
+                    clip
+                }
+            }
+            job.copy(
+                layoutApplyToAllClips = false,
+                clips = updatedClips
+            )
+        }
         jobRepository.updateJob(updated)
         applyCurrentLayoutEffect()
     }
 
     fun updateActiveLayout(layout: Layout) {
         val job = currentJob.value ?: return
-        val clipId = _selectedLayoutClipId.value
-        val preUpdated = if (clipId == null) {
-            job.copy(settings = job.settings.copy(layout = layout))
+        val targetClipId = _selectedLayoutClipId.value
+            ?.takeIf { id -> job.clips.any { it.id == id } }
+            ?: job.activeClipId.ifBlank { job.clips.firstOrNull()?.id.orEmpty() }
+
+        val updated = if (job.layoutApplyToAllClips || targetClipId.isBlank()) {
+            job.copy(
+                settings = job.settings.copy(layout = layout),
+                clips = job.clips.map { if (it.layoutOverride != null) it.copy(layoutOverride = null) else it }
+            )
         } else {
             val updatedClips = job.clips.map { clip ->
-                if (clip.id == clipId) clip.copy(layoutOverride = layout) else clip
+                if (clip.id == targetClipId) clip.copy(layoutOverride = layout) else clip
             }
             job.copy(clips = updatedClips)
         }
-        jobRepository.updateJob(enforceZoomCapAcrossJob(preUpdated))
+        jobRepository.updateJob(updated)
         applyCurrentLayoutEffect()
     }
 
@@ -2002,7 +2825,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 clip.copy(layoutOverride = if (customize) (clip.layoutOverride ?: job.settings.layout) else null)
             } else clip
         }
-        jobRepository.updateJob(enforceZoomCapAcrossJob(job.copy(clips = updatedClips)))
+        jobRepository.updateJob(
+            job.copy(
+                layoutApplyToAllClips = if (customize) false else job.layoutApplyToAllClips,
+                clips = updatedClips
+            )
+        )
         applyCurrentLayoutEffect()
     }
 
@@ -2010,16 +2838,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         toggleCustomizeClip(clipId, false)
     }
 
+    private fun loadRecipesFromDisk(): List<Recipe> {
+        return try {
+            if (recipesFile.exists()) {
+                val txt = recipesFile.readText()
+                if (txt.isNotBlank()) recipesJson.decodeFromString(txt) else emptyList()
+            } else emptyList()
+        } catch (e: Exception) {
+            AppErrorReporter.report("MainViewModel.loadRecipes", e, AppErrorSeverity.WARNING, showBanner = false)
+            emptyList()
+        }
+    }
+
+    private fun saveRecipesToDisk(list: List<Recipe>) {
+        try {
+            recipesFile.writeText(recipesJson.encodeToString(list))
+        } catch (e: Exception) {
+            AppErrorReporter.report("MainViewModel.saveRecipes", e, AppErrorSeverity.WARNING, showBanner = false)
+        }
+    }
+
     fun saveCurrentLayoutAsRecipe(name: String) {
         val job = currentJob.value ?: return
-        val activeLayout = job.settings.layout
+        val targetClipId = _selectedLayoutClipId.value ?: job.activeClipId
+        val clip = job.clips.find { it.id == targetClipId }
+        val activeLayout = if (job.layoutApplyToAllClips) {
+            job.settings.layout
+        } else {
+            clip?.layoutOverride ?: job.settings.layout
+        }
         val (window: VideoWindow, bg: Background) = when (activeLayout) {
+            is Layout.Canvas -> activeLayout.window to activeLayout.background
             is Layout.Fit -> activeLayout.resolvedWindow() to activeLayout.background
-            is Layout.Fill -> activeLayout.resolvedWindow() to (Background.Blur(0.6f) as Background)
-            is Layout.Split -> VideoWindow() to (Background.Blur(0.6f) as Background)
+            is Layout.Fill -> activeLayout.resolvedWindow() to Background.None
+            is Layout.Split -> VideoWindow() to Background.None
         }
         val recipe = Recipe(
-            name = name.ifBlank { "Recipe ${queueRepository.recipes.value.size + 1}" },
+            name = name.ifBlank { "Recipe ${_savedRecipes.value.size + 1}" },
             videoWindow = window,
             background = bg,
             aspect = job.settings.aspect,
@@ -2027,10 +2882,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             captionsEnabled = job.settings.captionSettings.enabled,
             captionQuality = job.settings.captionSettings.quality,
             captionTemplateId = job.settings.captionSettings.templateId,
-            zoomMode = job.settings.zoomSettings.mode,
-            zoomIntensity = job.settings.zoomSettings.intensity,
-            textCardsEnabled = job.settings.zoomSettings.textCardsEnabled,
-            textCardsPace = job.settings.zoomSettings.textCardsPace,
+            textCardsEnabled = job.settings.textCardsEnabled,
+            textCardsPace = job.settings.textCardsPace,
             audioSettings = job.settings.audioSettings,
             sharpeningMode = job.settings.sharpeningMode,
             sharpeningCustomPct = job.settings.sharpeningCustomPct,
@@ -2039,7 +2892,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
         val updatedRecipes = job.recipes + recipe
         jobRepository.updateJob(job.copy(recipes = updatedRecipes))
-        queueRepository.saveRecipe(recipe)
+        val globalUpdated = _savedRecipes.value + recipe
+        _savedRecipes.value = globalUpdated
+        saveRecipesToDisk(globalUpdated)
         _paritySavedMessage.value = "Saved recipe: ${recipe.name}"
     }
 
@@ -2048,19 +2903,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (notice != null) {
             _paritySavedMessage.value = notice
         }
-        val newLayout = Layout.Fit(
+        val newLayout = Layout.Canvas(
             window = recipe.videoWindow,
             background = resolvedBg
         )
         val job = currentJob.value ?: return
+        val resolvedAspect = recipe.aspect ?: job.settings.aspect
         val updatedSettings = job.settings.copy(
-            layout = newLayout,
+            aspect = resolvedAspect,
+            aspectRatio = resolvedAspect.shortLabel,
+            layout = if (job.layoutApplyToAllClips) newLayout else job.settings.layout,
             sharpeningMode = recipe.sharpeningMode,
             sharpeningCustomPct = recipe.sharpeningCustomPct,
             encodingQuality = recipe.encodingQuality,
             useHevc = recipe.useHevc
         )
-        jobRepository.updateJob(enforceZoomCapAcrossJob(job.copy(settings = updatedSettings)))
+        val targetClipId = _selectedLayoutClipId.value ?: job.activeClipId
+        val updatedClips = if (job.layoutApplyToAllClips) {
+            job.clips.map { it.copy(layoutOverride = null) }
+        } else {
+            job.clips.map { if (it.id == targetClipId) it.copy(layoutOverride = newLayout) else it }
+        }
+        jobRepository.updateJob(job.copy(settings = updatedSettings, clips = updatedClips))
         applyCurrentLayoutEffect()
     }
 
@@ -2068,552 +2932,197 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val job = currentJob.value ?: return
         val updatedRecipes = job.recipes.filter { it.id != recipeId }
         jobRepository.updateJob(job.copy(recipes = updatedRecipes))
+        val globalUpdated = _savedRecipes.value.filter { it.id != recipeId }
+        _savedRecipes.value = globalUpdated
+        saveRecipesToDisk(globalUpdated)
     }
 
     fun clearLayoutFallbackMessage() {
         _layoutFallbackMessage.value = null
     }
 
-    fun applyCurrentLayoutEffect(overrideZoomEnabled: Boolean? = null) {
+    fun applyCurrentLayoutEffect() {
         val job = currentJob.value ?: return
-        val clipId = if (_currentStep.value == WizardStep.ZOOM || job.reviewOpenFixEditor) {
-            _selectedZoomClipId.value ?: job.activeClipId
-        } else {
-            _selectedLayoutClipId.value ?: job.activeClipId
-        }
+        val clipId = _selectedLayoutClipId.value ?: job.activeClipId
         val clip = job.clips.find { it.id == clipId } ?: job.clips.firstOrNull()
-        val activeLayout = clip?.layoutOverride ?: job.settings.layout
-        val aspect = job.settings.aspect
-
-        val (outW, outH) = SharpnessMeter.outputDimensions(job.settings.resolution, aspect)
-        val scalerResolution = DevicePerformance.resolveScalerQuality(getApplication(), job.settings.performanceMode)
         try {
-            val zoomGate = overrideZoomEnabled ?: _isPreviewZoomEnabled.value
-            val activeTestZoom = _testZoomMoment.value
-            val shouldApplyZoom = zoomGate &&
-                (_currentStep.value == WizardStep.ZOOM ||
-                    _currentStep.value == WizardStep.OUTPUT ||
-                    job.inStudioStage ||
-                    job.reviewOpenFixEditor) &&
-                activeLayout !is Layout.Split
-
-            val momentsToApply = when {
-                !shouldApplyZoom -> null
-                activeTestZoom != null -> listOf(activeTestZoom)
-                else -> clip?.zoomMoments
-            }
-            val effectsList = mutableListOf<androidx.media3.common.Effect>()
-
-            effectsList.add(
-                com.example.export.LayoutGlEffect(
-                    layout = activeLayout,
-                    outputWidth = outW,
-                    outputHeight = outH,
-                    aspect = aspect,
-                    zoomMoments = momentsToApply,
-                    scalerQuality = scalerResolution.quality,
-                    sharpeningMode = job.settings.sharpeningMode,
-                    sharpeningCustomPct = job.settings.sharpeningCustomPct,
-                    onFallback = { msg -> _layoutFallbackMessage.value = msg },
-                    bypassSoftCap = activeTestZoom != null,
-                    clipStartOffsetMs = clip?.startMs ?: 0L
-                )
-            )
-
+            // Interactive preview renders layout transforms, rounding, flip, rotation, and backgrounds
+            // in LayoutPreviewFrame via TextureView + Compose HWUI so ExoPlayer VideoFrameProcessor
+            // GL pipeline stalls never black out the live preview. Export still runs LayoutGlEffect.
+            clipPlayer.clearVideoEffects()
             val audioSettings = clip?.audioOverride ?: job.settings.audioSettings
-            if (audioSettings.videoFadeInBlack || audioSettings.videoFadeOutBlack) {
-                val clipDurMs = ((clip?.endMs ?: job.sourceDurationMs) - (clip?.startMs ?: 0L)).coerceAtLeast(1000L)
-                effectsList.add(
-                    FadeVideoEffect(
-                        clipDurationMs = clipDurMs,
-                        fadeInBlack = audioSettings.videoFadeInBlack,
-                        fadeOutBlack = audioSettings.videoFadeOutBlack
-                    )
-                )
-            }
-            clipPlayer.setVideoEffects(effectsList)
             clipPlayer.setAudioPreview(audioSettings.volumePct, audioSettings.muted)
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Throwable) {
-            val msg = "Preview layout effect failed: ${e.localizedMessage ?: e.javaClass.simpleName}"
+            val msg = "Preview setup failed: ${e.localizedMessage ?: e.javaClass.simpleName}"
             AppErrorReporter.report("MainViewModel", e, msg, AppErrorSeverity.WARNING)
             _layoutFallbackMessage.value = msg
         }
-    }
-
-    // -------------------------------------------------------------
-    // ZOOM STEP STATE & ACTIONS
-    // -------------------------------------------------------------
-
-    private fun clearTransientZoomPlaybackState() {
-        testZoomClearJob?.cancel()
-        testZoomClearJob = null
-        _testZoomMoment.value = null
-        _isLoopingZoomMoment.value = false
-        clipPlayer.clearMomentLoopBounds()
-    }
-
-    fun selectZoomClip(clipId: String?) {
-        clearTransientZoomPlaybackState()
-        _selectedZoomClipId.value = clipId
-        if (clipId != null) {
-            val clip = currentJob.value?.clips?.find { it.id == clipId }
-            clip?.let {
-                clipPlayer.setClipBounds(it.startMs, it.endMs, loop = true)
-                clipPlayer.seekTo(it.startMs)
-            }
-        }
-        applyCurrentLayoutEffect()
-    }
-
-    fun selectZoomMoment(momentId: String?) {
-        _selectedZoomMomentId.value = momentId
-        if (_isLoopingZoomMoment.value && momentId != null) {
-            val job = currentJob.value ?: return
-            val clipId = _selectedZoomClipId.value ?: job.activeClipId
-            val clip = job.clips.find { it.id == clipId } ?: job.clips.firstOrNull() ?: return
-            val moment = clip.zoomMoments.find { it.id == momentId } ?: return
-            val loopStart = clip.startMs + (moment.startMs - 500L).coerceAtLeast(0L)
-            val loopEnd = (clip.startMs + moment.endMs + 300L).coerceAtMost(clip.endMs)
-            clipPlayer.setMomentLoopBounds(loopStart, loopEnd)
-        }
-    }
-
-    fun playZoomMoment(clipId: String, moment: ZoomMoment) {
-        val job = currentJob.value ?: return
-        val clip = job.clips.find { it.id == clipId } ?: return
-        _selectedZoomMomentId.value = moment.id
-        val seekRel = (moment.startMs - 500L).coerceAtLeast(0L)
-        val seekPos = clip.startMs + seekRel
-        if (_isLoopingZoomMoment.value) {
-            val loopEnd = (clip.startMs + moment.endMs + 300L).coerceAtMost(clip.endMs)
-            clipPlayer.setMomentLoopBounds(seekPos, loopEnd)
-        }
-        clipPlayer.seekTo(seekPos)
-        clipPlayer.play()
-    }
-
-    fun toggleLoopSelectedZoomMoment(enabled: Boolean) {
-        _isLoopingZoomMoment.value = enabled
-        if (!enabled) {
-            clipPlayer.clearMomentLoopBounds()
-            return
-        }
-        val job = currentJob.value ?: return
-        val clipId = _selectedZoomClipId.value ?: job.activeClipId
-        val clip = job.clips.find { it.id == clipId } ?: job.clips.firstOrNull() ?: return
-        val selectedId = _selectedZoomMomentId.value
-        val moment = clip.zoomMoments.find { it.id == selectedId } ?: clip.zoomMoments.firstOrNull()
-        if (moment != null) {
-            playZoomMoment(clip.id, moment)
-        }
-    }
-
-    fun triggerTestZoom() {
-        val job = currentJob.value ?: return
-        val clipId = _selectedZoomClipId.value ?: job.activeClipId
-        val clip = job.clips.find { it.id == clipId } ?: job.clips.firstOrNull() ?: return
-        val clipDurationMs = (clip.endMs - clip.startMs).coerceAtLeast(1500L)
-        val relPlayhead = (clipPlayer.currentPositionMs.value - clip.startMs)
-            .coerceIn(0L, (clipDurationMs - 1500L).coerceAtLeast(0L))
-
-        val demoMoment = ZoomMoment(
-            id = "test_zoom_demo",
-            startMs = relPlayhead,
-            durationMs = 250L,
-            type = ZoomType.PUNCH,
-            fromScale = 1.0f,
-            toScale = 1.5f,
-            holdMs = 950L,
-            returnToStart = true,
-            focusX = 0.5f,
-            focusY = 0.5f,
-            auto = false,
-            enabled = true
-        )
-
-        testZoomClearJob?.cancel()
-        _isPreviewZoomEnabled.value = true
-        _testZoomMoment.value = demoMoment
-        applyCurrentLayoutEffect(overrideZoomEnabled = true)
-        clipPlayer.seekTo(clip.startMs + relPlayhead)
-        clipPlayer.play()
-
-        testZoomClearJob = viewModelScope.launch {
-            delay(1650L)
-            _testZoomMoment.value = null
-            applyCurrentLayoutEffect()
-        }
-    }
-
-    fun togglePreviewZoom() {
-        val next = !_isPreviewZoomEnabled.value
-        if (!next) {
-            testZoomClearJob?.cancel()
-            _testZoomMoment.value = null
-        }
-        _isPreviewZoomEnabled.value = next
-        applyCurrentLayoutEffect()
     }
 
     fun toggleFpsCounter() {
         _showFpsCounter.value = !_showFpsCounter.value
     }
 
-    fun updateZoomSettings(transform: (ZoomSettings) -> ZoomSettings) {
+    fun setLayoutGestureHudActive(active: Boolean) {
+        _layoutGestureHudActive.value = active
+    }
+
+    fun setFollowSpeaker(enabled: Boolean) {
         val job = currentJob.value ?: return
-        val updated = transform(job.settings.zoomSettings)
-        jobRepository.updateJob(job.copy(settings = job.settings.copy(zoomSettings = updated)))
-        applyCurrentLayoutEffect()
-    }
-
-    fun setZoomMode(mode: ZoomMode) {
-        updateZoomSettings { it.copy(mode = mode) }
-        if (mode == ZoomMode.AUTO) {
-            ensureInitialZoomPlan()
+        val targetClipId = _selectedLayoutClipId.value
+            ?.takeIf { id -> job.clips.any { it.id == id } }
+            ?: job.activeClipId.ifBlank { job.clips.firstOrNull()?.id.orEmpty() }
+        val clip = job.clips.find { it.id == targetClipId } ?: job.clips.firstOrNull()
+        val rawLayout = if (job.layoutApplyToAllClips) {
+            job.settings.layout
+        } else {
+            clip?.layoutOverride ?: job.settings.layout
         }
-        applyCurrentLayoutEffect()
-    }
-
-    fun setZoomIntensity(intensity: ZoomIntensity) {
-        updateZoomSettings { it.copy(intensity = intensity) }
-        applyCurrentLayoutEffect()
-    }
-
-    fun setZoomStrength(strength: ZoomStrength) {
-        updateZoomSettings { it.copy(strength = strength) }
-        val job = currentJob.value ?: return
-        if (job.settings.zoomSettings.mode == ZoomMode.AUTO) {
-            val targetId = _selectedZoomClipId.value
-            val (outW, outH) = SharpnessMeter.outputDimensions(job.settings.resolution, job.settings.aspect)
-            val updatedClips = job.clips.map { clip ->
-                if (targetId == null || clip.id == targetId) {
-                    val hasWords = clip.words.any { !it.outsideClip }
-                    val durationMs = (clip.endMs - clip.startMs).coerceAtLeast(1000L)
-                    val activeLayout = clip.layoutOverride ?: job.settings.layout
-                    val cap = SharpnessMeter.softZoomCapScale(activeLayout, job.sourceWidth, job.sourceHeight, outW, outH)
-                    val manualMoments = clip.zoomMoments.filter { !it.auto }
-                    val replannedAuto = when {
-                        hasWords -> AutoZoomPlanner.plan(clip.words, durationMs, job.settings.zoomSettings, softCapScale = cap)
-                        clip.zoomMoments.any { it.auto } -> AutoZoomPlanner.planFallbackMoments(
-                            clipDurationMs = durationMs,
-                            settings = job.settings.zoomSettings,
-                            softCapScale = cap,
-                            clipId = clip.id
-                        )
-                        else -> emptyList()
-                    }
-                    clip.copy(
-                        zoomMoments = ZoomMath.relinkMoments(manualMoments + replannedAuto),
-                        renderedSettingsHash = null
-                    )
-                } else {
-                    clip
-                }
-            }
-            jobRepository.updateJob(job.copy(clips = updatedClips))
+        val canvasLayout = when (rawLayout) {
+            is Layout.Canvas -> rawLayout.copy(followSpeaker = enabled)
+            is Layout.Fit -> Layout.Canvas(window = rawLayout.resolvedWindow(), background = rawLayout.background, followSpeaker = enabled)
+            is Layout.Fill -> Layout.Canvas(window = rawLayout.resolvedWindow(), background = Background.None, followSpeaker = enabled)
+            is Layout.Split -> Layout.Canvas(followSpeaker = enabled)
         }
-        applyCurrentLayoutEffect()
-    }
+        updateActiveLayout(canvasLayout)
 
-    fun setZoomOutput(output: ZoomOutputOption) {
-        updateZoomSettings { it.copy(output = output) }
-    }
-
-    fun ensureInitialZoomPlan() {
-        val job = currentJob.value ?: return
-        if (job.settings.zoomSettings.mode != ZoomMode.AUTO) return
-
-        val needsPlan = job.clips.any { it.zoomMoments.isEmpty() && it.words.any { w -> !w.outsideClip } }
-        if (!needsPlan) return
-
-        val (outW, outH) = SharpnessMeter.outputDimensions(job.settings.resolution, job.settings.aspect)
-        val updatedClips = job.clips.map { clip ->
-            if (clip.zoomMoments.isEmpty() && clip.words.any { !it.outsideClip }) {
-                val durationMs = clip.endMs - clip.startMs
-                val activeLayout = clip.layoutOverride ?: job.settings.layout
-                val cap = SharpnessMeter.softZoomCapScale(activeLayout, job.sourceWidth, job.sourceHeight, outW, outH)
-                val autoMoments = AutoZoomPlanner.plan(clip.words, durationMs, job.settings.zoomSettings, softCapScale = cap)
-                clip.copy(zoomMoments = autoMoments, renderedSettingsHash = null)
-            } else {
-                clip
-            }
-        }
-        jobRepository.updateJob(job.copy(clips = updatedClips))
-        applyCurrentLayoutEffect()
-    }
-
-    fun generateZoomPlan(clipId: String?) {
-        val isTranscriptRunning = _clipTranscriptionState.value is ClipTranscriptionState.Running ||
-            autoTranscriptionJob?.isActive == true
-        if (isTranscriptRunning) {
-            pendingZoomReplanClipId = clipId
-            _isWaitingForCaptionsReplan.value = true
+        if (!enabled || clip == null || job.sourceUri.isBlank()) {
+            _isDetectingSpeaker.value = false
+            _speakerTrackingNotice.value = null
             return
         }
-        _isWaitingForCaptionsReplan.value = false
-        pendingZoomReplanClipId = null
-        performZoomPlanNow(clipId)
-    }
 
-    private fun performZoomPlanNow(clipId: String?) {
-        val job = currentJob.value ?: return
-        val settings = job.settings.zoomSettings
-        val (outW, outH) = SharpnessMeter.outputDimensions(job.settings.resolution, job.settings.aspect)
-
-        val updatedClips = job.clips.map { clip ->
-            if (clipId == null || clip.id == clipId) {
-                pushUndoSnapshot(clip)
-                val manualMoments = clip.zoomMoments.filter { !it.auto }
-                val durationMs = clip.endMs - clip.startMs
-                val activeLayout = clip.layoutOverride ?: job.settings.layout
-                val cap = SharpnessMeter.softZoomCapScale(activeLayout, job.sourceWidth, job.sourceHeight, outW, outH)
-                val autoMoments = AutoZoomPlanner.plan(clip.words, durationMs, settings, softCapScale = cap)
-                val merged = ZoomMath.relinkMoments(manualMoments + autoMoments)
-                clip.copy(zoomMoments = merged, renderedSettingsHash = null)
-            } else {
-                clip
-            }
-        }
-        jobRepository.updateJob(job.copy(clips = updatedClips))
-        applyCurrentLayoutEffect()
-    }
-
-    fun generateEvenlySpacedZooms(clipId: String? = null) {
-        val job = currentJob.value ?: return
-        val settings = job.settings.zoomSettings.let {
-            if (it.mode == ZoomMode.OFF) it.copy(mode = ZoomMode.AUTO) else it
-        }
-        if (settings != job.settings.zoomSettings) {
-            jobRepository.updateJob(job.copy(settings = job.settings.copy(zoomSettings = settings)))
-        }
-        val latestJob = currentJob.value ?: job
-        val (outW, outH) = SharpnessMeter.outputDimensions(latestJob.settings.resolution, latestJob.settings.aspect)
-
-        var firstNewMomentId: String? = null
-        val updatedClips = latestJob.clips.map { clip ->
-            if (clipId == null || clip.id == clipId) {
-                pushUndoSnapshot(clip)
-                val manualMoments = clip.zoomMoments.filter { !it.auto }
-                val durationMs = (clip.endMs - clip.startMs).coerceAtLeast(1000L)
-                val activeLayout = clip.layoutOverride ?: latestJob.settings.layout
-                val cap = SharpnessMeter.softZoomCapScale(activeLayout, latestJob.sourceWidth, latestJob.sourceHeight, outW, outH)
-                val fallbackMoments = AutoZoomPlanner.planFallbackMoments(
-                    clipDurationMs = durationMs,
-                    settings = settings,
-                    softCapScale = cap,
-                    clipId = clip.id
-                )
-                val merged = ZoomMath.relinkMoments(manualMoments + fallbackMoments)
-                if (firstNewMomentId == null) {
-                    firstNewMomentId = merged.firstOrNull()?.id
-                }
-                clip.copy(zoomMoments = merged, renderedSettingsHash = null)
-            } else {
-                clip
-            }
-        }
-        jobRepository.updateJob(latestJob.copy(clips = updatedClips))
-        if (firstNewMomentId != null) {
-            _selectedZoomMomentId.value = firstNewMomentId
-        }
-        applyCurrentLayoutEffect()
-    }
-
-    fun toggleMomentEnabled(clipId: String, momentId: String) {
-        val job = currentJob.value ?: return
-        val updatedClips = job.clips.map { clip ->
-            if (clip.id == clipId) {
-                pushUndoSnapshot(clip)
-                val updatedMoments = clip.zoomMoments.map { moment ->
-                    if (moment.id == momentId) moment.copy(enabled = !moment.enabled) else moment
-                }
-                clip.copy(zoomMoments = ZoomMath.relinkMoments(updatedMoments), renderedSettingsHash = null)
-            } else clip
-        }
-        jobRepository.updateJob(job.copy(clips = updatedClips))
-        applyCurrentLayoutEffect()
-    }
-
-    fun updateMoment(clipId: String, updatedMoment: ZoomMoment) {
-        val job = currentJob.value ?: return
-        val updatedClips = job.clips.map { clip ->
-            if (clip.id == clipId) {
-                pushUndoSnapshot(clip)
-                val cap = effectiveZoomCapForClip(clip, job)
-                val cappedMoment = clampMomentToCap(updatedMoment, cap)
-                val updatedMoments = clip.zoomMoments.map { moment ->
-                    if (moment.id == cappedMoment.id) cappedMoment else moment
-                }
-                clip.copy(zoomMoments = ZoomMath.relinkMoments(updatedMoments), renderedSettingsHash = null)
-            } else clip
-        }
-        jobRepository.updateJob(job.copy(clips = updatedClips))
-        applyCurrentLayoutEffect()
-    }
-
-    fun replaceMomentType(clipId: String, momentId: String, newType: ZoomType) {
-        val job = currentJob.value ?: return
-        val clip = job.clips.find { it.id == clipId } ?: return
-        val target = clip.zoomMoments.find { it.id == momentId } ?: return
-        val cap = effectiveZoomCapForClip(clip, job)
-        val targetStrength = job.settings.zoomSettings.strength.targetScale
-
-        val (newFromScale, newToScale) = when (newType) {
-            ZoomType.SLOW_PUSH -> 1.0f to maxOf(1.12f, targetStrength * 0.92f).coerceIn(1.12f, cap)
-            ZoomType.ZOOM_IN -> 1.0f to maxOf(1.25f, targetStrength).coerceIn(1.12f, cap)
-            ZoomType.PUNCH -> 1.0f to maxOf(1.30f, targetStrength + 0.05f).coerceIn(1.12f, cap)
-            ZoomType.ZOOM_OUT -> maxOf(1.25f, targetStrength).coerceIn(1.12f, cap) to 1.0f
-            ZoomType.PULL_BACK -> maxOf(1.25f, targetStrength).coerceIn(1.12f, cap) to 1.0f
-        }
-        val returnToStart = when (newType) {
-            ZoomType.ZOOM_IN, ZoomType.PUNCH, ZoomType.SLOW_PUSH -> true
-            ZoomType.ZOOM_OUT, ZoomType.PULL_BACK -> false
-        }
-        val duration = when (newType) {
-            ZoomType.PUNCH -> 220L
-            ZoomType.ZOOM_IN -> 400L
-            ZoomType.SLOW_PUSH -> 3000L
-            ZoomType.ZOOM_OUT -> 1500L
-            ZoomType.PULL_BACK -> 1800L
-        }
-        val holdMs = when (newType) {
-            ZoomType.PUNCH -> 750L
-            ZoomType.ZOOM_IN -> 700L
-            ZoomType.SLOW_PUSH -> 900L
-            ZoomType.ZOOM_OUT -> 0L
-            ZoomType.PULL_BACK -> 0L
-        }
-
-        val updated = target.copy(
-            type = newType,
-            fromScale = newFromScale,
-            toScale = newToScale,
-            durationMs = duration,
-            holdMs = holdMs,
-            returnToStart = returnToStart,
-            auto = false
-        )
-        updateMoment(clipId, updated)
-    }
-
-    fun updateMomentScale(clipId: String, momentId: String, scale: Float) {
-        val job = currentJob.value ?: return
-        val clip = job.clips.find { it.id == clipId } ?: return
-        val target = clip.zoomMoments.find { it.id == momentId } ?: return
-        val cap = effectiveZoomCapForClip(clip, job).coerceIn(AutoZoomPlanner.MIN_VISIBLE_ZOOM_SCALE, 2.0f)
-        val clamped = scale.coerceIn(AutoZoomPlanner.MIN_VISIBLE_ZOOM_SCALE, cap)
-        val updated = if (target.type == ZoomType.ZOOM_OUT || target.type == ZoomType.PULL_BACK) {
-            target.copy(fromScale = clamped, toScale = 1.0f)
-        } else {
-            target.copy(toScale = clamped)
-        }
-        updateMoment(clipId, updated)
-    }
-
-    fun updateMomentDuration(clipId: String, momentId: String, durationMs: Long) {
-        val job = currentJob.value ?: return
-        val clip = job.clips.find { it.id == clipId } ?: return
-        val target = clip.zoomMoments.find { it.id == momentId } ?: return
-        updateMoment(clipId, target.copy(durationMs = durationMs.coerceIn(200L, 6000L)))
-    }
-
-    fun deleteMoment(clipId: String, momentId: String) {
-        val job = currentJob.value ?: return
-        val updatedClips = job.clips.map { clip ->
-            if (clip.id == clipId) {
-                pushUndoSnapshot(clip)
-                val remaining = clip.zoomMoments.filter { it.id != momentId }
-                clip.copy(zoomMoments = ZoomMath.relinkMoments(remaining), renderedSettingsHash = null)
-            } else clip
-        }
-        if (_selectedZoomMomentId.value == momentId) {
-            _selectedZoomMomentId.value = null
-            if (_isLoopingZoomMoment.value) {
-                clipPlayer.clearMomentLoopBounds()
-            }
-        }
-        jobRepository.updateJob(job.copy(clips = updatedClips))
-        applyCurrentLayoutEffect()
-    }
-
-    fun duplicateMoment(clipId: String, momentId: String) {
-        val job = currentJob.value ?: return
-        val clip = job.clips.find { it.id == clipId } ?: return
-        val targetMoment = clip.zoomMoments.find { it.id == momentId } ?: return
-
-        val cap = effectiveZoomCapForClip(clip, job)
-        pushUndoSnapshot(clip)
-        val newId = "zoom_${UUID.randomUUID().toString().take(6)}"
-        val duration = targetMoment.durationMs
-        val clipDur = clip.endMs - clip.startMs
-        val shiftedStart = (targetMoment.endMs + 200L).coerceAtMost((clipDur - duration).coerceAtLeast(0L))
-        val dup = clampMomentToCap(
-            targetMoment.copy(
-                id = newId,
-                startMs = shiftedStart,
-                auto = false
-            ),
-            cap
-        )
-
-        val updatedMoments = ZoomMath.relinkMoments(clip.zoomMoments + dup)
-        val updatedClips = job.clips.map {
-            if (it.id == clipId) it.copy(zoomMoments = updatedMoments, renderedSettingsHash = null) else it
-        }
-        jobRepository.updateJob(job.copy(clips = updatedClips))
-        _selectedZoomMomentId.value = newId
-        applyCurrentLayoutEffect()
-    }
-
-    fun addMomentAtPlayhead(clipId: String) {
-        val job = currentJob.value ?: return
-        val clip = job.clips.find { it.id == clipId } ?: job.clips.firstOrNull() ?: return
-        val playhead = clipPlayer.currentPositionMs.value
-        val clipDuration = clip.endMs - clip.startMs
-        val cap = effectiveZoomCapForClip(clip, job)
-        val targetScale = maxOf(1.25f, job.settings.zoomSettings.strength.targetScale).coerceIn(1.12f, cap)
-
-        pushUndoSnapshot(clip)
-        val relativeTimeMs = (playhead - clip.startMs).coerceIn(400L, (clipDuration - 800L).coerceAtLeast(400L))
-        val newId = "zoom_${UUID.randomUUID().toString().take(6)}"
-        val newMoment = ZoomMoment(
-            id = newId,
-            startMs = relativeTimeMs,
-            durationMs = 400L,
-            type = ZoomType.ZOOM_IN,
-            fromScale = 1.0f,
-            toScale = targetScale,
-            holdMs = 750L,
-            returnToStart = true,
-            focusX = 0.5f,
-            focusY = 0.5f,
-            auto = false,
-            enabled = true
-        )
-
-        val updatedMoments = ZoomMath.relinkMoments(clip.zoomMoments + newMoment)
-        val updatedClips = job.clips.map {
-            if (it.id == clip.id) it.copy(zoomMoments = updatedMoments, renderedSettingsHash = null) else it
-        }
-        jobRepository.updateJob(job.copy(clips = updatedClips))
-        _selectedZoomMomentId.value = newId
-        applyCurrentLayoutEffect()
-    }
-
-    fun saveZoomTestFrame(timeMs: Long) {
+        _isDetectingSpeaker.value = true
+        _speakerTrackingNotice.value = null
         viewModelScope.launch {
-            val job = currentJob.value ?: return@launch
-            val clipId = _selectedZoomClipId.value ?: job.activeClipId
-            val clip = job.clips.find { it.id == clipId } ?: job.clips.firstOrNull() ?: return@launch
-            val uri = ZoomTestFrameSaver.saveZoomTestFrame(
-                context = getApplication(),
-                moments = clip.zoomMoments,
-                timeMs = timeMs
-            )
-            _paritySavedMessage.value = if (uri != null) "Zoom test frame saved to Pictures/Clip Farm" else "Failed to save test frame"
+            try {
+                val outDims = SharpnessMeter.outputDimensions(job.settings.resolution, job.settings.aspect)
+                val tracked = SpeakerTracker.trackClip(
+                    context = getApplication(),
+                    sourceUriString = job.sourceUri,
+                    clipStartMs = clip.startMs,
+                    clipEndMs = clip.endMs,
+                    baseWindow = canvasLayout.window,
+                    srcW = job.sourceWidth,
+                    srcH = job.sourceHeight,
+                    dstW = outDims.first,
+                    dstH = outDims.second,
+                    preferredTrackingId = clip.selectedSpeakerId,
+                    anchorX = clip.selectedSpeakerAnchorX,
+                    anchorY = clip.selectedSpeakerAnchorY,
+                    existingCache = clip.speakerTrackCache
+                )
+                val latestJob = currentJob.value ?: return@launch
+                val updatedClips = latestJob.clips.map { c ->
+                    if (c.id == clip.id) {
+                        c.copy(
+                            speakerTrackCache = tracked.cache,
+                            selectedSpeakerId = tracked.cache.chosenTrackingId ?: c.selectedSpeakerId
+                        )
+                    } else c
+                }
+                jobRepository.updateJob(latestJob.copy(clips = updatedClips))
+                _speakerTrackingNotice.value = tracked.fallbackMessage
+                updateActiveLayout(canvasLayout.copy(window = tracked.centeredWindow, followSpeaker = true))
+                if (tracked.cache.hasFaces) {
+                    _paritySavedMessage.value = "Following speaker"
+                } else {
+                    _paritySavedMessage.value = tracked.fallbackMessage ?: "No faces detected; centered crop"
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                val errMsg = "Speaker detection failed: ${t.localizedMessage ?: t.javaClass.simpleName}"
+                AppErrorReporter.report("MainViewModel.setFollowSpeaker", t, errMsg, AppErrorSeverity.WARNING, showBanner = true)
+                _speakerTrackingNotice.value = errMsg
+                _paritySavedMessage.value = errMsg
+            } finally {
+                _isDetectingSpeaker.value = false
+            }
         }
+    }
+
+    fun selectSpeakerFace(face: DetectedFaceBox) {
+        val job = currentJob.value ?: return
+        val targetClipId = _selectedLayoutClipId.value
+            ?.takeIf { id -> job.clips.any { it.id == id } }
+            ?: job.activeClipId.ifBlank { job.clips.firstOrNull()?.id.orEmpty() }
+        val clip = job.clips.find { it.id == targetClipId } ?: job.clips.firstOrNull() ?: return
+        val rawLayout = if (job.layoutApplyToAllClips) {
+            job.settings.layout
+        } else {
+            clip.layoutOverride ?: job.settings.layout
+        }
+        val canvasLayout = when (rawLayout) {
+            is Layout.Canvas -> rawLayout.copy(followSpeaker = true)
+            is Layout.Fit -> Layout.Canvas(window = rawLayout.resolvedWindow(), background = rawLayout.background, followSpeaker = true)
+            is Layout.Fill -> Layout.Canvas(window = rawLayout.resolvedWindow(), background = Background.None, followSpeaker = true)
+            is Layout.Split -> Layout.Canvas(followSpeaker = true)
+        }
+
+        val existingCache = clip.speakerTrackCache
+        if (existingCache != null && existingCache.sampledFrames.isNotEmpty()) {
+            val outDims = SharpnessMeter.outputDimensions(job.settings.resolution, job.settings.aspect)
+            val path = SpeakerTracker.buildSmoothedCropPath(
+                sampledFrames = existingCache.sampledFrames,
+                baseWindow = canvasLayout.window,
+                srcW = job.sourceWidth,
+                srcH = job.sourceHeight,
+                dstW = outDims.first,
+                dstH = outDims.second,
+                preferredTrackingId = face.trackingId,
+                anchorX = face.centerX,
+                anchorY = face.centerY
+            )
+            val updatedCache = existingCache.copy(
+                keyframes = path.keyframes,
+                chosenTrackingId = face.trackingId ?: path.chosenTrackingId,
+                anchorX = face.centerX,
+                anchorY = face.centerY,
+                hasFaces = path.hasFaces,
+                fallbackMessage = path.fallbackMessage
+            )
+            val updatedLayout = canvasLayout.copy(window = path.centeredWindow, followSpeaker = true)
+            val updatedClips = job.clips.map { c ->
+                when {
+                    c.id == clip.id -> c.copy(
+                        speakerTrackCache = updatedCache,
+                        selectedSpeakerId = face.trackingId,
+                        selectedSpeakerAnchorX = face.centerX,
+                        selectedSpeakerAnchorY = face.centerY,
+                        layoutOverride = if (job.layoutApplyToAllClips) null else updatedLayout
+                    )
+                    job.layoutApplyToAllClips -> c.copy(layoutOverride = null)
+                    else -> c
+                }
+            }
+            val updatedSettings = if (job.layoutApplyToAllClips) {
+                job.settings.copy(layout = updatedLayout)
+            } else {
+                job.settings
+            }
+            jobRepository.updateJob(job.copy(settings = updatedSettings, clips = updatedClips))
+            _speakerTrackingNotice.value = path.fallbackMessage
+            _paritySavedMessage.value = "Following selected speaker"
+        } else {
+            val updatedClips = job.clips.map { c ->
+                if (c.id == clip.id) {
+                    c.copy(
+                        selectedSpeakerId = face.trackingId,
+                        selectedSpeakerAnchorX = face.centerX,
+                        selectedSpeakerAnchorY = face.centerY
+                    )
+                } else c
+            }
+            jobRepository.updateJob(job.copy(clips = updatedClips))
+            setFollowSpeaker(true)
+        }
+    }
+
+    fun setCaptionFontWeight(weight: Int?) {
+        updateStudioOverrides { it.copy(fontWeight = weight) }
     }
 
     private fun whisProviderReleaseCheck() {
@@ -2621,371 +3130,73 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // -------------------------------------------------------------------------
-    // CAPTION STUDIO & PREPARATION FLOW
+    // CAPTION STYLE OVERRIDES & SINGLE-PASS EXPORT
     // -------------------------------------------------------------------------
-
-    fun cancelPreparation() {
-        preparationJob?.cancel()
-        preparationJob = null
-        _isPreparingQueue.value = false
-        _prepProgressFraction.value = 0f
-        _prepStatusMessage.value = null
-        _preparationState.value = PreparationState.Idle
-    }
-
-    fun dismissPreparationError() {
-        _preparationState.value = PreparationState.Idle
-        _prepStatusMessage.value = null
-    }
-
-    fun retryPreparation() {
-        prepareClipsAndOpenStudio()
-    }
-
-    fun prepareClipsAndOpenStudio() {
-        cancelActiveTranscription(clearError = false)
-        val job = currentJob.value ?: return
-        if (job.clips.isEmpty()) return
-        clipPlayer.pause()
-
-        preparationJob?.cancel()
-        preparationJob = viewModelScope.launch {
-            _isPreparingQueue.value = true
-            _prepProgressFraction.value = 0f
-            _prepStatusMessage.value = "Starting clip preparation..."
-            _preparationState.value = PreparationState.Running(0f, "Starting clip preparation...")
-
-            var failedWithError = false
-            try {
-                val total = job.clips.size
-                val updatedClips = job.clips.toMutableList()
-
-                for (i in updatedClips.indices) {
-                    kotlin.coroutines.coroutineContext.ensureActive()
-                    val clip = updatedClips[i]
-                    val clipIndex = i + 1
-                    val msg = "Preparing $clipIndex of $total: ${clip.title}"
-                    _prepStatusMessage.value = msg
-                    _prepProgressFraction.value = (i.toFloat() / total.toFloat())
-                    _preparationState.value = PreparationState.Running(_prepProgressFraction.value, msg)
-
-                    var prepared = clip
-
-                    // 1. Transcribe with ±3 s padding only when words are missing or stale (skip up-to-date hashes)
-                    val expectedSourceHash = JobDependencyMap.computeSourceHash(job.sourceUri, prepared)
-                    val expectedTranscriptHash = JobDependencyMap.computeTranscriptHash(job.sourceUri, prepared, job.settings)
-                    val needsSpeech = job.settings.captionSettings.enabled || job.settings.zoomSettings.mode == ZoomMode.AUTO
-                    val transcriptUpToDate = prepared.transcriptHash == expectedTranscriptHash && prepared.sourceHash == expectedSourceHash
-
-                    if (needsSpeech && !transcriptUpToDate) {
-                        val transcribeMsg = "Transcribing ($clipIndex of $total): ${clip.title}"
-                        _prepStatusMessage.value = transcribeMsg
-                        _preparationState.value = PreparationState.Running(_prepProgressFraction.value, transcribeMsg)
-                        try {
-                            val paddedStart = (prepared.startMs - SentenceSnapper.PADDING_MS).coerceAtLeast(0L)
-                            val rawPaddedEnd = prepared.endMs + SentenceSnapper.PADDING_MS
-                            val paddedEnd = if (job.sourceDurationMs > 0L) rawPaddedEnd.coerceAtMost(job.sourceDurationMs) else rawPaddedEnd
-
-                            val rawWords = transcribeClipRange(
-                                job = job,
-                                paddedStart = paddedStart,
-                                paddedEnd = paddedEnd,
-                                onProgress = { p ->
-                                    val currentClipBase = i.toFloat() / total.toFloat()
-                                    val clipSlice = (1f / total.toFloat()) * 0.7f
-                                    val frac = currentClipBase + (p * clipSlice)
-                                    _prepProgressFraction.value = frac
-                                    _preparationState.value = PreparationState.Running(frac, transcribeMsg)
-                                }
-                            )
-                            val tagged = SentenceSnapper.tagWordsForClipBounds(
-                                wordsRelativeToPaddedStart = rawWords,
-                                paddedStartMs = paddedStart,
-                                clipStartMs = prepared.startMs,
-                                clipEndMs = prepared.endMs
-                            )
-                            prepared = prepared.copy(
-                                words = tagged,
-                                sourceHash = expectedSourceHash,
-                                transcriptHash = expectedTranscriptHash
-                            )
-                        } catch (ce: kotlinx.coroutines.CancellationException) {
-                            throw ce
-                        } catch (e: Exception) {
-                            val errMsg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "Transcription failed"
-                            AppErrorReporter.report("MainViewModel", e, errMsg)
-                            _transcriptionStatusMessage.value = "Transcription error: $errMsg"
-                            _prepStatusMessage.value = errMsg
-                            _preparationState.value = PreparationState.Error(
-                                message = errMsg,
-                                attemptedMode = job.settings.captionSettings.mode
-                            )
-                            failedWithError = true
-                            return@launch
-                        }
-                    } else if (transcriptUpToDate) {
-                        prepared = prepared.copy(
-                            sourceHash = expectedSourceHash,
-                            transcriptHash = expectedTranscriptHash
-                        )
-                    }
-
-                    kotlin.coroutines.coroutineContext.ensureActive()
-
-                    // 2. Plan zoom moments if auto zoom is on
-                    if (job.settings.zoomSettings.mode == ZoomMode.AUTO && prepared.zoomMoments.isEmpty()) {
-                        val zoomMsg = "Planning zoom ($clipIndex of $total): ${clip.title}"
-                        _prepStatusMessage.value = zoomMsg
-                        _preparationState.value = PreparationState.Running(_prepProgressFraction.value, zoomMsg)
-                        val durationMs = prepared.endMs - prepared.startMs
-                        val (outW, outH) = SharpnessMeter.outputDimensions(job.settings.resolution, job.settings.aspect)
-                        val activeLayout = prepared.layoutOverride ?: job.settings.layout
-                        val cap = SharpnessMeter.softZoomCapScale(activeLayout, job.sourceWidth, job.sourceHeight, outW, outH)
-                        val autoMoments = AutoZoomPlanner.plan(prepared.words, durationMs, job.settings.zoomSettings, softCapScale = cap)
-                        prepared = prepared.copy(zoomMoments = autoMoments)
-                    }
-
-                    // 2b. Plan text cards if enabled
-                    if (job.settings.zoomSettings.textCardsEnabled && prepared.textCards.isEmpty()) {
-                        val autoCards = TextCardPlanner.plan(prepared, job.settings.zoomSettings.textCardsPace)
-                        prepared = prepared.copy(textCards = autoCards)
-                    }
-
-                    // 2c. Suggest Hook Title from transcript if blank
-                    if (prepared.hookTitle.text.isBlank()) {
-                        val suggestedHook = HookTitleSuggester.suggest(prepared.words)
-                        if (suggestedHook.isNotBlank()) {
-                            prepared = prepared.copy(hookTitle = prepared.hookTitle.copy(text = suggestedHook))
-                        }
-                    }
-
-                    // 3. Build thumbnails
-                    try {
-                        val midMs = prepared.startMs + (prepared.endMs - prepared.startMs) / 2
-                        thumbnailRepository.getFrameAt(job.sourceUri, midMs)
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (e: Exception) {
-                        AppErrorReporter.report(
-                            source = "MainViewModel",
-                            throwable = e,
-                            userMessage = "Could not load preparation thumbnail: ${e.localizedMessage}",
-                            severity = AppErrorSeverity.WARNING,
-                            showBanner = false
-                        )
-                    }
-
-                    updatedClips[i] = prepared
-                    val doneFrac = ((i + 1).toFloat() / total.toFloat())
-                    _prepProgressFraction.value = doneFrac
-                    _preparationState.value = PreparationState.Running(doneFrac, msg)
-                }
-
-                kotlin.coroutines.coroutineContext.ensureActive()
-
-                val firstId = updatedClips.firstOrNull()?.id ?: ""
-                val updatedJob = job.copy(
-                    clips = updatedClips,
-                    activeClipId = firstId,
-                    inStudioStage = true,
-                    inReviewStage = false
-                )
-                jobRepository.updateJob(updatedJob)
-                jobRepository.saveImmediately(updatedJob)
-                _preparationState.value = PreparationState.Idle
-
-                // Select first clip in player
-                if (updatedClips.isNotEmpty()) {
-                    val firstClip = updatedClips.first()
-                    clipPlayer.setClipBounds(firstClip.startMs, firstClip.endMs, loop = true)
-                    clipPlayer.seekTo(firstClip.startMs)
-                    val effAudio = firstClip.audioOverride ?: updatedJob.settings.audioSettings
-                    clipPlayer.setAudioPreview(effAudio.volumePct, effAudio.muted)
-                    applyCurrentLayoutEffect()
-                }
-            } catch (ce: kotlinx.coroutines.CancellationException) {
-                _preparationState.value = PreparationState.Idle
-                throw ce
-            } finally {
-                _isPreparingQueue.value = false
-                if (!failedWithError) {
-                    _prepStatusMessage.value = null
-                }
-                preparationJob = null
-            }
-        }
-    }
-
-    fun openStudio() {
-        val job = currentJob.value ?: return
-        clipPlayer.pause()
-        val updated = job.copy(inStudioStage = true, inReviewStage = false)
-        jobRepository.updateJob(updated)
-        viewModelScope.launch { jobRepository.saveImmediately(updated) }
-    }
-
-    fun returnToStudio(clipId: String? = null) {
-        val job = currentJob.value ?: return
-        clipPlayer.pause()
-        val targetClipId = clipId ?: job.activeClipId
-        val clip = job.clips.find { it.id == targetClipId } ?: job.clips.firstOrNull()
-        if (clip != null) {
-            clipPlayer.setClipBounds(clip.startMs, clip.endMs, loop = true)
-            clipPlayer.seekTo(clip.startMs)
-            val effAudio = clip.audioOverride ?: job.settings.audioSettings
-            clipPlayer.setAudioPreview(effAudio.volumePct, effAudio.muted)
-        }
-        val updated = job.copy(
-            activeClipId = clip?.id ?: job.activeClipId,
-            inStudioStage = true,
-            inReviewStage = false,
-            reviewOpenFixEditor = false
-        )
-        jobRepository.updateJob(updated)
-        viewModelScope.launch { jobRepository.saveImmediately(updated) }
-        applyCurrentLayoutEffect()
-    }
-
-    fun closeStudio() {
-        val job = currentJob.value ?: return
-        clipPlayer.pause()
-        syncActiveQueuedJobFromCurrent(job)
-        val updated = job.copy(inStudioStage = false)
-        jobRepository.updateJob(updated)
-        viewModelScope.launch { jobRepository.saveImmediately(updated) }
-        activeQueuedJobContextId?.let { ctxId ->
-            activeQueuedJobContextId = null
-            _selectedQueueJobId.value = ctxId
-        }
-    }
 
     fun toggleStudioApplyToAll(enabled: Boolean) {
         val job = currentJob.value ?: return
-        val updated = job.copy(studioApplyToAllClips = enabled)
+        val activeClip = job.clips.find { it.id == job.activeClipId } ?: job.clips.firstOrNull()
+        val effective = activeClip?.captionStyleOverrides ?: job.captionStyleOverrides ?: job.settings.captionStyleOverrides
+        val updated = if (enabled) {
+            job.copy(
+                studioApplyToAllClips = true,
+                captionStyleOverrides = effective,
+                settings = job.settings.copy(captionStyleOverrides = effective),
+                clips = job.clips.map { it.copy(captionStyleOverrides = null) }
+            )
+        } else {
+            val targetId = activeClip?.id
+            job.copy(
+                studioApplyToAllClips = false,
+                clips = job.clips.map { clip ->
+                    if (clip.id == targetId) clip.copy(captionStyleOverrides = clip.captionStyleOverrides ?: effective) else clip
+                }
+            )
+        }
         jobRepository.updateJob(updated)
         viewModelScope.launch { jobRepository.saveImmediately(updated) }
     }
 
     fun updateStudioOverrides(transform: (CaptionStyleOverrides) -> CaptionStyleOverrides) {
         val job = currentJob.value ?: return
-        val currentOverrides = job.captionStyleOverrides ?: CaptionStyleOverrides()
+        val activeClip = job.clips.find { it.id == job.activeClipId } ?: job.clips.firstOrNull()
+        val currentOverrides = if (job.studioApplyToAllClips) {
+            job.captionStyleOverrides ?: job.settings.captionStyleOverrides
+        } else {
+            activeClip?.captionStyleOverrides ?: job.captionStyleOverrides ?: job.settings.captionStyleOverrides
+        }
         val newOverrides = transform(currentOverrides)
 
-        val updatedJob = if (job.studioApplyToAllClips) {
-            job.copy(captionStyleOverrides = newOverrides)
+        val updatedJob = if (job.studioApplyToAllClips || activeClip == null) {
+            job.copy(
+                captionStyleOverrides = newOverrides,
+                settings = job.settings.copy(captionStyleOverrides = newOverrides),
+                clips = job.clips.map { if (it.captionStyleOverrides != null) it.copy(captionStyleOverrides = null) else it }
+            )
         } else {
-            val pos = clipPlayer.currentPositionMs.value
-            val activeClip = job.clips.find { pos in it.startMs..it.endMs } ?: job.clips.firstOrNull()
-            if (activeClip != null) {
-                val updatedClips = job.clips.map {
-                    if (it.id == activeClip.id) it.copy(captionStyleOverrides = newOverrides) else it
-                }
-                job.copy(clips = updatedClips)
-            } else {
-                job.copy(captionStyleOverrides = newOverrides)
+            val updatedClips = job.clips.map {
+                if (it.id == activeClip.id) it.copy(captionStyleOverrides = newOverrides) else it
             }
+            job.copy(clips = updatedClips)
         }
         jobRepository.updateJob(updatedJob)
     }
 
     fun resetStudioToTemplate() {
         val job = currentJob.value ?: return
-        val updatedJob = if (job.studioApplyToAllClips) {
-            job.copy(captionStyleOverrides = null)
+        val activeClip = job.clips.find { it.id == job.activeClipId } ?: job.clips.firstOrNull()
+        val updatedJob = if (job.studioApplyToAllClips || activeClip == null) {
+            job.copy(
+                captionStyleOverrides = null,
+                settings = job.settings.copy(captionStyleOverrides = CaptionStyleOverrides())
+            )
         } else {
-            val pos = clipPlayer.currentPositionMs.value
-            val activeClip = job.clips.find { pos in it.startMs..it.endMs } ?: job.clips.firstOrNull()
-            if (activeClip != null) {
-                val updatedClips = job.clips.map {
-                    if (it.id == activeClip.id) it.copy(captionStyleOverrides = null) else it
-                }
-                job.copy(clips = updatedClips)
-            } else {
-                job.copy(captionStyleOverrides = null)
+            val updatedClips = job.clips.map {
+                if (it.id == activeClip.id) it.copy(captionStyleOverrides = null) else it
             }
+            job.copy(clips = updatedClips)
         }
         jobRepository.updateJob(updatedJob)
-    }
-
-    fun saveUserTemplate(name: String) {
-        val job = currentJob.value ?: return
-        val overrides = job.captionStyleOverrides ?: CaptionStyleOverrides()
-        val templateId = job.settings.captionSettings.templateId
-        val userTemplate = UserSavedTemplate(
-            id = UUID.randomUUID().toString(),
-            name = name,
-            baseTemplateId = templateId,
-            overrides = overrides
-        )
-        val list = job.userSavedTemplates + userTemplate
-        val updated = job.copy(userSavedTemplates = list)
-        jobRepository.updateJob(updated)
-        viewModelScope.launch { jobRepository.saveImmediately(updated) }
-    }
-
-    fun deleteUserTemplate(templateId: String) {
-        val job = currentJob.value ?: return
-        val list = job.userSavedTemplates.filter { it.id != templateId }
-        val updated = job.copy(userSavedTemplates = list)
-        jobRepository.updateJob(updated)
-        viewModelScope.launch { jobRepository.saveImmediately(updated) }
-    }
-
-    fun exportFromStudio() {
-        val job = currentJob.value ?: return
-        if (job.clips.isEmpty()) return
-        clipPlayer.pause()
-
-        studioExportObserverJob?.cancel()
-        exportManager.resetExportState()
-        _isStudioExporting.value = true
-        _studioExportProgress.value = 0
-
-        studioExportObserverJob = viewModelScope.launch {
-            var sawProgress = false
-            exportManager.exportState.collect { state ->
-                when (state) {
-                    is ExportState.Progress -> {
-                        sawProgress = true
-                        _isStudioExporting.value = true
-                        _studioExportProgress.value = state.totalProgressPercent
-                    }
-                    is ExportState.Completed -> {
-                        _isStudioExporting.value = false
-                        _studioExportProgress.value = 100
-                        val latestJob = jobRepository.currentJob.value ?: job
-                        val updated = latestJob.copy(
-                            inStudioStage = false,
-                            inReviewStage = true,
-                            reviewActiveClipId = latestJob.clips.firstOrNull()?.id,
-                            reviewOpenFixEditor = false
-                        )
-                        jobRepository.updateJob(updated)
-                        jobRepository.saveImmediately(updated)
-                        syncRenderedOutputsBackToQueuedJob(updated)
-                        studioExportObserverJob?.cancel()
-                    }
-                    is ExportState.Cancelled, is ExportState.Error -> {
-                        _isStudioExporting.value = false
-                        studioExportObserverJob?.cancel()
-                    }
-                    is ExportState.Idle -> {
-                        if (sawProgress) {
-                            _isStudioExporting.value = false
-                        }
-                    }
-                }
-            }
-        }
-
-        viewModelScope.launch {
-            exportManager.startExport(
-                sourceUriString = job.sourceUri,
-                sourceName = job.sourceName,
-                clips = job.clips,
-                settings = job.settings
-            )
-        }
     }
 
     fun startExport() {
@@ -3003,6 +3214,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun syncExportResultsIntoCurrentJob(results: List<com.example.export.ExportResult>) {
+        val job = currentJob.value ?: return
+        if (results.isEmpty()) return
+        val byClipId = results.associateBy { it.clipId }
+        val updatedClips = job.clips.map { clip ->
+            val res = byClipId[clip.id] ?: return@map clip
+            if (res.isSuccess) {
+                JobDependencyMap.stampAllCompletedHashes(
+                    clip = clip.copy(
+                        status = ClipStatus.DONE,
+                        failureReason = null,
+                        outputs = res.outputs,
+                        renderedSettingsHash = res.renderedSettingsHash
+                    ),
+                    sourceUri = job.sourceUri,
+                    settings = job.settings
+                )
+            } else {
+                clip.copy(
+                    status = ClipStatus.FAILED,
+                    failureReason = res.errorMessage ?: "Export failed"
+                )
+            }
+        }
+        val updated = job.copy(clips = updatedClips)
+        jobRepository.updateJob(updated)
+        viewModelScope.launch { jobRepository.saveImmediately(updated) }
+    }
+
     fun cancelExport() {
         exportManager.cancelExport()
         whisProviderReleaseCheck()
@@ -3012,638 +3252,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         exportManager.resetExportState()
     }
 
-    fun exportActiveClipTrim() {
-        val job = currentJob.value ?: run {
-            _trimExportState.value = TrimExportState.Error("No video loaded.")
-            return
-        }
-        val activeClip = job.clips.find { it.id == job.activeClipId }
-            ?: job.clips.firstOrNull()
-            ?: run {
-                _trimExportState.value = TrimExportState.Error("No clip selected to trim.")
-                return
-            }
-
-        clipPlayer.pause()
-
-        val playerDuration = clipPlayer.durationMs.value
-        val totalDuration = if (playerDuration > 0L) playerDuration else job.sourceDurationMs
-        val (clampedStart, clampedEnd) = TrimmedClipExporter.clampTrimRange(
-            startMs = activeClip.startMs,
-            endMs = activeClip.endMs,
-            durationMs = totalDuration
-        )
-
-        trimExportJob?.cancel()
-        _trimExportState.value = TrimExportState.Exporting(
-            progressPercent = 0,
-            startMs = clampedStart,
-            endMs = clampedEnd
-        )
-
-        trimExportJob = viewModelScope.launch {
-            try {
-                val result = trimmedClipExporter.exportTrimmedSegment(
-                    sourceUriString = job.sourceUri,
-                    sourceName = job.sourceName,
-                    clipTitle = activeClip.title,
-                    startMs = clampedStart,
-                    endMs = clampedEnd,
-                    durationMs = totalDuration,
-                    onProgress = { pct ->
-                        _trimExportState.value = TrimExportState.Exporting(
-                            progressPercent = pct,
-                            startMs = clampedStart,
-                            endMs = clampedEnd
-                        )
-                    }
-                )
-                _trimExportState.value = result
-                if (result is TrimExportState.Success) {
-                    val latestJob = jobRepository.currentJob.value
-                    if (latestJob != null) {
-                        val updatedClips = latestJob.clips.map { clip ->
-                            if (clip.id == activeClip.id) {
-                                val newOutput = RenderedOutput(
-                                    label = "Trimmed",
-                                    uriString = result.outputUriString,
-                                    createdAt = System.currentTimeMillis()
-                                )
-                                clip.copy(
-                                    outputs = clip.outputs.filterNot { it.label == "Trimmed" } + newOutput
-                                )
-                            } else {
-                                clip
-                            }
-                        }
-                        val updatedJob = latestJob.copy(clips = updatedClips)
-                        jobRepository.updateJob(updatedJob)
-                        jobRepository.saveImmediately(updatedJob)
-                    }
-                }
-            } catch (ce: kotlinx.coroutines.CancellationException) {
-                _trimExportState.value = TrimExportState.Idle
-                throw ce
-            }
-        }
-    }
-
-    fun cancelTrimExport() {
-        trimExportJob?.cancel()
-        trimExportJob = null
-        _trimExportState.value = TrimExportState.Idle
-    }
-
-    fun dismissTrimExportStatus() {
-        if (_trimExportState.value !is TrimExportState.Exporting) {
-            _trimExportState.value = TrimExportState.Idle
-        }
-    }
-
     // -------------------------------------------------------------------------
-    // REVIEW STAGE NAVIGATION & ACTIONS
-    // -------------------------------------------------------------------------
-
-    fun openReviewGrid() {
-        val job = currentJob.value ?: return
-        jobRepository.updateJob(job.copy(inReviewStage = true, reviewActiveClipId = null, reviewOpenFixEditor = false))
-    }
-
-    fun openReviewPlayer(clipId: String) {
-        val job = currentJob.value ?: return
-        _reviewPlayerActiveOutputIndex.value = 0
-        jobRepository.updateJob(job.copy(inReviewStage = true, reviewActiveClipId = clipId, reviewOpenFixEditor = false))
-    }
-
-    fun closeReviewPlayer() {
-        val job = currentJob.value ?: return
-        jobRepository.updateJob(job.copy(inReviewStage = true, reviewActiveClipId = null, reviewOpenFixEditor = false))
-    }
-
-    fun openFixEditor(clipId: String, initialTab: Int = 0) {
-        val job = currentJob.value ?: return
-        val clip = job.clips.find { it.id == clipId } ?: return
-
-        _fixEditorInitialTab.value = initialTab
-        _selectedLayoutClipId.value = clipId
-        _selectedZoomClipId.value = clipId
-        _selectedWordIndices.value = emptySet()
-
-        // Initialize undo stack if empty
-        val stack = undoStacks.getOrPut(clipId) { ArrayDeque() }
-        if (stack.isEmpty()) {
-            stack.addLast(clip)
-        }
-        updateUndoRedoState(clipId)
-
-        // Set bounds in player for live preview
-        clipPlayer.setClipBounds(clip.startMs, clip.endMs)
-        clipPlayer.seekTo(clip.startMs)
-
-        jobRepository.updateJob(job.copy(inReviewStage = true, reviewActiveClipId = clipId, reviewOpenFixEditor = true))
-        applyCurrentLayoutEffect(overrideZoomEnabled = true)
-    }
-
-    fun closeFixEditor() {
-        val job = currentJob.value ?: return
-        jobRepository.updateJob(job.copy(inReviewStage = true, reviewOpenFixEditor = false))
-    }
-
-    fun backToWizardSettings() {
-        val job = currentJob.value ?: return
-        clipPlayer.pause()
-        syncActiveQueuedJobFromCurrent(job)
-        jobRepository.updateJob(job.copy(inReviewStage = false, reviewOpenFixEditor = false))
-        activeQueuedJobContextId?.let { ctxId ->
-            activeQueuedJobContextId = null
-            _selectedQueueJobId.value = ctxId
-        }
-    }
-
-    fun setReviewPlayerOutputIndex(index: Int) {
-        _reviewPlayerActiveOutputIndex.value = index
-    }
-
-    fun retryFailedClip(clipId: String) {
-        val job = currentJob.value ?: return
-        val targetClip = job.clips.find { it.id == clipId } ?: return
-        viewModelScope.launch {
-            exportManager.startExport(
-                sourceUriString = job.sourceUri,
-                sourceName = job.sourceName,
-                clips = listOf(targetClip.copy(status = ClipStatus.DRAFT, failureReason = null)),
-                settings = job.settings
-            )
-        }
-    }
-
-    fun reRenderOutdatedClips() {
-        val job = currentJob.value ?: return
-        val outdated = job.clips.filter { !it.isUpToDate(job.settings) }
-        if (outdated.isEmpty()) return
-
-        viewModelScope.launch {
-            exportManager.startExport(
-                sourceUriString = job.sourceUri,
-                sourceName = job.sourceName,
-                clips = outdated.map { it.copy(status = ClipStatus.DRAFT) },
-                settings = job.settings
-            )
-        }
-    }
-
-    fun updateSingleClipVideo(clipId: String) {
-        val job = currentJob.value ?: return
-        val clip = job.clips.find { it.id == clipId } ?: return
-
-        _isUpdatingSingleClip.value = true
-        exportManager.updateSingleClip(
-            sourceUriString = job.sourceUri,
-            sourceName = job.sourceName,
-            clip = clip,
-            settings = job.settings
-        )
-        viewModelScope.launch {
-            kotlinx.coroutines.delay(1000)
-            _isUpdatingSingleClip.value = false
-        }
-    }
-
-    fun discardClipChanges(clipId: String) {
-        val job = currentJob.value ?: return
-        val clip = job.clips.find { it.id == clipId } ?: return
-        val snapshotJson = clip.lastRenderedSnapshotJson ?: return
-
-        try {
-            val restoredClip = Json.decodeFromString<Clip>(snapshotJson)
-            val updated = job.clips.map { if (it.id == clipId) restoredClip else it }
-            jobRepository.updateJob(job.copy(clips = updated))
-            _paritySavedMessage.value = "Restored last rendered settings"
-        } catch (e: Exception) {
-            AppErrorReporter.report("MainViewModel", e, "Could not restore clip snapshot: ${e.localizedMessage}")
-            _paritySavedMessage.value = "Could not restore settings"
-        }
-    }
-
-    // -------------------------------------------------------------------------
-    // UNDO / REDO FOR FIX EDITOR
-    // -------------------------------------------------------------------------
-
-    private fun updateUndoRedoState(clipId: String) {
-        val uStack = undoStacks[clipId]
-        val rStack = redoStacks[clipId]
-        _canUndo.value = (uStack?.size ?: 0) > 1
-        _canRedo.value = (rStack?.isNotEmpty() == true)
-    }
-
-    fun pushUndoSnapshot(clip: Clip) {
-        val uStack = undoStacks.getOrPut(clip.id) { ArrayDeque() }
-        uStack.addLast(clip)
-        if (uStack.size > 50) {
-            uStack.removeFirst()
-        }
-        redoStacks[clip.id]?.clear()
-        updateUndoRedoState(clip.id)
-    }
-
-    fun undo(clipId: String) {
-        val job = currentJob.value ?: return
-        val uStack = undoStacks[clipId] ?: return
-        if (uStack.size <= 1) return
-
-        val current = uStack.removeLast()
-        val rStack = redoStacks.getOrPut(clipId) { ArrayDeque() }
-        rStack.addLast(current)
-
-        val previous = uStack.last()
-        val updated = job.clips.map { if (it.id == clipId) previous else it }
-        jobRepository.updateJob(job.copy(clips = updated))
-        updateUndoRedoState(clipId)
-    }
-
-    fun redo(clipId: String) {
-        val job = currentJob.value ?: return
-        val rStack = redoStacks[clipId] ?: return
-        if (rStack.isEmpty()) return
-
-        val next = rStack.removeLast()
-        val uStack = undoStacks.getOrPut(clipId) { ArrayDeque() }
-        uStack.addLast(next)
-
-        val updated = job.clips.map { if (it.id == clipId) next else it }
-        jobRepository.updateJob(job.copy(clips = updated))
-        updateUndoRedoState(clipId)
-    }
-
-    // -------------------------------------------------------------------------
-    // WORDS SELECTION & EDITING IN FIX EDITOR
-    // -------------------------------------------------------------------------
-
-    fun selectWord(index: Int) {
-        _selectedWordIndices.value = setOf(index)
-    }
-
-    fun toggleWordSelection(index: Int) {
-        val current = _selectedWordIndices.value.toMutableSet()
-        if (current.contains(index)) {
-            current.remove(index)
-        } else {
-            current.add(index)
-        }
-        _selectedWordIndices.value = current
-    }
-
-    fun selectAllWords(total: Int) {
-        _selectedWordIndices.value = (0 until total).toSet()
-    }
-
-    fun clearWordSelection() {
-        _selectedWordIndices.value = emptySet()
-    }
-
-    fun selectSimilarWords(clipId: String) {
-        val job = currentJob.value ?: return
-        val clip = job.clips.find { it.id == clipId } ?: return
-        val selected = _selectedWordIndices.value
-        if (selected.isEmpty()) return
-
-        val selectedTexts = selected.mapNotNull { clip.words.getOrNull(it)?.text?.trim()?.lowercase() }
-        val hasNumeric = selectedTexts.any { it.all { char -> char.isDigit() } }
-
-        val matches = mutableSetOf<Int>()
-        clip.words.forEachIndexed { idx, w ->
-            val clean = w.text.trim().lowercase()
-            if (hasNumeric && clean.all { it.isDigit() }) {
-                matches.add(idx)
-            } else if (selectedTexts.contains(clean)) {
-                matches.add(idx)
-            }
-        }
-        _selectedWordIndices.value = matches
-    }
-
-    fun applyStyleToSelectedWords(clipId: String, transform: (WordStyle?) -> WordStyle) {
-        val job = currentJob.value ?: return
-        val clip = job.clips.find { it.id == clipId } ?: return
-        val selected = _selectedWordIndices.value
-        if (selected.isEmpty()) return
-
-        pushUndoSnapshot(clip)
-
-        val updatedWords = clip.words.mapIndexed { idx, word ->
-            if (selected.contains(idx)) {
-                word.copy(style = transform(word.style))
-            } else {
-                word
-            }
-        }
-        val updated = job.clips.map { if (it.id == clipId) it.copy(words = updatedWords) else it }
-        jobRepository.updateJob(job.copy(clips = updated))
-    }
-
-    fun copySelectedWordStyle(clipId: String) {
-        val job = currentJob.value ?: return
-        val clip = job.clips.find { it.id == clipId } ?: return
-        val firstIdx = _selectedWordIndices.value.firstOrNull() ?: return
-        _copiedWordStyle.value = clip.words.getOrNull(firstIdx)?.style
-        _paritySavedMessage.value = "Style copied"
-    }
-
-    fun pasteStyleToSelectedWords(clipId: String) {
-        val styleToPaste = _copiedWordStyle.value ?: return
-        applyStyleToSelectedWords(clipId) { styleToPaste }
-        _paritySavedMessage.value = "Style pasted"
-    }
-
-    fun resetSelectedWordsStyle(clipId: String) {
-        val job = currentJob.value ?: return
-        val clip = job.clips.find { it.id == clipId } ?: return
-        val selected = _selectedWordIndices.value
-        if (selected.isEmpty()) return
-
-        pushUndoSnapshot(clip)
-        val updatedWords = clip.words.mapIndexed { idx, word ->
-            if (selected.contains(idx)) word.copy(style = null) else word
-        }
-        val updated = job.clips.map { if (it.id == clipId) it.copy(words = updatedWords) else it }
-        jobRepository.updateJob(job.copy(clips = updated))
-    }
-
-    fun updateWordText(clipId: String, index: Int, newText: String) {
-        val job = currentJob.value ?: return
-        val clip = job.clips.find { it.id == clipId } ?: return
-        if (index !in clip.words.indices) return
-
-        pushUndoSnapshot(clip)
-        val updatedWords = clip.words.toMutableList()
-        updatedWords[index] = updatedWords[index].copy(text = newText.trim())
-        val updated = job.clips.map { if (it.id == clipId) it.copy(words = updatedWords) else it }
-        jobRepository.updateJob(job.copy(clips = updated))
-    }
-
-    fun deleteSelectedWords(clipId: String) {
-        val job = currentJob.value ?: return
-        val clip = job.clips.find { it.id == clipId } ?: return
-        val selected = _selectedWordIndices.value
-        if (selected.isEmpty()) return
-
-        pushUndoSnapshot(clip)
-        val updatedWords = clip.words.filterIndexed { idx, _ -> !selected.contains(idx) }
-        val updated = job.clips.map { if (it.id == clipId) it.copy(words = updatedWords) else it }
-        jobRepository.updateJob(job.copy(clips = updated))
-        _selectedWordIndices.value = emptySet()
-    }
-
-    fun mergeWordWithPrevious(clipId: String, index: Int) {
-        val job = currentJob.value ?: return
-        val clip = job.clips.find { it.id == clipId } ?: return
-        if (index <= 0 || index >= clip.words.size) return
-
-        pushUndoSnapshot(clip)
-        val prev = clip.words[index - 1]
-        val curr = clip.words[index]
-        val merged = Word(
-            text = "${prev.text} ${curr.text}",
-            startMs = prev.startMs,
-            endMs = curr.endMs,
-            style = curr.style ?: prev.style
-        )
-        val updatedWords = clip.words.toMutableList().apply {
-            removeAt(index)
-            set(index - 1, merged)
-        }
-        val updated = job.clips.map { if (it.id == clipId) it.copy(words = updatedWords) else it }
-        jobRepository.updateJob(job.copy(clips = updated))
-        _selectedWordIndices.value = setOf(index - 1)
-    }
-
-    fun mergeWordWithNext(clipId: String, index: Int) {
-        val job = currentJob.value ?: return
-        val clip = job.clips.find { it.id == clipId } ?: return
-        if (index < 0 || index >= clip.words.size - 1) return
-
-        pushUndoSnapshot(clip)
-        val curr = clip.words[index]
-        val next = clip.words[index + 1]
-        val merged = Word(
-            text = "${curr.text} ${next.text}",
-            startMs = curr.startMs,
-            endMs = next.endMs,
-            style = curr.style ?: next.style
-        )
-        val updatedWords = clip.words.toMutableList().apply {
-            removeAt(index + 1)
-            set(index, merged)
-        }
-        val updated = job.clips.map { if (it.id == clipId) it.copy(words = updatedWords) else it }
-        jobRepository.updateJob(job.copy(clips = updated))
-        _selectedWordIndices.value = setOf(index)
-    }
-
-    fun nudgeWordTimings(clipId: String, index: Int, deltaStartMs: Long, deltaEndMs: Long) {
-        val job = currentJob.value ?: return
-        val clip = job.clips.find { it.id == clipId } ?: return
-        if (index !in clip.words.indices) return
-
-        pushUndoSnapshot(clip)
-        val curr = clip.words[index]
-        val newStart = (curr.startMs + deltaStartMs).coerceAtLeast(0L)
-        val newEnd = (curr.endMs + deltaEndMs).coerceAtLeast(newStart + 50L)
-
-        val updatedWords = clip.words.toMutableList()
-        updatedWords[index] = curr.copy(startMs = newStart, endMs = newEnd)
-        val updated = job.clips.map { if (it.id == clipId) it.copy(words = updatedWords) else it }
-        jobRepository.updateJob(job.copy(clips = updated))
-    }
-
-    // -------------------------------------------------------------------------
-    // ZOOM MOMENTS IN FIX EDITOR
-    // -------------------------------------------------------------------------
-
-    fun addManualZoomMomentAtPlayhead(clipId: String) {
-        val job = currentJob.value ?: return
-        val clip = job.clips.find { it.id == clipId } ?: return
-        val relativePlayhead = (clipPlayer.currentPositionMs.value - clip.startMs).coerceIn(0L, clip.endMs - clip.startMs)
-        val cap = effectiveZoomCapForClip(clip, job)
-        val targetScale = maxOf(1.25f, job.settings.zoomSettings.strength.targetScale).coerceIn(1.12f, cap)
-
-        pushUndoSnapshot(clip)
-        val newMoment = ZoomMoment(
-            id = "zoom_${UUID.randomUUID().toString().take(6)}",
-            startMs = relativePlayhead,
-            durationMs = 400L,
-            type = ZoomType.ZOOM_IN,
-            fromScale = 1.0f,
-            toScale = targetScale,
-            holdMs = 800L,
-            returnToStart = true,
-            focusX = 0.5f,
-            focusY = 0.5f,
-            auto = false,
-            enabled = true
-        )
-        val updatedMoments = ZoomMath.relinkMoments(clip.zoomMoments + newMoment)
-        val updated = job.clips.map { if (it.id == clipId) it.copy(zoomMoments = updatedMoments, renderedSettingsHash = null) else it }
-        jobRepository.updateJob(job.copy(clips = updated))
-        _selectedZoomMomentId.value = newMoment.id
-        applyCurrentLayoutEffect()
-    }
-
-    fun replanAutoZoomMoments(clipId: String) {
-        val job = currentJob.value ?: return
-        val clip = job.clips.find { it.id == clipId } ?: return
-
-        pushUndoSnapshot(clip)
-        // Keep manual moments, regenerate auto moments
-        val manualMoments = clip.zoomMoments.filter { !it.auto }
-        val (outW, outH) = SharpnessMeter.outputDimensions(job.settings.resolution, job.settings.aspect)
-        val activeLayout = clip.layoutOverride ?: job.settings.layout
-        val cap = SharpnessMeter.softZoomCapScale(activeLayout, job.sourceWidth, job.sourceHeight, outW, outH)
-        val newAutoMoments = AutoZoomPlanner.plan(
-            words = clip.words,
-            clipDurationMs = clip.endMs - clip.startMs,
-            settings = job.settings.zoomSettings,
-            softCapScale = cap
-        )
-        val mergedMoments = ZoomMath.relinkMoments(manualMoments + newAutoMoments)
-        val updated = job.clips.map { if (it.id == clipId) it.copy(zoomMoments = mergedMoments, renderedSettingsHash = null) else it }
-        jobRepository.updateJob(job.copy(clips = updated))
-        applyCurrentLayoutEffect()
-        _paritySavedMessage.value = "Re-planned auto zoom moments"
-    }
-
-    fun resetAllZooms(clipId: String? = null) {
-        val job = currentJob.value ?: return
-        val targetClipId = clipId ?: _selectedZoomClipId.value ?: job.activeClipId
-        val clip = job.clips.find { it.id == targetClipId } ?: job.clips.firstOrNull() ?: return
-
-        pushUndoSnapshot(clip)
-        // Completely clear manual zoom modifications and revert to original auto-planned states
-        val clipDurationMs = (clip.endMs - clip.startMs).coerceAtLeast(100L)
-        val (outW, outH) = SharpnessMeter.outputDimensions(job.settings.resolution, job.settings.aspect)
-        val activeLayout = clip.layoutOverride ?: job.settings.layout
-        val cap = SharpnessMeter.softZoomCapScale(activeLayout, job.sourceWidth, job.sourceHeight, outW, outH)
-        val freshMoments = AutoZoomPlanner.plan(
-            words = clip.words,
-            clipDurationMs = clipDurationMs,
-            settings = job.settings.zoomSettings,
-            softCapScale = cap
-        )
-        val relinked = ZoomMath.relinkMoments(freshMoments)
-        val updated = job.clips.map { if (it.id == clip.id) it.copy(zoomMoments = relinked, renderedSettingsHash = null) else it }
-        jobRepository.updateJob(job.copy(clips = updated))
-        applyCurrentLayoutEffect()
-        _selectedZoomMomentId.value = relinked.firstOrNull()?.id
-        _paritySavedMessage.value = "Reset all zooms to auto-planned states"
-    }
-
-    // -------------------------------------------------------------------------
-    // TEXT CARDS & KEYWORDS
-    // -------------------------------------------------------------------------
-
-    fun setTextCardsEnabled(enabled: Boolean) {
-        val job = currentJob.value ?: return
-        val updated = job.copy(
-            settings = job.settings.copy(
-                zoomSettings = job.settings.zoomSettings.copy(textCardsEnabled = enabled)
-            )
-        )
-        jobRepository.updateJob(updated)
-    }
-
-    fun setTextCardsPace(pace: String) {
-        val job = currentJob.value ?: return
-        val updated = job.copy(
-            settings = job.settings.copy(
-                zoomSettings = job.settings.zoomSettings.copy(textCardsPace = pace)
-            )
-        )
-        jobRepository.updateJob(updated)
-    }
-
-    fun planTextCards(clipId: String? = null) {
-        val job = currentJob.value ?: return
-        val targetClipId = clipId ?: job.activeClipId
-        val updatedClips = job.clips.map { clip ->
-            if (targetClipId == null || clip.id == targetClipId) {
-                pushUndoSnapshot(clip)
-                val planned = TextCardPlanner.replan(clip, job.settings.zoomSettings.textCardsPace)
-                clip.copy(textCards = planned, renderedSettingsHash = null)
-            } else clip
-        }
-        jobRepository.updateJob(job.copy(clips = updatedClips))
-        _paritySavedMessage.value = "Planned text cards"
-    }
-
-    fun addTextCard(clipId: String, card: TextCard) {
-        val job = currentJob.value ?: return
-        val clip = job.clips.find { it.id == clipId } ?: return
-        pushUndoSnapshot(clip)
-        val updatedCards = (clip.textCards + card).sortedBy { it.startMs }
-        val updatedClips = job.clips.map { if (it.id == clipId) it.copy(textCards = updatedCards, renderedSettingsHash = null) else it }
-        jobRepository.updateJob(job.copy(clips = updatedClips))
-    }
-
-    fun updateTextCard(clipId: String, updatedCard: TextCard) {
-        val job = currentJob.value ?: return
-        val clip = job.clips.find { it.id == clipId } ?: return
-        pushUndoSnapshot(clip)
-        val updatedCards = clip.textCards.map { if (it.id == updatedCard.id) updatedCard else it }.sortedBy { it.startMs }
-        val updatedClips = job.clips.map { if (it.id == clipId) it.copy(textCards = updatedCards, renderedSettingsHash = null) else it }
-        jobRepository.updateJob(job.copy(clips = updatedClips))
-    }
-
-    fun toggleTextCard(clipId: String, cardId: String) {
-        val job = currentJob.value ?: return
-        val clip = job.clips.find { it.id == clipId } ?: return
-        pushUndoSnapshot(clip)
-        val updatedCards = clip.textCards.map { if (it.id == cardId) it.copy(enabled = !it.enabled) else it }
-        val updatedClips = job.clips.map { if (it.id == clipId) it.copy(textCards = updatedCards, renderedSettingsHash = null) else it }
-        jobRepository.updateJob(job.copy(clips = updatedClips))
-    }
-
-    fun deleteTextCard(clipId: String, cardId: String) {
-        val job = currentJob.value ?: return
-        val clip = job.clips.find { it.id == clipId } ?: return
-        pushUndoSnapshot(clip)
-        val updatedCards = clip.textCards.filter { it.id != cardId }
-        val updatedClips = job.clips.map { if (it.id == clipId) it.copy(textCards = updatedCards, renderedSettingsHash = null) else it }
-        jobRepository.updateJob(job.copy(clips = updatedClips))
-    }
-
-    fun duplicateTextCard(clipId: String, cardId: String) {
-        val job = currentJob.value ?: return
-        val clip = job.clips.find { it.id == clipId } ?: return
-        val card = clip.textCards.find { it.id == cardId } ?: return
-        pushUndoSnapshot(clip)
-        val dup = card.copy(
-            id = "card_${System.currentTimeMillis()}",
-            startMs = card.startMs + card.durationMs + 200L,
-            auto = false
-        )
-        val updatedCards = (clip.textCards + dup).sortedBy { it.startMs }
-        val updatedClips = job.clips.map { if (it.id == clipId) it.copy(textCards = updatedCards, renderedSettingsHash = null) else it }
-        jobRepository.updateJob(job.copy(clips = updatedClips))
-    }
-
-    fun toggleWordKey(clipId: String, globalWordIndex: Int) {
-        val job = currentJob.value ?: return
-        val clip = job.clips.find { it.id == clipId } ?: return
-        if (globalWordIndex !in clip.words.indices) return
-        pushUndoSnapshot(clip)
-        val word = clip.words[globalWordIndex]
-        val currentIsKey = word.style?.isKey == true
-        val updatedWord = word.copy(
-            style = (word.style ?: WordStyle()).copy(isKey = !currentIsKey)
-        )
-        val updatedWords = clip.words.toMutableList()
-        updatedWords[globalWordIndex] = updatedWord
-        val updatedClips = job.clips.map { if (it.id == clipId) it.copy(words = updatedWords, renderedSettingsHash = null) else it }
-        jobRepository.updateJob(job.copy(clips = updatedClips))
-    }
-
-    // -------------------------------------------------------------------------
-    // AUDIO, HOOK TITLE, SNAP TO SENTENCE, SRT & JOBS QUEUE
+    // AUDIO, HOOK TITLE, SNAP TO SENTENCE & SRT
     // -------------------------------------------------------------------------
 
     fun updateJobAudioSettings(transform: (AudioSettings) -> AudioSettings) {
@@ -3655,28 +3265,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         applyCurrentLayoutEffect()
     }
 
-    fun updateStudioAudioSettings(clipId: String, transform: (AudioSettings) -> AudioSettings) {
-        val job = currentJob.value ?: return
-        if (job.studioApplyToAllClips) {
-            updateJobAudioSettings(transform)
-        } else {
-            val clip = job.clips.find { it.id == clipId } ?: return
-            pushUndoSnapshot(clip)
-            val currentAudio = clip.audioOverride ?: job.settings.audioSettings
-            val updatedAudio = transform(currentAudio)
-            val updatedClips = job.clips.map {
-                if (it.id == clipId) it.copy(audioOverride = updatedAudio, renderedSettingsHash = null) else it
-            }
-            jobRepository.updateJob(job.copy(clips = updatedClips))
-            clipPlayer.setAudioPreview(updatedAudio.volumePct, updatedAudio.muted)
-            applyCurrentLayoutEffect()
-        }
-    }
-
     fun updateClipHookTitle(clipId: String, transform: (HookTitle) -> HookTitle) {
         val job = currentJob.value ?: return
         val clip = job.clips.find { it.id == clipId } ?: return
-        pushUndoSnapshot(clip)
         val updatedTitle = transform(clip.hookTitle).let {
             it.copy(positionY = it.positionY.coerceIn(0.10f, 0.25f))
         }
@@ -3698,7 +3289,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun snapClipEdgeToSentence(clipId: String, isStart: Boolean, newEdgeSourceMs: Long) {
         val job = currentJob.value ?: return
         val clip = job.clips.find { it.id == clipId } ?: return
-        pushUndoSnapshot(clip)
 
         val maxDur = if (job.sourceDurationMs > 0L) job.sourceDurationMs else Long.MAX_VALUE
         val newStart = if (isStart) newEdgeSourceMs.coerceIn(0L, (clip.endMs - 400L).coerceAtLeast(0L)) else clip.startMs
@@ -3761,570 +3351,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _paritySavedMessage.value = if (ok) "Transcript copied to clipboard" else "No transcript words to copy"
     }
 
-    // -------------------------------------------------------------------------
-    // JOBS QUEUE ACTIONS
-    // -------------------------------------------------------------------------
-
-    fun enqueueFromOutput(mode: QueueMode) {
-        val job = currentJob.value ?: return
-        if (job.clips.isEmpty()) return
-        clipPlayer.pause()
-
-        val queuedJob = queueRepository.createQueuedJobFromDraft(job, mode)
-        queueRepository.enqueue(queuedJob)
-        QueueScheduler.enqueueIfNeeded(getApplication())
-        _addedToQueueJobId.value = queuedJob.id
-    }
-
-    fun dismissAddedToQueueSheet() {
-        _addedToQueueJobId.value = null
-    }
-
-    fun startAnotherVideoFromQueueSheet() {
-        cancelActiveTranscription(clearError = true)
-        clipRangeDirtyInClipStep = false
-        _addedToQueueJobId.value = null
-        _selectedImportVideo.value = null
-        clipPlayer.stopAndClear()
-        jobRepository.clearJob()
-        _currentStep.value = WizardStep.IMPORT
-        _isHomeOpen.value = false
-    }
-
-    fun viewQueueFromAddedSheet() {
-        _addedToQueueJobId.value = null
-        _isHomeOpen.value = false
-        _isQueueScreenOpen.value = true
-    }
-
-    fun openQueueScreen() {
-        _isHomeOpen.value = false
-        _isMyExportsOpen.value = false
-        _isSettingsDiagnosticsOpen.value = false
-        _isQueueScreenOpen.value = true
-    }
-
-    fun closeQueueScreen() {
-        _isQueueScreenOpen.value = false
-    }
-
-    fun openRunSettings() {
-        _isRunSettingsSheetOpen.value = true
-    }
-
-    fun closeRunSettings() {
-        _isRunSettingsSheetOpen.value = false
-    }
-
-    fun startOrPauseQueue() {
-        val jobs = queueRepository.jobs.value
-        val hasRunningOrQueued = jobs.any {
-            it.status == QueueJobStatus.QUEUED || it.status == QueueJobStatus.PREPARING || it.status == QueueJobStatus.RENDERING
-        }
-        if (hasRunningOrQueued) {
-            QueueScheduler.pauseQueue(getApplication())
-        } else {
-            QueueScheduler.resumeQueue(getApplication())
-        }
-    }
-
-    fun pauseOrResumeJob(jobId: String) {
-        val target = queueRepository.jobs.value.find { it.id == jobId } ?: return
-        if (target.status == QueueJobStatus.PAUSED) {
-            queueRepository.resumeJob(jobId)
-            QueueScheduler.enqueueIfNeeded(getApplication(), respectScheduleDelay = false)
-        } else {
-            queueRepository.pauseJob(jobId)
-        }
-    }
-
-    fun reorderQueueJobs(fromIndex: Int, toIndex: Int) {
-        queueRepository.reorder(fromIndex, toIndex)
-    }
-
-    fun cancelQueueJob(jobId: String) {
-        queueRepository.cancelJob(jobId)
-    }
-
-    fun retryFailedQueueJob(jobId: String) {
-        queueRepository.retryFailed(jobId)
-        QueueScheduler.enqueueIfNeeded(getApplication(), respectScheduleDelay = false)
-    }
-
-    fun removeQueueJob(jobId: String) {
-        queueRepository.removeJob(jobId)
-    }
-
-    fun updateQueueSettings(settings: QueueSettings) {
-        queueRepository.updateSettings(settings)
-        QueueScheduler.enqueueIfNeeded(getApplication(), respectScheduleDelay = true)
-    }
-
-    fun openQueuedJobStudio(queuedJob: QueuedJob) {
-        activeQueuedJobContextId = queuedJob.id
-        openQueuedJobHydrated(queuedJob, openReview = false)
-        _selectedQueueJobId.value = null
-        _isQueueScreenOpen.value = false
-        _isHomeOpen.value = false
-    }
-
-    fun openQueuedJobReview(queuedJob: QueuedJob) {
-        activeQueuedJobContextId = queuedJob.id
-        openQueuedJobHydrated(queuedJob, openReview = true)
-        _selectedQueueJobId.value = null
-        _isQueueScreenOpen.value = false
-        _isHomeOpen.value = false
-    }
-
-    fun openQueuedJobInStudioOrReview(queuedJob: QueuedJob) {
-        val openReview = queuedJob.status == QueueJobStatus.DONE
-        if (openReview) openQueuedJobReview(queuedJob) else openQueuedJobStudio(queuedJob)
-    }
-
-    fun openJobScreen(jobId: String) {
-        _selectedQueueJobId.value = jobId
-        _isQueueScreenOpen.value = false
-        _isHomeOpen.value = false
-    }
-
-    fun closeJobScreen() {
-        _selectedQueueJobId.value = null
-        _isQueueScreenOpen.value = true
-    }
-
-    private fun openQueuedJobHydrated(queuedJob: QueuedJob, openReview: Boolean) {
-        cancelActiveTranscription(clearError = true)
-        clipRangeDirtyInClipStep = false
-        val hydratedJob = Job(
-            id = queuedJob.id,
-            sourceUri = queuedJob.sourceUri,
-            sourceName = queuedJob.name,
-            sourceDurationMs = queuedJob.sourceDurationMs,
-            sourceWidth = queuedJob.sourceWidth,
-            sourceHeight = queuedJob.sourceHeight,
-            sourceFrameRate = queuedJob.sourceFrameRate,
-            sourceBitrateBps = queuedJob.sourceBitrateBps,
-            sourceRotationDeg = queuedJob.sourceRotationDeg,
-            clips = queuedJob.clips,
-            settings = queuedJob.settings,
-            currentStepId = WizardStep.OUTPUT.id,
-            activeClipId = queuedJob.clips.firstOrNull()?.id ?: "",
-            inStudioStage = !openReview,
-            inReviewStage = openReview,
-            reviewActiveClipId = if (openReview) queuedJob.clips.firstOrNull()?.id else null,
-            userSavedTemplates = queuedJob.userSavedTemplates
-        )
-        jobRepository.updateJob(hydratedJob)
-        viewModelScope.launch { jobRepository.saveImmediately(hydratedJob) }
-
-        if (hydratedJob.sourceUri.isNotBlank()) {
-            clipPlayer.setSource(hydratedJob.sourceUri)
-            hydratedJob.clips.firstOrNull()?.let { c ->
-                clipPlayer.setClipBounds(c.startMs, c.endMs, loop = !openReview)
-                clipPlayer.seekTo(c.startMs)
-            }
-            val effAudio = hydratedJob.clips.firstOrNull()?.audioOverride ?: hydratedJob.settings.audioSettings
-            clipPlayer.setAudioPreview(effAudio.volumePct, effAudio.muted)
-            applyCurrentLayoutEffect()
-        }
-    }
-
-    private fun syncActiveQueuedJobFromCurrent(editedJob: Job) {
-        val targetId = activeQueuedJobContextId ?: return
-        val existingQueued = queueRepository.jobs.value.find { it.id == targetId } ?: return
-        val updated = JobDependencyMap.applyEditsWithInvalidation(
-            originalJob = existingQueued,
-            newSourceUri = editedJob.sourceUri,
-            newSourceName = editedJob.sourceName,
-            newDurationMs = editedJob.sourceDurationMs,
-            newWidth = editedJob.sourceWidth,
-            newHeight = editedJob.sourceHeight,
-            newFps = editedJob.sourceFrameRate,
-            newBitrateBps = editedJob.sourceBitrateBps,
-            newRotationDeg = editedJob.sourceRotationDeg,
-            newClips = editedJob.clips,
-            newSettings = editedJob.settings
-        ).copy(
-            userSavedTemplates = editedJob.userSavedTemplates
-        )
-        queueRepository.updateJob(updated)
-    }
-
-    private fun syncRenderedOutputsBackToQueuedJob(renderedJob: Job) {
-        val targetId = activeQueuedJobContextId ?: return
-        val existingQueued = queueRepository.jobs.value.find { it.id == targetId } ?: return
-        val stampedClips = renderedJob.clips.map { c ->
-            if (c.status == ClipStatus.DONE) {
-                JobDependencyMap.stampAllCompletedHashes(c, renderedJob.sourceUri, renderedJob.settings)
-            } else c
-        }
-        val completedProgress = stampedClips.map { c ->
-            ClipQueueProgress(
-                clipId = c.id,
-                title = c.title,
-                phase = if (c.status == ClipStatus.DONE) ClipPhase.DONE else ClipPhase.WAITING,
-                progressPct = if (c.status == ClipStatus.DONE) 100 else 0
-            )
-        }
-        val allDone = stampedClips.all { it.status == ClipStatus.DONE }
-        queueRepository.updateJob(
-            existingQueued.copy(
-                clips = stampedClips,
-                settings = renderedJob.settings,
-                clipProgress = completedProgress,
-                outdatedSteps = if (allDone) emptySet() else existingQueued.outdatedSteps,
-                status = if (allDone) QueueJobStatus.DONE else existingQueued.status,
-                userSavedTemplates = renderedJob.userSavedTemplates
-            )
-        )
-    }
-
-    // -------------------------------------------------------------------------
-    // JOB SCREEN, EDIT MODE, RECIPES, RELINK & PAUSE-TO-EDIT
-    // -------------------------------------------------------------------------
-
-
-
-    fun openJobStepEditor(jobId: String, step: JobStepType) {
-        val queuedJob = queueRepository.jobs.value.find { it.id == jobId } ?: return
-        cancelActiveTranscription(clearError = true)
-        clipRangeDirtyInClipStep = false
-        editingOriginalJobSnapshot = queuedJob
-        previousWizardJobSnapshot = jobRepository.currentJob.value
-
-        val firstClipId = queuedJob.clips.firstOrNull()?.id.orEmpty()
-        val hydrated = Job(
-            id = queuedJob.id,
-            sourceUri = queuedJob.sourceUri,
-            sourceName = queuedJob.name,
-            sourceDurationMs = queuedJob.sourceDurationMs,
-            sourceWidth = queuedJob.sourceWidth,
-            sourceHeight = queuedJob.sourceHeight,
-            sourceFrameRate = queuedJob.sourceFrameRate,
-            sourceBitrateBps = queuedJob.sourceBitrateBps,
-            sourceRotationDeg = queuedJob.sourceRotationDeg,
-            clips = queuedJob.clips,
-            settings = queuedJob.settings,
-            currentStepId = when (step) {
-                JobStepType.SOURCE -> WizardStep.IMPORT.id
-                JobStepType.CLIPS -> WizardStep.CLIP.id
-                JobStepType.CAPTIONS -> WizardStep.CAPTIONS.id
-                JobStepType.LAYOUT -> WizardStep.LAYOUT.id
-                JobStepType.ZOOM -> WizardStep.ZOOM.id
-                JobStepType.OUTPUT -> WizardStep.OUTPUT.id
-            },
-            activeClipId = firstClipId,
-            inStudioStage = false,
-            inReviewStage = false,
-            userSavedTemplates = queuedJob.userSavedTemplates
-        )
-        jobRepository.updateJob(hydrated)
-
-        _selectedLayoutClipId.value = firstClipId.ifBlank { null }
-        _selectedZoomClipId.value = firstClipId.ifBlank { null }
-        _selectedImportVideo.value = DeviceVideo(
-            id = 1L,
-            uri = queuedJob.sourceUri,
-            title = queuedJob.name,
-            durationMs = queuedJob.sourceDurationMs,
-            width = queuedJob.sourceWidth,
-            height = queuedJob.sourceHeight,
-            frameRate = queuedJob.sourceFrameRate,
-            bitrateBps = queuedJob.sourceBitrateBps,
-            rotationDeg = queuedJob.sourceRotationDeg
-        )
-
-        if (queuedJob.sourceUri.isNotBlank()) {
-            clipPlayer.setSource(queuedJob.sourceUri)
-            val firstClip = queuedJob.clips.firstOrNull()
-            if (step == JobStepType.SOURCE) {
-                clipPlayer.pause()
-            } else if (firstClip != null) {
-                clipPlayer.setClipBounds(
-                    firstClip.startMs,
-                    firstClip.endMs,
-                    loop = (step == JobStepType.CAPTIONS || step == JobStepType.LAYOUT || step == JobStepType.ZOOM)
-                )
-                clipPlayer.seekTo(firstClip.startMs)
-            }
-            if (step == JobStepType.LAYOUT || step == JobStepType.ZOOM || step == JobStepType.OUTPUT) {
-                applyCurrentLayoutEffect()
-            }
-        }
-        _editingJobStep.value = step
-        if (step == JobStepType.CAPTIONS) {
-            autoGenerateCaptionsIfNeeded()
-        }
-    }
-
-    fun cancelJobStepEditor() {
-        clipPlayer.pause()
-        previousWizardJobSnapshot?.let { prev ->
-            jobRepository.updateJob(prev)
-        }
-        editingOriginalJobSnapshot = null
-        previousWizardJobSnapshot = null
-        _editingJobStep.value = null
-    }
-
-    fun previewEditRedoSummary(): JobRedoSummary? {
-        val original = editingOriginalJobSnapshot ?: return null
-        val edited = currentJob.value ?: return null
-        val step = _editingJobStep.value
-        val effectiveUri = if (step == JobStepType.SOURCE) {
-            _selectedImportVideo.value?.uri ?: edited.sourceUri
-        } else {
-            edited.sourceUri
-        }
-        return JobDependencyMap.evaluateJobRedo(
-            originalJob = original,
-            newSourceUri = effectiveUri,
-            newClips = edited.clips,
-            newSettings = edited.settings,
-            editedStep = step
-        )
-    }
-
-    fun commitJobStepEditor(alsoSaveAsRecipe: Boolean, recipeName: String) {
-        val originalSnapshot = editingOriginalJobSnapshot ?: return
-        val latestOriginal = queueRepository.jobs.value.find { it.id == originalSnapshot.id } ?: originalSnapshot
-        val edited = currentJob.value ?: return
-        val step = _editingJobStep.value
-
-        val stagedVideo = if (step == JobStepType.SOURCE) _selectedImportVideo.value else null
-        val newUri = stagedVideo?.uri ?: edited.sourceUri
-        val newName = stagedVideo?.title ?: edited.sourceName
-        val newDur = stagedVideo?.durationMs?.takeIf { it > 0L } ?: edited.sourceDurationMs
-        val newW = stagedVideo?.width?.takeIf { it > 0 } ?: edited.sourceWidth
-        val newH = stagedVideo?.height?.takeIf { it > 0 } ?: edited.sourceHeight
-        val newFps = stagedVideo?.frameRate?.takeIf { it > 0f } ?: edited.sourceFrameRate
-        val newBitrate = stagedVideo?.bitrateBps?.takeIf { it > 0L } ?: edited.sourceBitrateBps
-        val newRot = stagedVideo?.rotationDeg ?: edited.sourceRotationDeg
-
-        val normalizedClips = if (stagedVideo != null && stagedVideo.uri != latestOriginal.sourceUri && newDur > 0L) {
-            edited.clips.map { clip ->
-                val clampedEnd = clip.endMs.coerceAtMost(newDur).coerceAtLeast(1000L.coerceAtMost(newDur))
-                val clampedStart = clip.startMs.coerceIn(0L, (clampedEnd - 500L).coerceAtLeast(0L))
-                clip.copy(startMs = clampedStart, endMs = clampedEnd)
-            }
-        } else {
-            edited.clips
-        }
-
-        val updatedQueued = JobDependencyMap.applyEditsWithInvalidation(
-            originalJob = latestOriginal,
-            newSourceUri = newUri,
-            newSourceName = newName,
-            newDurationMs = newDur,
-            newWidth = newW,
-            newHeight = newH,
-            newFps = newFps,
-            newBitrateBps = newBitrate,
-            newRotationDeg = newRot,
-            newClips = normalizedClips,
-            newSettings = edited.settings,
-            editedStep = step
-        ).copy(
-            sourceMissing = if (stagedVideo != null && stagedVideo.uri != latestOriginal.sourceUri) false else latestOriginal.sourceMissing,
-            error = if (stagedVideo != null && stagedVideo.uri != latestOriginal.sourceUri) null else latestOriginal.error
-        )
-
-        queueRepository.updateJob(updatedQueued)
-
-        if (alsoSaveAsRecipe) {
-            val recipe = JobDependencyMap.buildRecipeFromQueuedJob(updatedQueued, recipeName)
-            queueRepository.saveRecipe(recipe)
-            _paritySavedMessage.value = "Saved changes & recipe \"${recipe.name}\""
-        } else {
-            val outdatedCount = updatedQueued.clips.count { it.outdated }
-            _paritySavedMessage.value = if (outdatedCount > 0) {
-                "Saved changes ($outdatedCount clip${if (outdatedCount == 1) "" else "s"} marked out of date)"
-            } else {
-                "Saved changes"
-            }
-        }
-
-        clipPlayer.pause()
-        previousWizardJobSnapshot?.let { prev ->
-            jobRepository.updateJob(prev)
-        }
-        editingOriginalJobSnapshot = null
-        previousWizardJobSnapshot = null
-        _editingJobStep.value = null
-    }
-
-    fun setClipLayoutOverrideMode(clipId: String, modeKey: String?) {
-        val job = currentJob.value ?: return
-        val overrideLayout: Layout? = when (modeKey) {
-            "FIT" -> {
-                val baseFit = (job.settings.layout as? Layout.Fit) ?: Layout.Fit()
-                baseFit
-            }
-            "FILL" -> Layout.Fill()
-            "SPLIT" -> Layout.Split()
-            else -> null
-        }
-        val updatedClips = job.clips.map { clip ->
-            if (clip.id == clipId) clip.copy(layoutOverride = overrideLayout) else clip
-        }
-        jobRepository.updateJob(enforceZoomCapAcrossJob(job.copy(clips = updatedClips)))
-        applyCurrentLayoutEffect()
-    }
-
-    fun renameQueuedJob(jobId: String, newName: String) {
-        queueRepository.renameJob(jobId, newName)
-    }
-
-    fun setQueuedJobMode(jobId: String, mode: QueueMode) {
-        queueRepository.setJobMode(jobId, mode)
-    }
-
-    fun enqueueDraftQueuedJob(jobId: String) {
-        queueRepository.enqueueDraftJob(jobId)
-        QueueScheduler.enqueueIfNeeded(getApplication(), respectScheduleDelay = false)
-    }
-
-    fun duplicateQueuedJobWithVideo(templateJobId: String, video: DeviceVideo) {
-        val dup = queueRepository.duplicateJobWithNewSource(
-            templateJobId = templateJobId,
-            newSourceUri = video.uri,
-            newName = video.title.substringBeforeLast(".").ifBlank { video.title },
-            durationMs = video.durationMs,
-            width = video.width,
-            height = video.height,
-            fps = video.frameRate,
-            bitrateBps = video.bitrateBps,
-            rotationDeg = video.rotationDeg
-        ) ?: return
-        _selectedQueueJobId.value = dup.id
-        _isQueueScreenOpen.value = false
-        _paritySavedMessage.value = "Duplicated as Draft: ${dup.name}"
-    }
-
-    fun duplicateQueuedJobWithUri(templateJobId: String, uri: Uri) {
-        viewModelScope.launch {
-            try {
-                getApplication<Application>().contentResolver.takePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION
-                )
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                AppErrorReporter.report(
-                    source = "MainViewModel",
-                    throwable = t,
-                    userMessage = "Ephemeral read permission only for duplicated job video: ${t.localizedMessage}",
-                    severity = AppErrorSeverity.WARNING,
-                    showBanner = false
-                )
-            }
-            if (!videoRepository.isUriReadable(uri.toString())) {
-                _paritySavedMessage.value = "Could not read selected video"
-                return@launch
-            }
-            val video = videoRepository.resolveVideoMetadata(uri)
-            duplicateQueuedJobWithVideo(templateJobId, video)
-        }
-    }
-
-    fun relinkQueuedJobWithVideo(jobId: String, video: DeviceVideo) {
-        queueRepository.relinkJobSource(
-            jobId = jobId,
-            newSourceUri = video.uri,
-            newName = video.title.substringBeforeLast(".").ifBlank { video.title },
-            durationMs = video.durationMs,
-            width = video.width,
-            height = video.height,
-            fps = video.frameRate,
-            bitrateBps = video.bitrateBps,
-            rotationDeg = video.rotationDeg
-        )
-        QueueScheduler.enqueueIfNeeded(getApplication(), respectScheduleDelay = false)
-        _paritySavedMessage.value = "Relinked source video"
-    }
-
-    fun relinkQueuedJobWithUri(jobId: String, uri: Uri) {
-        viewModelScope.launch {
-            try {
-                getApplication<Application>().contentResolver.takePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION
-                )
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                AppErrorReporter.report(
-                    source = "MainViewModel",
-                    throwable = t,
-                    userMessage = "Ephemeral read permission only for relinked job video: ${t.localizedMessage}",
-                    severity = AppErrorSeverity.WARNING,
-                    showBanner = false
-                )
-            }
-            if (!videoRepository.isUriReadable(uri.toString())) {
-                _paritySavedMessage.value = "Could not open relinked video"
-                return@launch
-            }
-            val video = videoRepository.resolveVideoMetadata(uri)
-            relinkQueuedJobWithVideo(jobId, video)
-        }
-    }
-
-    fun saveQueuedJobAsRecipe(jobId: String, recipeName: String) {
-        val queuedJob = queueRepository.jobs.value.find { it.id == jobId } ?: return
-        val recipe = JobDependencyMap.buildRecipeFromQueuedJob(queuedJob, recipeName)
-        queueRepository.saveRecipe(recipe)
-        _paritySavedMessage.value = "Saved recipe: ${recipe.name}"
-    }
-
-    fun applyRecipeToQueuedJob(jobId: String, recipe: Recipe) {
-        val queuedJob = queueRepository.jobs.value.find { it.id == jobId } ?: return
-        val (resolvedBg, notice) = com.example.util.BackgroundStorageHelper.resolveBackground(getApplication(), recipe.background)
-        val updated = JobDependencyMap.applyRecipeToJob(queuedJob, recipe.copy(background = resolvedBg))
-        queueRepository.updateJob(updated)
-        _paritySavedMessage.value = notice ?: "Applied recipe: ${recipe.name}"
-    }
-
-    fun pauseJobSafely(jobId: String) {
-        queueRepository.pauseJob(jobId)
-        _paritySavedMessage.value = "Will pause as soon as the current step finishes"
-    }
-
-    fun cancelStepAndPauseJob(jobId: String) {
-        queueRepository.pauseJob(jobId)
-        QueueScheduler.cancelAllWork(getApplication())
-        queueRepository.recoverInterruptedJobs(cleanMediaStore = false)
-        QueueScheduler.enqueueIfNeeded(getApplication(), respectScheduleDelay = false)
-        _paritySavedMessage.value = "Stopped current step and paused job"
-    }
-
-    fun reRenderOutdatedQueuedClips(jobId: String) {
-        queueRepository.enqueueOutdatedClips(jobId)
-        QueueScheduler.enqueueIfNeeded(getApplication(), respectScheduleDelay = false)
-        _paritySavedMessage.value = "Re-running outdated clips"
-    }
-
-    // -------------------------------------------------------------------------
-    // DEBUG: REVIEW & SHARPNESS TEST FRAME SAVERS
-    // -------------------------------------------------------------------------
-
-    fun saveReviewTestFrame(clipId: String, timeMs: Long) {
-        viewModelScope.launch {
-            val job = currentJob.value ?: return@launch
-            val clip = job.clips.find { it.id == clipId } ?: return@launch
-            val uri = ReviewTestFrameSaver.saveReviewTestFrame(
-                context = getApplication(),
-                thumbnailRepository = thumbnailRepository,
-                sourceUriString = job.sourceUri,
-                clip = clip,
-                settings = job.settings,
-                presentationTimeMs = timeMs
-            )
-            _paritySavedMessage.value = if (uri != null) "Review test frame saved to Pictures/Clip Farm" else "Failed to save test frame"
-        }
-    }
-
     fun saveSharpnessTestFrame() {
         viewModelScope.launch {
             val job = currentJob.value ?: return@launch
@@ -4358,7 +3384,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val result = WaveformExtractor.extractWaveform(
                 context = getApplication(),
                 sourceUriString = sourceUri,
-                fallbackDurationMs = durationMs
+                fallbackDurationMs = durationMs,
+                binCount = 240
             )
             _waveformState.value = result
         }
@@ -4367,12 +3394,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         super.onCleared()
         cancelActiveTranscription(clearError = false)
-        preparationJob?.cancel()
-        studioExportObserverJob?.cancel()
-        trimExportJob?.cancel()
-        waveformJob?.cancel()
+        releaseClipTimelineResources()
         micDictationJob?.cancel()
-        testZoomClearJob?.cancel()
         micAudioRecorder.stopRecording()
         networkMonitor.unregister()
         clipPlayer.release()

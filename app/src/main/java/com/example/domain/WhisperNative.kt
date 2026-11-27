@@ -13,6 +13,15 @@ data class WhisperWordJni(
 )
 
 /**
+ * Full transcription output including detected language code and confidence score.
+ */
+data class WhisperTranscriptionJniResult(
+    val words: Array<WhisperWordJni>,
+    val detectedLanguageCode: String,
+    val languageConfidence: Float
+)
+
+/**
  * JNI bridge object providing low-level communication with compiled whisper.cpp native library.
  */
 object WhisperNative {
@@ -58,4 +67,16 @@ object WhisperNative {
         samples: FloatArray,
         numThreads: Int
     ): Array<WhisperWordJni>
+
+    /**
+     * Language-aware transcription supporting `"auto"` detection, specific ISO codes, and optional
+     * [initialPrompt] biasing for custom words.
+     */
+    external fun transcribeTokensWithLanguage(
+        contextPtr: Long,
+        samples: FloatArray,
+        numThreads: Int,
+        languageCode: String,
+        initialPrompt: String
+    ): WhisperTranscriptionJniResult
 }

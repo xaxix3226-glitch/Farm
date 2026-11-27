@@ -1,6 +1,11 @@
 package com.example.ui.screens
 
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.net.Uri
+import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
@@ -17,30 +22,35 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.BugReport
-import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.FolderSpecial
+import androidx.compose.material.icons.filled.HourglassTop
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Queue
-import androidx.compose.material.icons.filled.VideoLibrary
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -48,8 +58,10 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
@@ -65,6 +77,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -73,10 +86,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import com.example.data.repository.ExportedVideoItem
 import com.example.domain.model.ClipStatus
 import com.example.domain.model.Job
-import com.example.domain.model.QueueJobStatus
 import com.example.domain.model.wizardSteps
+import com.example.export.ExportQueueItem
+import com.example.export.QueueItemStatus
 import com.example.ui.MainViewModel
 import com.example.ui.theme.Accent
 import com.example.ui.theme.Amber
@@ -89,6 +106,8 @@ import com.example.ui.theme.Surface
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.util.AppErrorReporter
+import com.example.util.TimeUtil
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -101,8 +120,12 @@ fun HomeScreen(
     val context = LocalContext.current
     val unfinishedJob by viewModel.unfinishedJob.collectAsState()
     val recentProjects by viewModel.recentProjects.collectAsState()
-    val queueJobs by viewModel.queueJobs.collectAsState()
     val storageSummary by viewModel.storageSummary.collectAsState()
+    val queueItems by viewModel.queueItems.collectAsState()
+    val exportedVideos by viewModel.exportedVideos.collectAsState()
+    val homeConfirmationMessage by viewModel.homeConfirmationMessage.collectAsState()
+    val notificationPermissionNotice by viewModel.notificationPermissionNotice.collectAsState()
+    val showBatteryOptimizationPrompt by viewModel.showBatteryOptimizationPrompt.collectAsState()
     val errorEntries by AppErrorReporter.entries.collectAsState()
     val pendingDelete by viewModel.pendingMediaDelete.collectAsState()
 
@@ -110,6 +133,25 @@ fun HomeScreen(
     var renameInput by remember { mutableStateOf("") }
     var projectForDelete by remember { mutableStateOf<Job?>(null) }
     var alsoDeleteExportsChecked by remember { mutableStateOf(false) }
+    var playingExportDialogItem by remember { mutableStateOf<Pair<ExportQueueItem, ExportedVideoItem>?>(null) }
+    var showHomeNotificationRationale by remember { mutableStateOf(false) }
+
+    val notificationPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        viewModel.onNotificationPermissionResult(granted)
+        viewModel.startAllDeferredExports()
+    }
+
+    fun triggerStartAll() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            showHomeNotificationRationale = true
+        } else {
+            viewModel.startAllDeferredExports()
+        }
+    }
 
     val deletePermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult()
@@ -138,54 +180,502 @@ fun HomeScreen(
         viewModel.refreshMyExportsAndStorage()
     }
 
-    val activeQueueCount = queueJobs.count {
-        it.status == QueueJobStatus.QUEUED ||
-            it.status == QueueJobStatus.PREPARING ||
-            it.status == QueueJobStatus.RENDERING ||
-            it.status == QueueJobStatus.READY_TO_REVIEW
-    }
     val mbText = String.format(Locale.US, "%.1f", storageSummary.totalBytes / (1024f * 1024f))
+    val activeQueueCount = queueItems.count {
+        it.status == QueueItemStatus.QUEUED || it.status == QueueItemStatus.RUNNING
+    }
 
-    LazyColumn(
+    Box(
         modifier = modifier
             .fillMaxSize()
             .background(Ground)
             .statusBarsPadding()
-            .testTag("home_screen"),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+            .navigationBarsPadding()
+            .testTag("home_screen")
     ) {
-        // TITLE HEADER & STORAGE SUMMARY
-        item {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .testTag("home_lazy_list"),
+            contentPadding = PaddingValues(start = 16.dp, top = 14.dp, end = 16.dp, bottom = 92.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            // TITLE HEADER + SMALL DIAGNOSTICS BUTTON TOP RIGHT
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Text(
+                            text = "Clip Farm",
+                            fontSize = 26.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = TextPrimary,
+                            modifier = Modifier.testTag("home_title")
+                        )
+                        Text(
+                            text = "${storageSummary.fileCount} export${if (storageSummary.fileCount == 1) "" else "s"} · $mbText MB",
+                            fontSize = 13.sp,
+                            color = TextSecondary,
+                            modifier = Modifier.testTag("home_storage_summary")
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Surface)
+                            .border(1.dp, DividerColor, RoundedCornerShape(14.dp))
+                            .clickable { viewModel.openSettingsDiagnostics() }
+                            .testTag("home_diagnostics_button"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ErrorOutline,
+                            contentDescription = "Diagnostics",
+                            tint = if (errorEntries.isNotEmpty()) ErrorRed else TextSecondary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
+
+            // "CONTINUE" CARD FOR MOST RECENT UNFINISHED PROJECT
+            unfinishedJob?.let { job ->
+                item {
+                    val isExported = job.clips.isNotEmpty() &&
+                        job.clips.all { it.status == ClipStatus.DONE && !it.outdated && it.outputs.any { o -> !o.fileDeleted } }
+                    val stageLabel = if (isExported) {
+                        "Exported"
+                    } else {
+                        val stepTitle = wizardSteps.find { it.id == job.currentStepId }?.title ?: "Cut"
+                        stepTitle
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Surface)
+                            .border(1.5.dp, Accent, RoundedCornerShape(16.dp))
+                            .clickable { viewModel.continueUnfinishedJobFromHome() }
+                            .padding(14.dp)
+                            .testTag("home_continue_card"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        ProjectThumbnailBox(
+                            sourceUri = job.sourceUri,
+                            timeMs = job.clips.firstOrNull()?.startMs ?: 1000L,
+                            getFrameAt = { uri, ms ->
+                                viewModel.thumbnailRepository.getFrameAt(uri, ms, 240, 160)
+                            }
+                        )
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text(
+                                text = "Continue",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Accent
+                            )
+                            Text(
+                                text = job.name.ifBlank { job.sourceName.substringBeforeLast(".") },
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "$stageLabel · ${job.clips.size} clip${if (job.clips.size == 1) "" else "s"}",
+                                fontSize = 12.sp,
+                                color = TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .background(Accent),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.PlayArrow,
+                                contentDescription = "Resume project",
+                                tint = OnAccent,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // TWO SIDE-BY-SIDE CARDS: QUEUE & EXPORTS
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Surface)
+                            .border(1.dp, DividerColor, RoundedCornerShape(16.dp))
+                            .clickable { viewModel.openQueue() }
+                            .padding(14.dp)
+                            .testTag("home_queue_card"),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.HourglassTop,
+                                contentDescription = null,
+                                tint = Accent,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "Queue",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = TextPrimary
+                            )
+                        }
+                        Text(
+                            text = if (activeQueueCount > 0) {
+                                "$activeQueueCount active render${if (activeQueueCount == 1) "" else "s"}"
+                            } else if (queueItems.isNotEmpty()) {
+                                "${queueItems.size} queued"
+                            } else {
+                                "Background renders"
+                            },
+                            fontSize = 12.sp,
+                            color = TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Surface)
+                            .border(1.dp, DividerColor, RoundedCornerShape(16.dp))
+                            .clickable { viewModel.openMyExports() }
+                            .padding(14.dp)
+                            .testTag("home_my_exports_button"),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.FolderSpecial,
+                                contentDescription = null,
+                                tint = Accent,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "Exports",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = TextPrimary
+                            )
+                        }
+                        Text(
+                            text = "${storageSummary.fileCount} video${if (storageSummary.fileCount == 1) "" else "s"} · $mbText MB",
+                            fontSize = 12.sp,
+                            color = TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            // CONFIRMATION BANNER ("Added to exports")
+            homeConfirmationMessage?.let { msg ->
+                item {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Accent.copy(alpha = 0.14f))
+                            .border(1.dp, Accent.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                            .padding(horizontal = 14.dp, vertical = 10.dp)
+                            .testTag("home_added_to_exports_banner"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.CheckCircle,
+                                contentDescription = null,
+                                tint = Accent,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = msg,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = TextPrimary
+                            )
+                        }
+                        IconButton(
+                            onClick = { viewModel.dismissHomeConfirmation() },
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Dismiss confirmation",
+                                tint = TextSecondary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // NOTIFICATION PERMISSION DENIED IN-APP PROGRESS NOTICE
+            notificationPermissionNotice?.let { notice ->
+                item {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Amber.copy(alpha = 0.14f))
+                            .border(1.dp, Amber.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                            .padding(horizontal = 14.dp, vertical = 10.dp)
+                            .testTag("home_notification_denied_notice"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = notice,
+                            fontSize = 12.sp,
+                            color = Amber,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = { viewModel.dismissNotificationPermissionNotice() },
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Dismiss notification notice",
+                                tint = TextSecondary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // VISIBLE ERRORS CARD (if any)
+            if (errorEntries.isNotEmpty()) {
+                item {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(ErrorRed.copy(alpha = 0.12f))
+                            .border(1.dp, ErrorRed.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
+                            .clickable { viewModel.openSettingsDiagnostics() }
+                            .padding(horizontal = 14.dp, vertical = 12.dp)
+                            .testTag("home_errors_card"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "${errorEntries.size} diagnostic error${if (errorEntries.size == 1) "" else "s"}",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = ErrorRed
+                            )
+                            Text(
+                                text = errorEntries.first().message,
+                                fontSize = 12.sp,
+                                color = TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Text(
+                            text = "Inspect",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = ErrorRed
+                        )
+                    }
+                }
+            }
+
+            // INLINE WORKMANAGER EXPORTS LIST
+            if (queueItems.isNotEmpty()) {
+                val hasDeferred = queueItems.any { it.runLater && it.status == QueueItemStatus.QUEUED }
+                item {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 6.dp, bottom = 2.dp)
+                            .testTag("home_exports_list_header"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "EXPORTS",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = TextSecondary,
+                            letterSpacing = 1.sp
+                        )
+                        if (hasDeferred) {
+                            Button(
+                                onClick = { triggerStartAll() },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = Accent,
+                                    contentColor = OnAccent
+                                ),
+                                shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .testTag("home_start_all_exports_button")
+                            ) {
+                                Text(
+                                    text = "Start all",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
+
+                items(queueItems, key = { "export_${it.id}" }) { qItem ->
+                    HomeExportQueueRow(
+                        item = qItem,
+                        onPlay = {
+                            val resolved = resolveExportedItem(qItem, exportedVideos)
+                            if (resolved != null) {
+                                playingExportDialogItem = qItem to resolved
+                            } else {
+                                Toast.makeText(context, "Exported file could not be opened", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        onShare = {
+                            shareExportQueueItem(context, qItem, exportedVideos)
+                        },
+                        onDelete = {
+                            viewModel.deleteExportQueueItem(qItem)
+                        },
+                        onRetry = {
+                            viewModel.retryQueueItem(qItem.id)
+                        },
+                        onCancel = {
+                            viewModel.cancelQueueItem(qItem.id)
+                        }
+                    )
+                }
+            }
+
+            // RECENT LIST HEADER
+            item {
                 Text(
-                    text = "Clip Farm",
-                    fontSize = 26.sp,
+                    text = "RECENT",
+                    fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
-                    color = TextPrimary,
-                    modifier = Modifier.testTag("home_title")
-                )
-                Text(
-                    text = "Clip Farm videos: ${storageSummary.fileCount} files, $mbText MB",
-                    fontSize = 13.sp,
                     color = TextSecondary,
-                    modifier = Modifier.testTag("home_storage_summary")
+                    letterSpacing = 1.sp,
+                    modifier = Modifier.padding(top = 6.dp, bottom = 2.dp)
                 )
+            }
+
+            if (recentProjects.isEmpty()) {
+                item {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Surface)
+                            .border(1.dp, DividerColor, RoundedCornerShape(16.dp))
+                            .padding(24.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "No projects yet",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextPrimary
+                        )
+                        Text(
+                            text = "Tap \"New video\" below to import a video and start clipping.",
+                            fontSize = 13.sp,
+                            color = TextSecondary
+                        )
+                    }
+                }
+            } else {
+                itemsIndexed(recentProjects, key = { _, p -> p.id }) { index, project ->
+                    RecentProjectRow(
+                        project = project,
+                        getFrameAt = { uri, ms ->
+                            viewModel.thumbnailRepository.getFrameAt(uri, ms, 240, 160)
+                        },
+                        onResume = { viewModel.resumeProjectFromHome(project.id) },
+                        onRename = {
+                            projectForRename = project
+                            renameInput = project.name.ifBlank { project.sourceName.substringBeforeLast(".") }
+                        },
+                        onDuplicate = {
+                            viewModel.duplicateProject(project.id)
+                            Toast.makeText(context, "Duplicated project", Toast.LENGTH_SHORT).show()
+                        },
+                        onDelete = {
+                            alsoDeleteExportsChecked = false
+                            projectForDelete = project
+                        }
+                    )
+                    if (index < recentProjects.lastIndex) {
+                        HorizontalDivider(color = DividerColor, thickness = 1.dp)
+                    }
+                }
             }
         }
 
-        // PRIMARY "NEW VIDEO" BUTTON
-        item {
+        // PRIMARY "NEW VIDEO" BUTTON PINNED TO BOTTOM
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .background(Ground)
+                .padding(horizontal = 16.dp, vertical = 12.dp)
+        ) {
             Button(
                 onClick = { viewModel.startNewVideoFromHome() },
                 colors = ButtonDefaults.buttonColors(
                     containerColor = Accent,
                     contentColor = OnAccent
                 ),
-                shape = RoundedCornerShape(14.dp),
+                shape = RoundedCornerShape(16.dp),
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(54.dp)
@@ -204,218 +694,24 @@ fun HomeScreen(
                 )
             }
         }
-
-        // "CONTINUE" CARD FOR MOST RECENT UNFINISHED JOB
-        unfinishedJob?.let { job ->
-            item {
-                val stageLabel = when {
-                    job.inReviewStage -> "Result"
-                    job.inStudioStage -> "Studio"
-                    else -> {
-                        val stepTitle = wizardSteps.find { it.id == job.currentStepId }?.title ?: "Editor"
-                        "Wizard • $stepTitle"
-                    }
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(Surface)
-                        .border(1.5.dp, Accent.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
-                        .clickable { viewModel.continueUnfinishedJobFromHome() }
-                        .padding(14.dp)
-                        .testTag("home_continue_card"),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    ProjectThumbnailBox(
-                        sourceUri = job.sourceUri,
-                        timeMs = job.clips.firstOrNull()?.startMs ?: 1000L,
-                        getFrameAt = { uri, ms ->
-                            viewModel.thumbnailRepository.getFrameAt(uri, ms, 240, 160)
-                        }
-                    )
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Text(
-                            text = "Continue",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = Accent
-                        )
-                        Text(
-                            text = job.name.ifBlank { job.sourceName.substringBeforeLast(".") },
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = TextPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = "$stageLabel • ${job.clips.size} clip${if (job.clips.size == 1) "" else "s"}",
-                            fontSize = 12.sp,
-                            color = TextSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    Box(
-                        modifier = Modifier
-                            .size(40.dp)
-                            .clip(CircleShape)
-                            .background(Accent),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.PlayArrow,
-                            contentDescription = "Continue project",
-                            tint = OnAccent,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-                }
-            }
-        }
-
-        // NAVIGATION ROWS: QUEUE, MY EXPORTS, SETTINGS AND DIAGNOSTICS
-        item {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(Surface)
-                    .border(1.dp, DividerColor, RoundedCornerShape(16.dp)),
-                verticalArrangement = Arrangement.spacedBy(0.dp)
-            ) {
-                HomeActionRow(
-                    icon = Icons.Default.Queue,
-                    title = "Queue",
-                    subtitle = if (activeQueueCount > 0) "$activeQueueCount active" else "Background renders",
-                    badgeCount = activeQueueCount,
-                    badgeColor = Accent,
-                    onClick = { viewModel.openQueueScreen() },
-                    modifier = Modifier.testTag("home_queue_row")
-                )
-                Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(DividerColor))
-                HomeActionRow(
-                    icon = Icons.Default.VideoLibrary,
-                    title = "My exports",
-                    subtitle = "${storageSummary.fileCount} saved video${if (storageSummary.fileCount == 1) "" else "s"} • $mbText MB",
-                    badgeCount = 0,
-                    badgeColor = Accent,
-                    onClick = { viewModel.openMyExports() },
-                    modifier = Modifier.testTag("home_my_exports_row")
-                )
-                Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(DividerColor))
-                val errorCount = errorEntries.size
-                HomeActionRow(
-                    icon = Icons.Default.BugReport,
-                    title = "Settings and Diagnostics",
-                    subtitle = if (errorCount > 0) "$errorCount logged event${if (errorCount == 1) "" else "s"}" else "Logs and error history",
-                    badgeCount = errorCount,
-                    badgeColor = if (errorEntries.any { it.severity == com.example.util.AppErrorSeverity.ERROR }) ErrorRed else Raised,
-                    onClick = { viewModel.openSettingsDiagnostics() },
-                    modifier = Modifier.testTag("home_settings_diagnostics_row")
-                )
-            }
-        }
-
-        // RECENT PROJECTS HEADER
-        item {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 4.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Recent projects",
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = TextPrimary
-                )
-                Text(
-                    text = "${recentProjects.size}",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = TextSecondary
-                )
-            }
-        }
-
-        if (recentProjects.isEmpty()) {
-            item {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(Surface)
-                        .padding(20.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.FolderSpecial,
-                        contentDescription = null,
-                        tint = TextSecondary,
-                        modifier = Modifier.size(30.dp)
-                    )
-                    Text(
-                        text = "No recent projects yet",
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = TextPrimary
-                    )
-                    Text(
-                        text = "Tap New video above to pick a recording and start clipping.",
-                        fontSize = 12.sp,
-                        color = TextSecondary
-                    )
-                }
-            }
-        } else {
-            items(recentProjects, key = { it.id }) { project ->
-                RecentProjectRow(
-                    project = project,
-                    getFrameAt = { uri, ms ->
-                        viewModel.thumbnailRepository.getFrameAt(uri, ms, 240, 160)
-                    },
-                    onResume = { viewModel.resumeProjectFromHome(project.id) },
-                    onRename = {
-                        projectForRename = project
-                        renameInput = project.name.ifBlank { project.sourceName.substringBeforeLast(".") }
-                    },
-                    onDuplicate = {
-                        viewModel.duplicateProject(project.id)
-                        Toast.makeText(context, "Duplicated project", Toast.LENGTH_SHORT).show()
-                    },
-                    onDelete = {
-                        projectForDelete = project
-                        alsoDeleteExportsChecked = false
-                    }
-                )
-            }
-        }
     }
 
-    // RENAME PROJECT DIALOG
+    // RENAME DIALOG
     projectForRename?.let { target ->
         AlertDialog(
             onDismissRequest = { projectForRename = null },
-            title = {
-                Text("Rename project", color = TextPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-            },
+            title = { Text("Rename project", color = TextPrimary, fontWeight = FontWeight.Bold) },
             text = {
                 OutlinedTextField(
                     value = renameInput,
                     onValueChange = { renameInput = it },
                     singleLine = true,
+                    label = { Text("Project name") },
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedTextColor = TextPrimary,
                         unfocusedTextColor = TextPrimary,
                         focusedBorderColor = Accent,
-                        unfocusedBorderColor = DividerColor,
-                        cursorColor = Accent
+                        unfocusedBorderColor = Raised
                     ),
                     modifier = Modifier
                         .fillMaxWidth()
@@ -425,23 +721,18 @@ fun HomeScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        if (renameInput.isNotBlank()) {
-                            viewModel.renameProject(target.id, renameInput)
-                        }
+                        viewModel.renameProject(target.id, renameInput)
                         projectForRename = null
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = OnAccent),
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.height(48.dp)
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.testTag("rename_project_confirm_button")
                 ) {
                     Text("Save", fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
-                TextButton(
-                    onClick = { projectForRename = null },
-                    modifier = Modifier.height(48.dp)
-                ) {
+                TextButton(onClick = { projectForRename = null }) {
                     Text("Cancel", color = TextSecondary)
                 }
             },
@@ -449,40 +740,34 @@ fun HomeScreen(
         )
     }
 
-    // DELETE PROJECT DIALOG (WITH CHECKBOX "Also delete its exported videos")
+    // DELETE DIALOG
     projectForDelete?.let { target ->
-        val hasExportedOutputs = target.clips.any { c -> c.outputs.any { !it.fileDeleted } }
+        val hasOutputs = target.clips.any { clip -> clip.outputs.any { !it.fileDeleted } }
         AlertDialog(
             onDismissRequest = { projectForDelete = null },
-            title = {
-                Text("Delete project?", color = TextPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-            },
+            title = { Text("Delete project?", color = TextPrimary, fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "Remove \"${target.name.ifBlank { target.sourceName }}\" from recent projects?",
+                        text = "Remove \"${target.name.ifBlank { target.sourceName }}\" from Recent?",
                         fontSize = 14.sp,
                         color = TextSecondary
                     )
-                    if (hasExportedOutputs) {
+                    if (hasOutputs) {
                         Row(
+                            verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(Raised)
                                 .clickable { alsoDeleteExportsChecked = !alsoDeleteExportsChecked }
-                                .padding(horizontal = 8.dp, vertical = 6.dp)
-                                .testTag("delete_project_also_exports_row"),
-                            verticalAlignment = Alignment.CenterVertically
+                                .padding(vertical = 4.dp)
                         ) {
                             Checkbox(
                                 checked = alsoDeleteExportsChecked,
                                 onCheckedChange = { alsoDeleteExportsChecked = it },
-                                colors = CheckboxDefaults.colors(checkedColor = Accent, checkmarkColor = OnAccent)
+                                colors = CheckboxDefaults.colors(checkedColor = ErrorRed)
                             )
-                            Spacer(Modifier.width(6.dp))
                             Text(
-                                text = "Also delete its exported videos",
+                                text = "Also delete exported video files from device",
                                 fontSize = 13.sp,
                                 color = TextPrimary
                             )
@@ -493,98 +778,421 @@ fun HomeScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        viewModel.deleteProject(target.id, alsoDeleteExportsChecked)
+                        viewModel.deleteProject(target.id, alsoDeleteExports = alsoDeleteExportsChecked)
                         projectForDelete = null
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = ErrorRed, contentColor = TextPrimary),
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier
-                        .height(48.dp)
-                        .testTag("confirm_delete_project_button")
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.testTag("delete_project_confirm_button")
                 ) {
                     Text("Delete", fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
-                TextButton(
-                    onClick = { projectForDelete = null },
-                    modifier = Modifier.height(48.dp)
-                ) {
+                TextButton(onClick = { projectForDelete = null }) {
                     Text("Cancel", color = TextSecondary)
                 }
             },
             containerColor = Surface
         )
     }
+
+    playingExportDialogItem?.let { (queueEntry, mediaItem) ->
+        InAppExportPlayerDialog(
+            item = mediaItem,
+            onDismiss = { playingExportDialogItem = null },
+            onDelete = {
+                viewModel.deleteExportQueueItem(queueEntry)
+                playingExportDialogItem = null
+            }
+        )
+    }
+
+    if (showHomeNotificationRationale) {
+        AlertDialog(
+            onDismissRequest = {
+                showHomeNotificationRationale = false
+                viewModel.onNotificationPermissionResult(false)
+                viewModel.startAllDeferredExports()
+            },
+            title = { Text("Allow export notifications?", color = TextPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    text = "Allow notifications so Clip Farm can display live progress and a Cancel button while processing your queue. If skipped, progress stays visible here in the app.",
+                    fontSize = 14.sp,
+                    color = TextSecondary
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showHomeNotificationRationale = false
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        } else {
+                            viewModel.startAllDeferredExports()
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = OnAccent),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.testTag("home_notification_allow_button")
+                ) {
+                    Text("Allow notifications", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showHomeNotificationRationale = false
+                        viewModel.onNotificationPermissionResult(false)
+                        viewModel.startAllDeferredExports()
+                    },
+                    modifier = Modifier.testTag("home_notification_skip_button")
+                ) {
+                    Text("Continue in app", color = TextSecondary)
+                }
+            },
+            containerColor = Surface,
+            modifier = Modifier.testTag("home_notification_rationale_dialog")
+        )
+    }
+
+    if (showBatteryOptimizationPrompt) {
+        AlertDialog(
+            onDismissRequest = { viewModel.dismissBatteryOptimizationPrompt() },
+            title = {
+                Text(
+                    text = "Keep exports running reliably",
+                    color = TextPrimary,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = "Android battery optimization can stop long video exports when you leave the app. Exempt Clip Farm to keep background renders running.",
+                    fontSize = 14.sp,
+                    color = TextSecondary
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.dismissBatteryOptimizationPrompt()
+                        runCatching {
+                            context.startActivity(com.example.export.BatteryOptimizationHelper.buildRequestExemptionIntent(context))
+                        }.onFailure {
+                            runCatching {
+                                context.startActivity(com.example.export.BatteryOptimizationHelper.buildFallbackSettingsIntent())
+                            }.onFailure { e ->
+                                AppErrorReporter.report(
+                                    source = "HomeScreen.BatteryOptimization",
+                                    throwable = e,
+                                    userMessage = "Could not open battery optimization settings: ${e.localizedMessage}"
+                                )
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = OnAccent),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.testTag("home_battery_opt_allow_button")
+                ) {
+                    Text("Allow unrestricted", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { viewModel.dismissBatteryOptimizationPrompt() },
+                    modifier = Modifier.testTag("home_battery_opt_dismiss_button")
+                ) {
+                    Text("Not now", color = TextSecondary)
+                }
+            },
+            containerColor = Surface,
+            modifier = Modifier.testTag("home_battery_optimization_dialog")
+        )
+    }
 }
 
 @Composable
-private fun HomeActionRow(
+private fun HomeExportQueueRow(
+    item: ExportQueueItem,
+    onPlay: () -> Unit,
+    onShare: () -> Unit,
+    onDelete: () -> Unit,
+    onRetry: () -> Unit,
+    onCancel: () -> Unit
+) {
+    val (stateLabel, stateColor) = when (item.status) {
+        QueueItemStatus.QUEUED -> (if (item.runLater) "Waiting (Run later)" else "Waiting") to Amber
+        QueueItemStatus.RUNNING -> "Processing ${item.progressPercent}%" to Accent
+        QueueItemStatus.DONE -> "Done" to Accent
+        QueueItemStatus.FAILED -> "Failed" to ErrorRed
+        QueueItemStatus.INTERRUPTED -> "Interrupted" to Amber
+        QueueItemStatus.CANCELLED -> "Cancelled" to TextSecondary
+    }
+    val clipDuration = (item.endMs - item.startMs).coerceAtLeast(0L)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(Surface)
+            .border(1.dp, DividerColor, RoundedCornerShape(16.dp))
+            .then(if (item.status == QueueItemStatus.DONE) Modifier.clickable(onClick = onPlay) else Modifier)
+            .padding(14.dp)
+            .testTag("home_export_item_${item.id}"),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = item.projectName.ifBlank { item.sourceName.substringBeforeLast(".") },
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "${item.clipTitle} · ${TimeUtil.formatMs(clipDuration)}",
+                    fontSize = 12.sp,
+                    color = TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(stateColor.copy(alpha = 0.16f))
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                    .testTag("home_export_status_${item.id}")
+            ) {
+                Text(
+                    text = stateLabel,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = stateColor
+                )
+            }
+        }
+
+        if (item.status == QueueItemStatus.RUNNING || item.status == QueueItemStatus.QUEUED) {
+            LinearProgressIndicator(
+                progress = { (item.progressPercent / 100f).coerceIn(0f, 1f) },
+                color = if (item.isCoolingDown) Amber else Accent,
+                trackColor = Raised,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(3.dp))
+                    .testTag("home_export_progress_${item.id}")
+            )
+            val detailText = when {
+                item.status == QueueItemStatus.RUNNING -> item.phaseMessage
+                !item.waitingReason.isNullOrBlank() -> item.waitingReason
+                else -> item.phaseMessage
+            }
+            Text(
+                text = detailText,
+                fontSize = 12.sp,
+                color = if (item.isCoolingDown) Amber else TextSecondary,
+                modifier = Modifier.testTag("home_export_stage_${item.id}")
+            )
+        }
+
+        if (item.status == QueueItemStatus.DONE && !item.savedLocation.isNullOrBlank()) {
+            Text(
+                text = "Saved to ${item.savedLocation}",
+                fontSize = 12.sp,
+                color = Accent,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.testTag("home_export_location_${item.id}")
+            )
+        }
+
+        if ((item.status == QueueItemStatus.FAILED || item.status == QueueItemStatus.INTERRUPTED) && !item.errorMessage.isNullOrBlank()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background((if (item.status == QueueItemStatus.INTERRUPTED) Amber else ErrorRed).copy(alpha = 0.12f))
+                    .padding(10.dp)
+                    .testTag("home_export_error_${item.id}"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.ErrorOutline,
+                    contentDescription = "Export status detail",
+                    tint = if (item.status == QueueItemStatus.INTERRUPTED) Amber else ErrorRed,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = item.errorMessage,
+                    fontSize = 12.sp,
+                    color = if (item.status == QueueItemStatus.INTERRUPTED) Amber else ErrorRed,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            when (item.status) {
+                QueueItemStatus.QUEUED, QueueItemStatus.RUNNING -> {
+                    HomeExportActionChip(
+                        icon = Icons.Default.Close,
+                        label = "Cancel",
+                        tint = TextPrimary,
+                        onClick = onCancel,
+                        modifier = Modifier.testTag("home_export_cancel_${item.id}")
+                    )
+                }
+                QueueItemStatus.FAILED, QueueItemStatus.INTERRUPTED, QueueItemStatus.CANCELLED -> {
+                    HomeExportActionChip(
+                        icon = Icons.Default.Refresh,
+                        label = "Retry",
+                        tint = Accent,
+                        onClick = onRetry,
+                        modifier = Modifier.testTag("home_export_retry_${item.id}")
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    HomeExportActionChip(
+                        icon = Icons.Default.Delete,
+                        label = "Delete",
+                        tint = ErrorRed,
+                        onClick = onDelete,
+                        modifier = Modifier.testTag("home_export_delete_${item.id}")
+                    )
+                }
+                QueueItemStatus.DONE -> {
+                    HomeExportActionChip(
+                        icon = Icons.Default.PlayArrow,
+                        label = "Play",
+                        tint = Accent,
+                        onClick = onPlay,
+                        modifier = Modifier.testTag("home_export_play_${item.id}")
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    HomeExportActionChip(
+                        icon = Icons.Default.Share,
+                        label = "Share",
+                        tint = TextPrimary,
+                        onClick = onShare,
+                        modifier = Modifier.testTag("home_export_share_${item.id}")
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    HomeExportActionChip(
+                        icon = Icons.Default.Delete,
+                        label = "Delete",
+                        tint = ErrorRed,
+                        onClick = onDelete,
+                        modifier = Modifier.testTag("home_export_delete_${item.id}")
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HomeExportActionChip(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
-    title: String,
-    subtitle: String,
-    badgeCount: Int,
-    badgeColor: androidx.compose.ui.graphics.Color,
+    label: String,
+    tint: Color,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Row(
         modifier = modifier
-            .fillMaxWidth()
+            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(Raised)
+            .border(1.dp, DividerColor, RoundedCornerShape(10.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 14.dp),
+            .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp)
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
     ) {
-        Box(
-            modifier = Modifier
-                .size(38.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(Raised),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = title,
-                tint = Accent,
-                modifier = Modifier.size(20.dp)
-            )
-        }
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = title,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = TextPrimary
-            )
-            Text(
-                text = subtitle,
-                fontSize = 12.sp,
-                color = TextSecondary
-            )
-        }
-        if (badgeCount > 0) {
-            Box(
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .background(badgeColor)
-                    .padding(horizontal = 8.dp, vertical = 2.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = "$badgeCount",
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = if (badgeColor == Accent) OnAccent else TextPrimary
-                )
-            }
-        }
         Icon(
-            imageVector = Icons.Default.ChevronRight,
-            contentDescription = null,
-            tint = TextSecondary,
-            modifier = Modifier.size(18.dp)
+            imageVector = icon,
+            contentDescription = label,
+            tint = tint,
+            modifier = Modifier.size(16.dp)
         )
+        Text(
+            text = label,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = tint
+        )
+    }
+}
+
+private fun resolveExportedItem(
+    queueItem: ExportQueueItem,
+    deviceExports: List<ExportedVideoItem>
+): ExportedVideoItem? {
+    val uriStr = queueItem.outputUriString?.takeIf { it.isNotBlank() }
+        ?: queueItem.outputFilePath?.takeIf { it.isNotBlank() }?.let { Uri.fromFile(File(it)).toString() }
+    if (uriStr != null) {
+        deviceExports.find { it.uriString == uriStr }?.let { return it }
+        return ExportedVideoItem(
+            id = queueItem.createdAt,
+            uriString = uriStr,
+            displayName = queueItem.outputDisplayName ?: "${queueItem.projectName} - ${queueItem.clipTitle}.mp4",
+            durationMs = (queueItem.endMs - queueItem.startMs).coerceAtLeast(0L),
+            sizeBytes = queueItem.outputFilePath?.let { File(it).takeIf { f -> f.exists() }?.length() } ?: 0L,
+            width = 0,
+            height = 0,
+            dateAddedSec = queueItem.updatedAt / 1000L
+        )
+    }
+    return null
+}
+
+private fun shareExportQueueItem(
+    context: android.content.Context,
+    item: ExportQueueItem,
+    deviceExports: List<ExportedVideoItem>
+) {
+    val resolved = resolveExportedItem(item, deviceExports)
+    if (resolved == null) {
+        Toast.makeText(context, "Exported video file not found", Toast.LENGTH_SHORT).show()
+        return
+    }
+    try {
+        val rawUri = Uri.parse(resolved.uriString)
+        val shareUri = if (rawUri.scheme == "file" && rawUri.path != null) {
+            FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                File(rawUri.path!!)
+            )
+        } else {
+            rawUri
+        }
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "video/mp4"
+            putExtra(Intent.EXTRA_STREAM, shareUri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(shareIntent, "Share exported video"))
+    } catch (e: Exception) {
+        AppErrorReporter.report("HomeScreen.share", e, "Could not share exported video: ${e.localizedMessage}")
     }
 }
 
@@ -598,129 +1206,117 @@ private fun RecentProjectRow(
     onDuplicate: () -> Unit,
     onDelete: () -> Unit
 ) {
-    var showMenu by remember { mutableStateOf(false) }
+    var menuExpanded by remember { mutableStateOf(false) }
 
-    val (statusLabel, statusTint) = remember(project) {
-        when {
-            project.clips.any { it.status == ClipStatus.FAILED } -> "Failed" to ErrorRed
-            project.inReviewStage -> "Result" to Accent
-            project.inStudioStage -> "Studio" to Accent
-            project.clips.any { it.outdated } -> "Out of date" to Amber
-            else -> {
-                val step = wizardSteps.find { it.id == project.currentStepId }?.title ?: "Draft"
-                step to TextSecondary
-            }
-        }
+    val dateStr = remember(project.lastEditedAt) {
+        SimpleDateFormat("MMM d", Locale.US).format(Date(project.lastEditedAt))
     }
-    val dateFormatted = remember(project.lastEditedAt) {
-        SimpleDateFormat("MMM d, HH:mm", Locale.US).format(Date(project.lastEditedAt))
+    val clipLengthMs = remember(project.clips, project.sourceDurationMs) {
+        val active = project.clips.find { it.id == project.activeClipId } ?: project.clips.firstOrNull()
+        if (active != null) (active.endMs - active.startMs).coerceAtLeast(0L) else project.sourceDurationMs
     }
+    val allExported = project.clips.isNotEmpty() &&
+        project.clips.all { it.status == ClipStatus.DONE && !it.outdated && it.outputs.any { o -> !o.fileDeleted } }
+    val stepChipLabel = if (allExported) {
+        "Exported"
+    } else {
+        wizardSteps.find { it.id == project.currentStepId }?.title ?: "Cut"
+    }
+    val chipColor = if (allExported) Accent else TextSecondary
 
-    Box(
+    Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(Surface)
-            .border(1.dp, DividerColor, RoundedCornerShape(14.dp))
             .combinedClickable(
                 onClick = onResume,
-                onLongClick = { showMenu = true }
+                onLongClick = { menuExpanded = true }
             )
-            .padding(12.dp)
-            .testTag("recent_project_card_${project.id}")
+            .padding(vertical = 10.dp)
+            .testTag("project_card_${project.id}"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            ProjectThumbnailBox(
-                sourceUri = project.sourceUri,
-                timeMs = project.clips.firstOrNull()?.startMs ?: 1000L,
-                getFrameAt = getFrameAt
+        ProjectThumbnailBox(
+            sourceUri = project.sourceUri,
+            timeMs = project.clips.firstOrNull()?.startMs ?: 1000L,
+            getFrameAt = getFrameAt
+        )
+
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(
+                text = project.name.ifBlank { project.sourceName.substringBeforeLast(".") },
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
+            Text(
+                text = "$dateStr · ${TimeUtil.formatMs(clipLengthMs)}",
+                fontSize = 12.sp,
+                color = TextSecondary
+            )
+        }
+
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .background(Surface)
+                .border(1.dp, DividerColor, RoundedCornerShape(8.dp))
+                .padding(horizontal = 8.dp, vertical = 4.dp)
+        ) {
+            Text(
+                text = stepChipLabel,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+                color = chipColor
+            )
+        }
+
+        Box {
+            IconButton(
+                onClick = { menuExpanded = true },
+                modifier = Modifier
+                    .size(48.dp)
+                    .testTag("project_menu_${project.id}")
             ) {
-                Text(
-                    text = project.name.ifBlank { project.sourceName.substringBeforeLast(".") },
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = TextPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                Icon(
+                    imageVector = Icons.Default.MoreVert,
+                    contentDescription = "Project menu",
+                    tint = TextSecondary,
+                    modifier = Modifier.size(18.dp)
                 )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(Raised)
-                            .padding(horizontal = 6.dp, vertical = 2.dp)
-                    ) {
-                        Text(
-                            text = statusLabel,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = statusTint
-                        )
-                    }
-                    Text(
-                        text = "${project.clips.size} clip${if (project.clips.size == 1) "" else "s"} • $dateFormatted",
-                        fontSize = 12.sp,
-                        color = TextSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
             }
 
-            Box {
-                IconButton(
-                    onClick = { showMenu = true },
-                    modifier = Modifier
-                        .size(48.dp)
-                        .testTag("recent_project_menu_${project.id}")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.MoreVert,
-                        contentDescription = "Project options",
-                        tint = TextSecondary
-                    )
-                }
-                DropdownMenu(
-                    expanded = showMenu,
-                    onDismissRequest = { showMenu = false },
-                    modifier = Modifier.background(Raised)
-                ) {
-                    DropdownMenuItem(
-                        text = { Text("Rename", color = TextPrimary, fontSize = 13.sp) },
-                        leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null, tint = Accent) },
-                        onClick = {
-                            showMenu = false
-                            onRename()
-                        }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Duplicate", color = TextPrimary, fontSize = 13.sp) },
-                        leadingIcon = { Icon(Icons.Default.ContentCopy, contentDescription = null, tint = Accent) },
-                        onClick = {
-                            showMenu = false
-                            onDuplicate()
-                        }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Delete project", color = ErrorRed, fontSize = 13.sp) },
-                        leadingIcon = { Icon(Icons.Default.Delete, contentDescription = null, tint = ErrorRed) },
-                        onClick = {
-                            showMenu = false
-                            onDelete()
-                        }
-                    )
-                }
+            DropdownMenu(
+                expanded = menuExpanded,
+                onDismissRequest = { menuExpanded = false },
+                modifier = Modifier.background(Raised)
+            ) {
+                DropdownMenuItem(
+                    text = { Text("Rename", color = TextPrimary, fontSize = 14.sp) },
+                    leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null, tint = TextPrimary) },
+                    onClick = {
+                        menuExpanded = false
+                        onRename()
+                    }
+                )
+                DropdownMenuItem(
+                    text = { Text("Duplicate", color = TextPrimary, fontSize = 14.sp) },
+                    leadingIcon = { Icon(Icons.Default.ContentCopy, contentDescription = null, tint = TextPrimary) },
+                    onClick = {
+                        menuExpanded = false
+                        onDuplicate()
+                    }
+                )
+                DropdownMenuItem(
+                    text = { Text("Delete", color = ErrorRed, fontSize = 14.sp) },
+                    leadingIcon = { Icon(Icons.Default.Delete, contentDescription = null, tint = ErrorRed) },
+                    onClick = {
+                        menuExpanded = false
+                        onDelete()
+                    }
+                )
             }
         }
     }
@@ -732,20 +1328,24 @@ private fun ProjectThumbnailBox(
     timeMs: Long,
     getFrameAt: suspend (String, Long) -> Bitmap?
 ) {
-    val bmp by produceState<Bitmap?>(initialValue = null, key1 = sourceUri, key2 = timeMs) {
-        value = if (sourceUri.isNotBlank()) getFrameAt(sourceUri, timeMs) else null
+    val thumb by produceState<Bitmap?>(initialValue = null, sourceUri, timeMs) {
+        if (sourceUri.isNotBlank()) {
+            value = getFrameAt(sourceUri, timeMs)
+        }
     }
     Box(
         modifier = Modifier
-            .size(width = 64.dp, height = 48.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .background(Raised),
+            .size(width = 56.dp, height = 56.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(Raised)
+            .border(1.dp, DividerColor, RoundedCornerShape(12.dp)),
         contentAlignment = Alignment.Center
     ) {
+        val bmp = thumb
         if (bmp != null) {
             Image(
-                bitmap = bmp!!.asImageBitmap(),
-                contentDescription = null,
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = "Project thumbnail",
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
             )

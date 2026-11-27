@@ -3,26 +3,14 @@ package com.example.ui
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Queue
-import androidx.compose.material3.Icon
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -31,54 +19,35 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
-import com.example.domain.model.QueueJobStatus
 import com.example.domain.model.WizardStep
+import com.example.domain.model.wizardSteps
 import com.example.export.ExportState
 import com.example.ui.components.ErrorBannerHost
-import com.example.ui.components.QueueMiniBar
 import com.example.ui.components.WizardNavBottomBar
 import com.example.ui.components.WizardStepBar
-import com.example.ui.screens.CaptionStudioScreen
 import com.example.ui.screens.CaptionsScreen
 import com.example.ui.screens.ClipScreen
-import com.example.ui.screens.EditModeWrapper
-import com.example.ui.screens.FixEditorScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.ImportScreen
-import com.example.ui.screens.JobScreen
 import com.example.ui.screens.LayoutScreen
 import com.example.ui.screens.MyExportsScreen
 import com.example.ui.screens.OutputScreen
 import com.example.ui.screens.QueueScreen
-import com.example.ui.screens.ReviewGridScreen
-import com.example.ui.screens.ReviewPlayerScreen
 import com.example.ui.screens.SelfTestScreen
 import com.example.ui.screens.SettingsDiagnosticsScreen
-import com.example.ui.screens.ZoomScreen
-import com.example.ui.theme.Accent
 import com.example.ui.theme.AppMotion
 import com.example.ui.theme.Ground
-import com.example.ui.theme.OnAccent
-import com.example.ui.theme.Surface
-import com.example.ui.theme.TextPrimary
-import com.example.ui.theme.TextSecondary
+import com.example.util.TimeUtil
 
 @Composable
 fun ClipFarmApp(
-    viewModel: MainViewModel = viewModel(),
-    openQueueOnLaunch: Boolean = false
+    viewModel: MainViewModel = viewModel()
 ) {
     val context = LocalContext.current
     val navController = rememberNavController()
@@ -87,24 +56,17 @@ fun ClipFarmApp(
     val parityMessage by viewModel.paritySavedMessage.collectAsState()
     val isSelfTestOpen by viewModel.isSelfTestOpen.collectAsState()
     val isHomeOpen by viewModel.isHomeOpen.collectAsState()
+    val isQueueOpen by viewModel.isQueueOpen.collectAsState()
     val isMyExportsOpen by viewModel.isMyExportsOpen.collectAsState()
     val isSettingsDiagnosticsOpen by viewModel.isSettingsDiagnosticsOpen.collectAsState()
-    val isQueueScreenOpen by viewModel.isQueueScreenOpen.collectAsState()
-    val selectedQueueJobId by viewModel.selectedQueueJobId.collectAsState()
-    val editingJobStep by viewModel.editingJobStep.collectAsState()
-    val queueJobs by viewModel.queueJobs.collectAsState()
+    val layoutGestureHudActive by viewModel.layoutGestureHudActive.collectAsState()
     val exportState by viewModel.exportState.collectAsState()
     val selectedImportVideo by viewModel.selectedImportVideo.collectAsState()
-    val isPreparingQueue by viewModel.isPreparingQueue.collectAsState()
+    val canContinueFromClip by viewModel.canContinueFromClip.collectAsState()
+    val clipContinueLengthMs by viewModel.clipContinueLengthMs.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
     val animationsEnabled = AppMotion.rememberAnimationsEnabled()
     var lastExportToastKey by remember { mutableStateOf("IDLE") }
-
-    LaunchedEffect(openQueueOnLaunch) {
-        if (openQueueOnLaunch) {
-            viewModel.openQueueScreen()
-        }
-    }
 
     LaunchedEffect(parityMessage) {
         parityMessage?.let { msg ->
@@ -153,13 +115,6 @@ fun ClipFarmApp(
         }
     }
 
-    val activeQueueCount = queueJobs.count {
-        it.status == QueueJobStatus.QUEUED ||
-            it.status == QueueJobStatus.PREPARING ||
-            it.status == QueueJobStatus.RENDERING ||
-            it.status == QueueJobStatus.READY_TO_REVIEW
-    }
-
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -169,77 +124,41 @@ fun ClipFarmApp(
 
         Box(modifier = Modifier.weight(1f)) {
             when {
-                // 0a-1. JOB STEP EDIT MODE (revisits any wizard step for an existing job)
-                editingJobStep != null -> {
-                    EditModeWrapper(viewModel = viewModel, step = editingJobStep!!)
-                }
-
-                // 0a-2. JOB SCREEN
-                selectedQueueJobId != null -> {
-                    JobScreen(viewModel = viewModel, jobId = selectedQueueJobId!!)
-                }
-
-                // 0a-3. JOBS QUEUE SCREEN
-                isQueueScreenOpen -> {
-                    QueueScreen(viewModel = viewModel)
-                }
-
-                // 0b. SELF-TEST & DIAGNOSTICS SCREEN
                 isSelfTestOpen -> {
                     BackHandler { viewModel.closeSelfTest() }
                     SelfTestScreen(viewModel = viewModel)
                 }
 
-                // 0c. MY EXPORTS SCREEN
+                isQueueOpen -> {
+                    BackHandler { viewModel.closeQueue() }
+                    QueueScreen(viewModel = viewModel)
+                }
+
                 isMyExportsOpen -> {
+                    BackHandler { viewModel.closeMyExports() }
                     MyExportsScreen(viewModel = viewModel)
                 }
 
-                // 0d. SETTINGS & DIAGNOSTICS SCREEN
                 isSettingsDiagnosticsOpen -> {
+                    BackHandler { viewModel.closeSettingsDiagnostics() }
                     SettingsDiagnosticsScreen(viewModel = viewModel)
                 }
 
-                // 0e. HOME SCREEN
                 isHomeOpen -> {
                     HomeScreen(viewModel = viewModel)
                 }
 
-                // 1. CAPTION STUDIO STAGE
-                job != null && job!!.inStudioStage -> {
-                    CaptionStudioScreen(viewModel = viewModel)
-                }
-
-                // 2. REVIEW STAGE
-                job != null && job!!.inReviewStage -> {
-                    val currentJob = job!!
-                    when {
-                        currentJob.reviewActiveClipId != null -> {
-                            ReviewPlayerScreen(viewModel = viewModel, clipId = currentJob.reviewActiveClipId!!)
-                        }
-                        else -> {
-                            ReviewGridScreen(viewModel = viewModel)
-                        }
-                    }
-                }
-
-                // 3. WIZARD STAGE (6 STEPS)
                 else -> {
-                    val stepNumber = when (currentStep) {
-                        WizardStep.IMPORT -> 1
-                        WizardStep.CLIP -> 2
-                        WizardStep.CAPTIONS -> 3
-                        WizardStep.LAYOUT -> 4
-                        WizardStep.ZOOM -> 5
-                        WizardStep.OUTPUT -> 6
-                    }
+                    val totalSteps = wizardSteps.size.coerceAtLeast(1)
+                    val stepNumber = (wizardSteps.indexOf(currentStep).takeIf { it >= 0 } ?: 0) + 1
 
                     var lastStepNumber by remember { mutableIntStateOf(stepNumber) }
                     val isForward = stepNumber >= lastStepNumber
 
                     LaunchedEffect(currentStep) {
                         lastStepNumber = stepNumber
-                        val currentRoute = navController.currentBackStackEntry?.destination?.route
+                        val backStackEntry = navController.currentBackStackEntry ?: return@LaunchedEffect
+                        val currentRoute = backStackEntry.destination.route
                         if (navController.graph.findNode(currentStep.id) != null && currentRoute != currentStep.id) {
                             navController.navigate(currentStep.id) {
                                 popUpTo(navController.graph.startDestinationId) {
@@ -251,8 +170,10 @@ fun ClipFarmApp(
                         }
                     }
 
-                    BackHandler(enabled = !isPreparingQueue) {
-                        if (currentStep == WizardStep.IMPORT) {
+                    BackHandler {
+                        if (currentStep == WizardStep.LAYOUT && layoutGestureHudActive) {
+                            viewModel.setLayoutGestureHudActive(false)
+                        } else if (currentStep == WizardStep.IMPORT) {
                             viewModel.autosaveAndReturnHome()
                         } else {
                             viewModel.prevStep()
@@ -261,12 +182,14 @@ fun ClipFarmApp(
 
                     val isNextEnabled = when (currentStep) {
                         WizardStep.IMPORT -> selectedImportVideo != null || (job != null && job?.sourceUri?.isNotBlank() == true)
-                        WizardStep.CLIP -> job?.clips?.isNotEmpty() == true
+                        WizardStep.CUT -> job?.clips?.isNotEmpty() == true && canContinueFromClip
                         WizardStep.CAPTIONS -> true
                         WizardStep.LAYOUT -> true
-                        WizardStep.ZOOM -> true
-                        WizardStep.OUTPUT -> true
+                        WizardStep.EXPORT -> true
                     }
+
+                    val showWizardBottomBar = currentStep != WizardStep.EXPORT &&
+                        !(currentStep == WizardStep.LAYOUT && layoutGestureHudActive)
 
                     Scaffold(
                         modifier = Modifier.fillMaxSize(),
@@ -275,86 +198,49 @@ fun ClipFarmApp(
                             WizardStepBar(
                                 title = currentStep.title,
                                 stepIndex = stepNumber,
-                                totalSteps = 6,
-                                onBack = if (!isPreparingQueue) {
-                                    {
-                                        if (currentStep == WizardStep.IMPORT) {
-                                            viewModel.autosaveAndReturnHome()
-                                        } else {
-                                            viewModel.prevStep()
-                                        }
+                                totalSteps = totalSteps,
+                                onBack = {
+                                    if (currentStep == WizardStep.LAYOUT && layoutGestureHudActive) {
+                                        viewModel.setLayoutGestureHudActive(false)
+                                    } else if (currentStep == WizardStep.IMPORT) {
+                                        viewModel.autosaveAndReturnHome()
+                                    } else {
+                                        viewModel.prevStep()
                                     }
-                                } else null,
+                                },
                                 onClose = { viewModel.autosaveAndReturnHome() },
                                 onTitleClick = { viewModel.openSelfTest() },
-                                onTitleLongClick = if (currentStep == WizardStep.OUTPUT) {
+                                onTitleLongClick = if (currentStep == WizardStep.EXPORT) {
                                     { viewModel.saveSharpnessTestFrame() }
-                                } else null,
-                                rightContent = if (currentStep == WizardStep.IMPORT) {
-                                    {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                        ) {
-                                            Row(
-                                                modifier = Modifier
-                                                    .clip(RoundedCornerShape(10.dp))
-                                                    .background(Surface)
-                                                    .clickable { viewModel.openQueueScreen() }
-                                                    .padding(horizontal = 10.dp, vertical = 6.dp)
-                                                    .testTag("import_open_queue_button"),
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Default.Queue,
-                                                    contentDescription = "Open Jobs Queue",
-                                                    tint = Accent,
-                                                    modifier = Modifier.size(16.dp)
-                                                )
-                                                if (activeQueueCount > 0) {
-                                                    Spacer(Modifier.width(5.dp))
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .clip(CircleShape)
-                                                            .background(Accent)
-                                                            .padding(horizontal = 6.dp, vertical = 1.dp),
-                                                        contentAlignment = Alignment.Center
-                                                    ) {
-                                                        Text(
-                                                            text = "$activeQueueCount",
-                                                            fontSize = 11.sp,
-                                                            fontWeight = FontWeight.Bold,
-                                                            color = OnAccent
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                            Text(
-                                                text = "1 of 6",
-                                                fontSize = 13.sp,
-                                                fontWeight = FontWeight.Medium,
-                                                color = TextSecondary
-                                            )
-                                        }
-                                    }
                                 } else null
                             )
                         },
                         bottomBar = {
-                            WizardNavBottomBar(
-                                onBack = { viewModel.prevStep() },
-                                onContinue = {
-                                    if (currentStep == WizardStep.IMPORT) {
-                                        viewModel.openSelectedVideoInEditor()
-                                    } else {
-                                        viewModel.nextStep()
-                                    }
-                                },
-                                canGoBack = currentStep != WizardStep.IMPORT,
-                                showContinue = currentStep != WizardStep.OUTPUT,
-                                continueLabel = if (currentStep == WizardStep.IMPORT) "Open in Editor" else "Continue",
-                                continueEnabled = isNextEnabled
-                            )
+                            if (showWizardBottomBar) {
+                                WizardNavBottomBar(
+                                    onBack = { viewModel.prevStep() },
+                                    onContinue = {
+                                        if (currentStep == WizardStep.IMPORT) {
+                                            viewModel.openSelectedVideoInEditor()
+                                        } else {
+                                            viewModel.nextStep()
+                                        }
+                                    },
+                                    canGoBack = currentStep != WizardStep.IMPORT,
+                                    showContinue = true,
+                                    continueLabel = when (currentStep) {
+                                        WizardStep.IMPORT -> "Open in Cut"
+                                        WizardStep.CUT -> if (canContinueFromClip) {
+                                            "Continue · ${TimeUtil.formatMs(clipContinueLengthMs)}"
+                                        } else {
+                                            "Continue"
+                                        }
+                                        else -> "Continue"
+                                    },
+                                    continueEnabled = isNextEnabled,
+                                    modifier = Modifier.navigationBarsPadding()
+                                )
+                            }
                         },
                         containerColor = Ground
                     ) { innerPadding ->
@@ -375,7 +261,7 @@ fun ClipFarmApp(
                                 composable(WizardStep.IMPORT.id) {
                                     ImportScreen(viewModel = viewModel)
                                 }
-                                composable(WizardStep.CLIP.id) {
+                                composable(WizardStep.CUT.id) {
                                     ClipScreen(viewModel = viewModel)
                                 }
                                 composable(WizardStep.CAPTIONS.id) {
@@ -384,10 +270,7 @@ fun ClipFarmApp(
                                 composable(WizardStep.LAYOUT.id) {
                                     LayoutScreen(viewModel = viewModel)
                                 }
-                                composable(WizardStep.ZOOM.id) {
-                                    ZoomScreen(viewModel = viewModel)
-                                }
-                                composable(WizardStep.OUTPUT.id) {
+                                composable(WizardStep.EXPORT.id) {
                                     OutputScreen(viewModel = viewModel)
                                 }
                             }
@@ -395,15 +278,6 @@ fun ClipFarmApp(
                     }
                 }
             }
-        }
-
-        // Persistent Queue Mini-Bar shown on every screen while queue is active
-        if (!isQueueScreenOpen && editingJobStep == null) {
-            QueueMiniBar(
-                queueJobs = queueJobs,
-                onOpenQueue = { viewModel.openQueueScreen() },
-                modifier = Modifier.navigationBarsPadding()
-            )
         }
     }
 }

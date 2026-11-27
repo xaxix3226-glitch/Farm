@@ -1,6 +1,5 @@
 package com.example
 
-import androidx.work.NetworkType
 import com.example.audio.ClipAudioProcessor
 import com.example.audio.LoudnessMeter
 import com.example.domain.caption.HookTitleRenderer
@@ -11,12 +10,9 @@ import com.example.domain.model.HookTitle
 import com.example.domain.model.HookTitleDuration
 import com.example.domain.model.HookTitleStyle
 import com.example.domain.model.JobSettings
-import com.example.domain.model.QueueSettings
-import com.example.domain.model.RunConstraint
 import com.example.domain.model.Word
 import com.example.domain.transcription.SentenceSnapper
 import com.example.export.FadeVideoEffect
-import com.example.export.QueueScheduler
 import com.example.util.SrtExporter
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -99,10 +95,11 @@ class ClipperAndQueueTest {
         val wordsFromWhisper = listOf(
             Word("Earlier.", 400L, 900L),      // 2400..2900 -> rel -2600..-2100 (outside)
             Word("So", 2400L, 2650L),           // 4400..4650 -> rel -600..-350 (outside, start of sentence!)
-            Word("we", 2800L, 3050L),           // 4800..5050 -> rel -200..+50 (mid < 0, outside)
+            Word("we", 2800L, 3050L),           // 4800..5050 -> rel -200..+50 (crosses start boundary -> outside, never cut in half)
             Word("built", 3100L, 3450L),        // 5100..5450 -> rel +100..+450 (inside)
             Word("this", 3500L, 3800L),         // 5500..5800 -> rel +500..+800 (inside)
-            Word("fast", 7600L, 8100L),         // 9600..10100 -> rel 4600..5100 (inside)
+            Word("fast", 7600L, 7950L),         // 9600..9950 -> rel 4600..4950 (strictly inside)
+            Word("straddle", 7960L, 8120L),     // 9960..10120 -> rel 4960..5120 (crosses end boundary -> outside)
             Word("today.", 8150L, 8600L)        // 10150..10600 -> rel 5150..5600 (outside, sentence end!)
         )
 
@@ -119,6 +116,7 @@ class ClipperAndQueueTest {
         assertFalse(tagged[4].outsideClip)
         assertFalse(tagged[5].outsideClip)
         assertTrue(tagged[6].outsideClip)
+        assertTrue(tagged[7].outsideClip)
 
         val suggestions = SentenceSnapper.detectCutEdges(
             clipStartMs = 5000L,
@@ -209,30 +207,5 @@ class ClipperAndQueueTest {
         assertEquals(1.0f, FadeVideoEffect.fadeBrightnessAt(2500L, 5000L, fadeInBlack = true, fadeOutBlack = true), 0.001f)
         assertEquals(0.5f, FadeVideoEffect.fadeBrightnessAt(4850L, 5000L, fadeInBlack = true, fadeOutBlack = true), 0.02f)
         assertEquals(0.0f, FadeVideoEffect.fadeBrightnessAt(5000L, 5000L, fadeInBlack = true, fadeOutBlack = true), 0.001f)
-    }
-
-    @Test
-    fun queueScheduler_computesZeroDelayWhenUnscheduledAndPositiveDelayWhenScheduled() {
-        val unscheduled = QueueSettings(scheduleEnabled = false)
-        assertEquals(0L, QueueScheduler.computeInitialDelayMs(unscheduled, 1_700_000_000_000L))
-
-        val scheduled = QueueSettings(scheduleEnabled = true, startHour = 23, startMinute = 59)
-        val delay = QueueScheduler.computeInitialDelayMs(scheduled, 1_700_000_000_000L)
-        assertTrue(delay in 1L..(24L * 3600L * 1000L))
-    }
-
-    @Test
-    fun queueScheduler_onlineAnytimeAllowsMobileDataWithConnectedConstraint() {
-        val anytimeConstraints = QueueScheduler.buildConstraints(
-            settings = QueueSettings(runWhen = RunConstraint.ANYTIME),
-            requiresOnline = true
-        )
-        assertEquals(NetworkType.CONNECTED, anytimeConstraints.requiredNetworkType)
-
-        val wifiOnlyConstraints = QueueScheduler.buildConstraints(
-            settings = QueueSettings(runWhen = RunConstraint.WIFI_ONLY),
-            requiresOnline = true
-        )
-        assertEquals(NetworkType.UNMETERED, wifiOnlyConstraints.requiredNetworkType)
     }
 }

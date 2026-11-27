@@ -34,8 +34,8 @@ object SentenceSnapper {
         return wordsRelativeToPaddedStart.map { w ->
             val relStart = w.startMs + shift
             val relEnd = w.endMs + shift
-            val mid = (relStart + relEnd) / 2L
-            val isOutside = mid < 0L || mid > clipDur
+            // Never cut a word in half at the trim edges: the whole word must stay within clip bounds.
+            val isOutside = relStart < 0L || relEnd > clipDur
             w.copy(
                 startMs = relStart,
                 endMs = relEnd,
@@ -59,8 +59,7 @@ object SentenceSnapper {
         return words.map { w ->
             val newRelStart = w.startMs + shift
             val newRelEnd = w.endMs + shift
-            val mid = (newRelStart + newRelEnd) / 2L
-            val isOutside = mid < 0L || mid > clipDur
+            val isOutside = newRelStart < 0L || newRelEnd > clipDur
             w.copy(
                 startMs = newRelStart,
                 endMs = newRelEnd,

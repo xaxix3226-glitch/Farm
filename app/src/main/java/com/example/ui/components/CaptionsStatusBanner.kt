@@ -30,7 +30,7 @@ import com.example.ui.theme.Raised
 import com.example.ui.theme.TextPrimary
 
 /**
- * Slim status banner shown on Layout, Zoom, and Output steps while background
+ * Slim status banner shown on Layout and Output steps while background
  * caption transcription is running or when it has failed.
  */
 @Composable

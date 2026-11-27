@@ -260,4 +260,98 @@ class LayoutGeometryTest {
         assertTrue(crop.right <= 1920f)
         assertTrue(crop.bottom <= 1080f)
     }
+
+    @Test
+    fun testCanvasLayout_fittedDefaultAndBackgroundNone() {
+        val layout = Layout.Canvas()
+        val calc = layoutRects(
+            layout = layout,
+            srcW = 1920,
+            srcH = 1080,
+            dstW = 1080,
+            dstH = 1920,
+            aspect = AspectRatio.NINE_SIXTEEN
+        )
+
+        assertEquals(2, calc.layers.size)
+        val bg = calc.layers[0]
+        val fg = calc.layers[1]
+
+        assertEquals(LayerType.BACKGROUND_NONE, bg.type)
+        assertEquals(0xFF000000L, bg.solidColor)
+
+        assertEquals(LayerType.FOREGROUND, fg.type)
+        // Landscape 16:9 fitted into 1080x1920 -> full width 1080, height 607.5, centered vertically
+        assertEquals(1080f, fg.dstWidth, 0.5f)
+        assertEquals(607.5f, fg.dstHeight, 0.5f)
+        assertEquals(0f, fg.dstLeft, 0.5f)
+        assertEquals(1080f, fg.dstRight, 0.5f)
+        assertEquals((1920f - 607.5f) / 2f, fg.dstTop, 0.5f)
+    }
+
+    @Test
+    fun testCanvasLayout_coverScaleAndPinchClamping() {
+        val overScaled = com.example.util.computeCanvasPlacement(
+            window = VideoWindow(scale = 99f, panX = 0.5f, panY = 0.5f),
+            srcW = 1920,
+            srcH = 1080,
+            dstW = 1080,
+            dstH = 1920
+        )
+        // coverScale for 16:9 inside 9:16 is 1920 / 607.5 = 3.1605
+        assertEquals(1920f / 607.5f, overScaled.coverScale, 0.01f)
+        assertEquals(overScaled.coverScale, overScaled.clampedScale, 0.001f)
+        assertEquals(1920f, overScaled.dstHeight, 1f)
+        assertTrue(overScaled.dstWidth >= 1080f)
+
+        // When zoomed wider than frame (at coverScale), extreme pan cannot expose an empty edge
+        val pannedLeftEdge = com.example.util.computeCanvasPlacement(
+            window = VideoWindow(scale = overScaled.coverScale, panX = 0f, panY = 0f),
+            srcW = 1920,
+            srcH = 1080,
+            dstW = 1080,
+            dstH = 1920
+        )
+        assertTrue("Left edge must not expose empty space (<= 0)", pannedLeftEdge.dstLeft <= 0.5f)
+        assertTrue("Right edge must not expose empty space (>= 1080)", pannedLeftEdge.dstRight >= 1079.5f)
+        assertTrue("Top edge must not expose empty space (<= 0)", pannedLeftEdge.dstTop <= 0.5f)
+        assertTrue("Bottom edge must not expose empty space (>= 1920)", pannedLeftEdge.dstBottom >= 1919.5f)
+
+        // When fitted vertically (scale = 1.0), vertical pan stays strictly inside frame [0..1920]
+        val fittedMovedTop = com.example.util.computeCanvasPlacement(
+            window = VideoWindow(scale = 1.0f, panX = 0.5f, panY = 0.0f),
+            srcW = 1920,
+            srcH = 1080,
+            dstW = 1080,
+            dstH = 1920
+        )
+        assertEquals(0f, fittedMovedTop.dstTop, 0.5f)
+        assertEquals(607.5f, fittedMovedTop.dstBottom, 0.5f)
+    }
+
+    @Test
+    fun testCanvasLayout_rotationAndFlipSwapEffectiveDimensionsAndClampCornerRadius() {
+        assertEquals(0, com.example.util.normalizeQuarterRotation(0))
+        assertEquals(90, com.example.util.normalizeQuarterRotation(90))
+        assertEquals(270, com.example.util.normalizeQuarterRotation(-90))
+        assertEquals(0, com.example.util.normalizeQuarterRotation(360))
+
+        // 1920x1080 rotated 90 degrees becomes portrait (1080x1920), fitting 1080x1920 exactly at scale=1
+        val rotated = com.example.util.computeCanvasPlacement(
+            window = VideoWindow(rotationDeg = 90, flipHorizontal = true, cornerRadiusDp = 40f),
+            srcW = 1920,
+            srcH = 1080,
+            dstW = 1080,
+            dstH = 1920
+        )
+        assertEquals(90, rotated.rotationDeg)
+        assertTrue(rotated.flipHorizontal)
+        assertEquals(1080f, rotated.effectiveSourceWidth, 0.1f)
+        assertEquals(1920f, rotated.effectiveSourceHeight, 0.1f)
+        assertEquals(1080f, rotated.dstWidth, 0.5f)
+        assertEquals(1920f, rotated.dstHeight, 0.5f)
+        assertEquals(1.0f, rotated.coverScale, 0.01f)
+        assertEquals(40f, rotated.cornerRadiusDp, 0.01f)
+        assertTrue(rotated.cornerRadiusPx > 0f)
+    }
 }

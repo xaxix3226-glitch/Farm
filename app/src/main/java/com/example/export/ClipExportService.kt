@@ -300,15 +300,6 @@ class ClipExportService : Service() {
                     }
 
                     if (isActive) {
-                        jobRepository.currentJob.value?.let { currentJob ->
-                            jobRepository.saveImmediately(
-                                currentJob.copy(
-                                    inReviewStage = true,
-                                    reviewActiveClipId = null,
-                                    reviewOpenFixEditor = false
-                                )
-                            )
-                        }
                         _exportState.value = ExportState.Completed(results)
                         updateNotification("Export completed! ${results.count { it.isSuccess }} clips ready.", 100)
                     }

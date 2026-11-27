@@ -57,7 +57,7 @@ object HookTitleRenderer {
         timeMs: Long,
         frameW: Int,
         frameH: Int,
-        captionPosY: Float = 0.82f,
+        captionPosY: Float = CaptionSafeZones.DEFAULT_SAFE_CAPTION_Y,
         captionsEnabled: Boolean = true
     ) {
         if (!isVisibleAt(hookTitle, timeMs) || frameW <= 0 || frameH <= 0) return
@@ -83,8 +83,8 @@ object HookTitleRenderer {
             AppErrorReporter.report("HookTitleRenderer.resolveFont", t, AppErrorSeverity.WARNING, showBanner = false)
             Typeface.DEFAULT_BOLD
         }
-        val is916 = frameH >= frameW
-        val fontSizePx = frameH * (if (is916) 0.030f else 0.042f)
+        val refH = frameW * 1.7777778f
+        val fontSizePx = minOf(refH * 0.030f, frameH * 0.060f)
         textPaint.typeface = typeface
         textPaint.textSize = fontSizePx
         textPaint.textAlign = Paint.Align.CENTER
@@ -117,8 +117,8 @@ object HookTitleRenderer {
         val centerY = frameH * safeYFrac
 
         val padH = frameW * 0.032f
-        val padV = frameH * 0.012f
-        val cornerRadius = frameH * 0.014f
+        val padV = fontSizePx * 0.36f
+        val cornerRadius = fontSizePx * 0.42f
 
         when (hookTitle.style) {
             HookTitleStyle.WHITE_ON_BLACK_PILL -> {
@@ -151,7 +151,7 @@ object HookTitleRenderer {
 
                 textPaint.color = 0xFFFFFFFF.toInt()
                 textPaint.alpha = alphaInt
-                textPaint.setShadowLayer(frameH * 0.004f, 0f, frameH * 0.003f, (alphaInt shl 24))
+                textPaint.setShadowLayer(fontSizePx * 0.12f, 0f, fontSizePx * 0.09f, (alphaInt shl 24))
 
                 var y = centerY - totalTextH / 2f + fontSizePx * 0.86f
                 for (line in displayLines) {

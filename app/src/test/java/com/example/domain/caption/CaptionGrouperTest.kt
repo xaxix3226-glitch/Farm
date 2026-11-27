@@ -153,17 +153,41 @@ class CaptionGrouperTest {
 
         val words = listOf(
             Word("This", 0L, 300L),
-            Word("is", 350L, 450L),
-            Word("a", 460L, 550L),
+            Word("really", 350L, 550L),
+            Word("stays", 580L, 780L),
+            Word("great", 820L, 1050L),
+            Word("moment", 1100L, 1400L)
+        )
+
+        val groups = CaptionGrouper.group(words, singleWordTemplate, ManualBreaks(), syncMs = 0)
+
+        assertEquals(5, groups.size)
+        assertEquals(listOf("This", "really", "stays", "great", "moment"), groups.map { it.text })
+        assertTrue(groups.all { it.words.size == 1 })
+    }
+
+    @Test
+    fun testSingleWordGrouping_fastSpeechMergesConsecutiveShortWordsAndMeetsMinDisplay() {
+        val singleWordTemplate = BuiltInTemplates.SINGLE_WORD_CALM
+
+        val words = listOf(
+            Word("This", 0L, 300L),
+            Word("is", 320L, 420L),   // 100ms < 150ms
+            Word("a", 430L, 520L),    // 90ms < 150ms
             Word("great", 600L, 950L),
             Word("moment", 1000L, 1400L)
         )
 
         val groups = CaptionGrouper.group(words, singleWordTemplate, ManualBreaks(), syncMs = 0)
 
-        assertEquals(5, groups.size)
-        assertEquals(listOf("This", "is", "a", "great", "moment"), groups.map { it.text })
-        assertTrue(groups.all { it.words.size == 1 })
+        assertEquals(4, groups.size)
+        assertEquals(listOf("This", "is a", "great", "moment"), groups.map { it.text })
+        groups.forEach { g ->
+            assertTrue("Expected min display >= 150ms for '${g.text}'", (g.endMs - g.startMs) >= 150L)
+        }
+        for (i in 0 until groups.lastIndex) {
+            assertTrue(groups[i].endMs < groups[i + 1].startMs)
+        }
     }
 
     @Test
@@ -182,7 +206,7 @@ class CaptionGrouperTest {
         assertEquals(100L, groups[0].startMs)
         assertEquals(500L, groups[1].startMs)
         assertTrue(groups[0].endMs < groups[1].startMs)
-        assertTrue((groups[0].endMs - groups[0].startMs) >= 250L)
+        assertTrue((groups[0].endMs - groups[0].startMs) >= 150L)
     }
 
     @Test

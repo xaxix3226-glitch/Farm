@@ -53,22 +53,24 @@ fun NumberPadDialog(
     isStartEdge: Boolean,
     maxDurationMs: Long,
     onConfirm: (Long) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    minStartMs: Long = 0L
 ) {
     var digits by remember { mutableStateOf(TimeUtil.msToDigits(initialMs)) }
     val currentCalculatedMs = TimeUtil.digitsToMs(digits)
 
     // Validation
     val isValid = if (isStartEdge) {
-        currentCalculatedMs in 0L until oppositeEdgeMs
+        currentCalculatedMs in minStartMs until oppositeEdgeMs
     } else {
         currentCalculatedMs in (oppositeEdgeMs + 100L)..maxDurationMs
     }
 
     val validationMessage = when {
+        isStartEdge && currentCalculatedMs < minStartMs -> "Start cannot be before ${TimeUtil.formatMs(minStartMs)}"
         isStartEdge && currentCalculatedMs >= oppositeEdgeMs -> "Start must be before End (${TimeUtil.formatMs(oppositeEdgeMs)})"
         !isStartEdge && currentCalculatedMs <= oppositeEdgeMs -> "End must be after Start (${TimeUtil.formatMs(oppositeEdgeMs)})"
-        currentCalculatedMs > maxDurationMs -> "Exceeds total duration (${TimeUtil.formatMs(maxDurationMs)})"
+        currentCalculatedMs > maxDurationMs -> "Exceeds limit (${TimeUtil.formatMs(maxDurationMs)})"
         else -> null
     }
 

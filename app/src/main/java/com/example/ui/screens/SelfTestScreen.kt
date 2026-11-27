@@ -52,15 +52,10 @@ import com.example.domain.model.Background
 import com.example.domain.model.EncodingQualityPreset
 import com.example.domain.model.Layout
 import com.example.domain.model.ManualBreaks
-import com.example.domain.model.NormRect
 import com.example.domain.model.SharpeningMode
 import com.example.domain.model.VideoWindow
 import com.example.domain.model.Word
 import com.example.domain.model.WordStyle
-import com.example.domain.model.ZoomMoment
-import com.example.domain.model.ZoomState
-import com.example.domain.model.ZoomType
-import com.example.domain.zoom.ZoomMath
 import com.example.export.EncodingConfigHelper
 import com.example.ui.MainViewModel
 import com.example.ui.theme.Accent
@@ -140,31 +135,7 @@ fun SelfTestScreen(
         geomChecks.add(CheckResult("Legacy Layout.Fit settings migrated to VideoWindow", c4))
         list.add(SuiteResult("Layout & VideoWindow Geometry", geomChecks, System.currentTimeMillis() - t2Start))
 
-        // 3. Zoom Math
-        val t3Start = System.currentTimeMillis()
-        val zoomChecks = mutableListOf<CheckResult>()
-        val zMid = ZoomMath.interpolateScale(1.0f, 4.0f, 0.5f)
-        val z1 = Math.abs(zMid - 2.0f) < 0.001f
-        zoomChecks.add(CheckResult("Logarithmic scale midpoint (1.0..4.0 -> 2.0)", z1))
-
-        var monotonic = true
-        var prev = 0f
-        for (i in 0..100) {
-            val curr = ZoomMath.easeInOut(i / 100f)
-            if (curr < prev) monotonic = false
-            prev = curr
-        }
-        zoomChecks.add(CheckResult("Zoom easeInOut monotonic & smooth", monotonic))
-
-        val m = ZoomMoment("m1", 1000L, 500L, ZoomType.ZOOM_IN, 1.0f, 1.4f, holdMs = 300L, returnToStart = true)
-        val zBefore = ZoomMath.zoomStateAt(listOf(m), 500L).scale == 1.0f
-        val zMidRamp = ZoomMath.zoomStateAt(listOf(m), 1250L).scale > 1.0f
-        val zHold = Math.abs(ZoomMath.zoomStateAt(listOf(m), 1600L).scale - 1.4f) < 0.01f
-        val zAfter = ZoomMath.zoomStateAt(listOf(m), 2400L).scale == 1.0f
-        zoomChecks.add(CheckResult("zoomStateAt continuous through move/hold/return", zBefore && zMidRamp && zHold && zAfter))
-        list.add(SuiteResult("Zoom Continuity & Invariants", zoomChecks, System.currentTimeMillis() - t3Start))
-
-        // 4. Caption Grouper & SINGLE_WORD
+        // 3. Caption Grouper & SINGLE_WORD
         val t4Start = System.currentTimeMillis()
         val captionChecks = mutableListOf<CheckResult>()
         val singleWordTmpl = BuiltInTemplates.SINGLE_WORD_CALM
@@ -185,7 +156,7 @@ fun SelfTestScreen(
         captionChecks.add(CheckResult("SINGLE_WORD group starts at word start", g3))
         list.add(SuiteResult("Caption Grouper & SINGLE_WORD", captionChecks, System.currentTimeMillis() - t4Start))
 
-        // 5. Keyword Picker
+        // 4. Keyword Picker
         val t5Start = System.currentTimeMillis()
         val kwChecks = mutableListOf<CheckResult>()
         val wordsForKw = listOf(
@@ -202,20 +173,16 @@ fun SelfTestScreen(
         kwChecks.add(CheckResult("Stopwords filtered out", k2))
         list.add(SuiteResult("Rule-Based Keyword Picker", kwChecks, System.currentTimeMillis() - t5Start))
 
-        // 6. Sharpness Meter, Single Resample & Encoding
+        // 5. Sharpness Meter & Encoding
         val t6Start = System.currentTimeMillis()
         val sharpChecks = mutableListOf<CheckResult>()
-        val uLandscapeFill = SharpnessMeter.effectiveUpscale(Layout.Fill(), emptyList(), 1920, 1080, 1080, 1920)
+        val uLandscapeFill = SharpnessMeter.effectiveUpscale(Layout.Fill(), 1920, 1080, 1080, 1920)
         sharpChecks.add(CheckResult("1080p landscape in 9:16 Fill upscale ~1.78x (Soft)", Math.abs(uLandscapeFill - 1.777f) < 0.05f && SharpnessMeter.rate(uLandscapeFill) == SharpnessRating.SOFT))
-
-        val composed = SharpnessMeter.composeNormalizedSourceRect(NormRect(0.2f, 0.1f, 0.8f, 0.9f), ZoomState(1.5f, 0.5f, 0.5f))
-        val cValid = composed.left >= 0.2f && composed.right <= 0.8f && composed.top >= 0.1f && composed.bottom <= 0.9f
-        sharpChecks.add(CheckResult("Single-resample composed source rect stays strictly inside crop", cValid))
 
         val br30 = EncodingConfigHelper.computeTargetBitrateBps(EncodingQualityPreset.HIGH, 1080, 1920, 30f, false)
         val br60 = EncodingConfigHelper.computeTargetBitrateBps(EncodingQualityPreset.HIGH, 1080, 1920, 60f, false)
         sharpChecks.add(CheckResult("Bitrate scales up for 60fps vs 30fps", br60 > br30))
-        list.add(SuiteResult("Sharpness Meter & Single Resample", sharpChecks, System.currentTimeMillis() - t6Start))
+        list.add(SuiteResult("Sharpness Meter & Encoding", sharpChecks, System.currentTimeMillis() - t6Start))
 
         suiteResults = list
         isRunning = false

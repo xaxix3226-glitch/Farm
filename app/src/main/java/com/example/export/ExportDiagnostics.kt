@@ -32,9 +32,6 @@ class ExportDiagnostics {
         uSrcRect: FloatArray?,
         uFgDstRect: FloatArray?,
         uBgSrcRect: FloatArray?,
-        zoomScale: Float,
-        zoomFocusX: Float,
-        zoomFocusY: Float,
         sharpenStrength: Float,
         scalerQuality: String,
         presentationTimeUs: Long
@@ -51,9 +48,6 @@ class ExportDiagnostics {
             uSrcRect = formatRect(uSrcRect),
             uFgDstRect = formatRect(uFgDstRect),
             uBgSrcRect = formatRect(uBgSrcRect),
-            zoomScale = zoomScale,
-            zoomFocusX = zoomFocusX,
-            zoomFocusY = zoomFocusY,
             sharpenStrength = sharpenStrength,
             scalerQuality = scalerQuality,
             presentationTimeUs = presentationTimeUs
@@ -86,7 +80,7 @@ class ExportDiagnostics {
         fun formatSampleLog(sample: ExportDiagnosticSample): String {
             return String.format(
                 Locale.US,
-                "frame=#%d ptsUs=%d in=%dx%d out=%dx%d layout=%s/%s uMode=%d uSrcRect=%s uFgDstRect=%s uBgSrcRect=%s zoom=(scale=%.2f focus=%.2f,%.2f) sharpen=%.3f scaler=%s",
+                "frame=#%d ptsUs=%d in=%dx%d out=%dx%d layout=%s/%s uMode=%d uSrcRect=%s uFgDstRect=%s uBgSrcRect=%s sharpen=%.3f scaler=%s",
                 sample.frameIndex,
                 sample.presentationTimeUs,
                 sample.inputW,
@@ -99,9 +93,6 @@ class ExportDiagnostics {
                 sample.uSrcRect,
                 sample.uFgDstRect,
                 sample.uBgSrcRect,
-                sample.zoomScale,
-                sample.zoomFocusX,
-                sample.zoomFocusY,
                 sample.sharpenStrength,
                 sample.scalerQuality
             )

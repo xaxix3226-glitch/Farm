@@ -374,4 +374,35 @@ class CaptionTimelineTest {
             )
         }
     }
+
+    @Test
+    fun typewriterTemplate_revealsCharactersLeftToRightDeterministically_andCuratedListHas8Templates() {
+        assertEquals(8, BuiltInTemplates.TEMPLATES.size)
+        assertTrue(BuiltInTemplates.TEMPLATES.any { it.id == "typewriter" })
+
+        val words = listOf(
+            Word("Hello", 100L, 400L),
+            Word("world", 450L, 850L)
+        )
+        val groups = CaptionGrouper.group(words, BuiltInTemplates.TYPEWRITER)
+        assertEquals(1, groups.size)
+        val g = groups[0]
+
+        val atStart = CaptionTimeline.wordStatesAt(g, BuiltInTemplates.TYPEWRITER, null, 100L)
+        assertTrue(atStart.wordStates[0].visible)
+        assertEquals(1, atStart.wordStates[0].visibleCharCount)
+        assertFalse(atStart.wordStates[1].visible)
+
+        val atSecondWordMid = CaptionTimeline.wordStatesAt(g, BuiltInTemplates.TYPEWRITER, null, 650L)
+        assertTrue(atSecondWordMid.wordStates[0].visible)
+        assertEquals(5, atSecondWordMid.wordStates[0].visibleCharCount)
+        assertTrue(atSecondWordMid.wordStates[1].visible)
+        assertTrue(atSecondWordMid.wordStates[1].visibleCharCount in 1..4)
+
+        val atEnd = CaptionTimeline.wordStatesAt(g, BuiltInTemplates.TYPEWRITER, null, 850L)
+        assertEquals(5, atEnd.wordStates[1].visibleCharCount)
+
+        val afterEnd = CaptionTimeline.wordStatesAt(g, BuiltInTemplates.TYPEWRITER, null, g.endMs + 20L)
+        assertFalse(afterEnd.isGroupVisible)
+    }
 }

@@ -48,14 +48,14 @@ import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 
 /**
- * 6-segment thin progress bar + screen title + n of 6 + back arrow + optional close button top bar.
+ * Dynamic multi-segment thin progress bar + screen title + step counter + back/close top bar.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun WizardStepBar(
     title: String,
-    stepIndex: Int, // 1 to 6
-    totalSteps: Int = 6,
+    stepIndex: Int,
+    totalSteps: Int = com.example.domain.model.wizardSteps.size,
     onBack: (() -> Unit)? = null,
     onClose: (() -> Unit)? = null,
     onTitleClick: (() -> Unit)? = null,
@@ -121,17 +121,18 @@ fun WizardStepBar(
                     rightContent()
                 } else {
                     Text(
-                        text = "$stepIndex of $totalSteps",
+                        text = "$stepIndex / $totalSteps",
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Medium,
-                        color = TextSecondary
+                        color = TextSecondary,
+                        modifier = Modifier.testTag("wizard_step_counter")
                     )
                 }
                 if (onClose != null) {
                     Box(
                         modifier = Modifier
                             .size(48.dp)
-                            .clip(RoundedCornerShape(12.dp))
+                            .clip(RoundedCornerShape(14.dp))
                             .background(Surface)
                             .clickable(onClick = onClose)
                             .testTag("wizard_close_button"),
@@ -150,7 +151,7 @@ fun WizardStepBar(
 
         Spacer(Modifier.height(10.dp))
 
-        // Thin 6-segment progress bar
+        // Thin 5-segment progress bar
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -194,7 +195,7 @@ fun WizardNavBottomBar(
             Box(
                 modifier = Modifier
                     .size(52.dp)
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(RoundedCornerShape(16.dp))
                     .background(Surface)
                     .clickable(onClick = onBack)
                     .testTag("wizard_square_back_button"),
@@ -219,7 +220,7 @@ fun WizardNavBottomBar(
                     disabledContainerColor = Raised,
                     disabledContentColor = TextSecondary
                 ),
-                shape = RoundedCornerShape(12.dp),
+                shape = RoundedCornerShape(16.dp),
                 modifier = Modifier
                     .weight(1f)
                     .height(52.dp)

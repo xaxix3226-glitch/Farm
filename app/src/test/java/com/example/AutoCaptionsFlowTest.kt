@@ -15,20 +15,17 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.work.Configuration
 import androidx.work.WorkManager
 import com.example.data.model.DeviceVideo
-import com.example.data.repository.QueueRepository
 import com.example.domain.job.JobDependencyMap
 import com.example.domain.model.Clip
 import com.example.domain.model.TranscriptionMode
 import com.example.domain.model.WizardStep
 import com.example.domain.model.Word
-import com.example.domain.model.ZoomMode
 import com.example.ui.ClipFarmApp
 import com.example.ui.MainViewModel
 import com.example.ui.components.CaptionsStatusBanner
 import com.example.ui.screens.CaptionsScreen
 import com.example.ui.screens.LayoutScreen
 import com.example.ui.screens.OutputScreen
-import com.example.ui.screens.ZoomScreen
 import com.example.ui.theme.ClipFarmTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -56,8 +53,6 @@ class AutoCaptionsFlowTest {
         } catch (_: IllegalStateException) {
             WorkManager.initialize(app, Configuration.Builder().build())
         }
-        val repo = QueueRepository.getInstance(app)
-        repo.jobs.value.forEach { repo.removeJob(it.id) }
     }
 
     private fun prepareViewModel(durationMs: Long = 20_000L): MainViewModel {
@@ -201,14 +196,14 @@ class AutoCaptionsFlowTest {
             )
         )
 
-        assertEquals(WizardStep.CLIP, viewModel.currentStep.value)
+        assertEquals(WizardStep.CUT, viewModel.currentStep.value)
         viewModel.updateActiveClipBounds(1000L, 9000L)
 
-        // Bounds change cleared transcriptHash & did not start yet while still in CLIP step
+        // Bounds change cleared transcriptHash & did not start yet while still in CUT step
         assertNull(viewModel.currentJob.value!!.clips.first().transcriptHash)
         assertEquals(MainViewModel.ClipTranscriptionState.Idle, viewModel.clipTranscriptionState.value)
 
-        // Leaving CLIP step triggers autoGenerateCaptionsIfNeeded()
+        // Leaving CUT step triggers autoGenerateCaptionsIfNeeded()
         viewModel.goToStep(WizardStep.LAYOUT)
         composeTestRule.waitUntil(timeoutMillis = 5000) {
             Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
@@ -260,7 +255,7 @@ class AutoCaptionsFlowTest {
     }
 
     @Test
-    fun slimBanner_rendersExactRunningAndFailedText_acrossLayoutZoomAndOutput() {
+    fun slimBanner_rendersExactRunningAndFailedText_acrossLayoutAndOutput() {
         val app = ApplicationProvider.getApplicationContext<Application>()
         setOfflineNetwork(app)
         val viewModel = prepareViewModel()
@@ -271,7 +266,7 @@ class AutoCaptionsFlowTest {
             viewModel.clipTranscriptionState.value is MainViewModel.ClipTranscriptionState.Error
         }
 
-        // Verify Layout, Zoom, Output all show the "Captions failed: <reason>" slim banner
+        // Verify CaptionsStatusBanner renders exact running text
         composeTestRule.setContent {
             ClipFarmTheme {
                 CaptionsStatusBanner(
@@ -292,7 +287,7 @@ class AutoCaptionsFlowTest {
     }
 
     @Test
-    fun layoutZoomOutputScreens_showSlimBannerOnCaptionFailure() {
+    fun layoutScreen_showsSlimBannerOnCaptionFailure() {
         val app = ApplicationProvider.getApplicationContext<Application>()
         setOfflineNetwork(app)
         val viewModel = prepareViewModel()
@@ -317,7 +312,7 @@ class AutoCaptionsFlowTest {
     }
 
     @Test
-    fun zoomAndOutputScreens_showSlimBannerAndOutputSkipsUpToDateClips() {
+    fun outputScreen_showsSlimBannerAndSkipsUpToDateClips() {
         val app = ApplicationProvider.getApplicationContext<Application>()
         setOfflineNetwork(app)
         val viewModel = prepareViewModel()
@@ -330,7 +325,7 @@ class AutoCaptionsFlowTest {
 
         composeTestRule.setContent {
             ClipFarmTheme {
-                ZoomScreen(viewModel = viewModel)
+                OutputScreen(viewModel = viewModel)
             }
         }
         composeTestRule.waitForIdle()
@@ -344,18 +339,15 @@ class AutoCaptionsFlowTest {
             sourceHash = JobDependencyMap.computeSourceHash(job.sourceUri, clip),
             transcriptHash = JobDependencyMap.computeTranscriptHash(job.sourceUri, clip, job.settings)
         )
-        viewModel.jobRepository.updateJob(job.copy(clips = listOf(stamped), settings = job.settings.copy(zoomSettings = job.settings.zoomSettings.copy(mode = ZoomMode.AUTO))))
+        viewModel.jobRepository.updateJob(job.copy(clips = listOf(stamped)))
         viewModel.cancelActiveTranscription(clearError = true)
-        viewModel.goToStep(WizardStep.OUTPUT)
+        viewModel.goToStep(WizardStep.EXPORT)
+        composeTestRule.waitForIdle()
 
-        composeTestRule.runOnUiThread {
-            viewModel.prepareClipsAndOpenStudio()
-        }
-        composeTestRule.waitUntil(timeoutMillis = 5000) {
-            Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
-            viewModel.currentJob.value?.inStudioStage == true
-        }
-        assertTrue("Expected Studio opened without re-transcribing when hashes match", viewModel.currentJob.value!!.inStudioStage)
+        assertEquals(WizardStep.EXPORT, viewModel.currentStep.value)
+        assertEquals(1, viewModel.currentJob.value!!.clips.first().words.size)
+        composeTestRule.onNodeWithTag("output_export_button")
+            .assertIsDisplayed()
     }
 
     @Test

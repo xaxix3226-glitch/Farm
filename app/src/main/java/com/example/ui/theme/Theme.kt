@@ -30,7 +30,7 @@ private val DarkColorScheme = darkColorScheme(
 val ClipFarmShapes = Shapes(
     small = RoundedCornerShape(12.dp),
     medium = RoundedCornerShape(16.dp),
-    large = RoundedCornerShape(20.dp)
+    large = RoundedCornerShape(18.dp)
 )
 
 @Composable

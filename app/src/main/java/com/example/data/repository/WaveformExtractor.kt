@@ -33,7 +33,7 @@ object WaveformExtractor {
         fallbackDurationMs: Long,
         binCount: Int = ClipWaveformMath.DEFAULT_BIN_COUNT
     ): WaveformUiState.Ready = withContext(Dispatchers.IO) {
-        val safeBins = binCount.coerceIn(24, 240)
+        val safeBins = binCount.coerceIn(24, 480)
         val extractor = MediaExtractor()
         try {
             val uri = Uri.parse(sourceUriString)

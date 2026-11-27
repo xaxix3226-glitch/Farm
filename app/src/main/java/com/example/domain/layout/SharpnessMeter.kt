@@ -3,30 +3,27 @@ package com.example.domain.layout
 import com.example.domain.model.AspectRatio
 import com.example.domain.model.Background
 import com.example.domain.model.Layout
-import com.example.domain.model.NormRect
 import com.example.domain.model.SharpeningMode
-import com.example.domain.model.ZoomMoment
-import com.example.domain.model.ZoomState
 import com.example.util.LayerType
 import com.example.util.layoutRects
 import java.util.Locale
 
 enum class SharpnessRating(val label: String) {
     SHARP("Sharp"),
-    GOOD("Good"),
+    GOOD("OK"),
     SOFT("Soft"),
-    VERY_SOFT("Very soft")
+    VERY_SOFT("Soft")
 }
 
 sealed interface SharpnessTipAction {
     data object SwitchToFitBlur : SharpnessTipAction
     data object SwitchToSplit : SharpnessTipAction
+    data object ResetToFitted : SharpnessTipAction
 }
 
 data class SharpnessAssessment(
     val upscaleFactor: Float,
     val baseLayoutUpscale: Float,
-    val maxZoomScale: Float,
     val rating: SharpnessRating,
     val badgeText: String,
     val explanationText: String = "",
@@ -38,12 +35,10 @@ data class SharpnessAssessment(
 )
 
 /**
- * Pure shared geometry, sharpness meter, zoom-cap, and unsharp-strength math.
- * Used identically across Layout, Zoom, Studio, Output, and Hardware Export.
+ * Pure shared geometry, sharpness meter, and unsharp-strength math.
+ * Used identically across Layout, Studio, Output, and Hardware Export.
  */
 object SharpnessMeter {
-
-    const val SOFT_ZOOM_UPSCALE_CAP = 1.6f
 
     /**
      * Resolves output dimensions for a given resolution string and aspect ratio.
@@ -64,8 +59,7 @@ object SharpnessMeter {
     }
 
     /**
-     * Computes the baseline upscale factor U (output pixels / source pixels) from layoutRects
-     * without any zoom applied yet.
+     * Computes the upscale factor U (output pixels / source pixels) from layoutRects.
      */
     fun baseLayoutUpscale(
         layout: Layout,
@@ -96,8 +90,10 @@ object SharpnessMeter {
 
         var maxRatio = 0.1f
         for (layer in contentLayers) {
-            val rx = layer.dstWidth / layer.srcWidth.coerceAtLeast(1f)
-            val ry = layer.dstHeight / layer.srcHeight.coerceAtLeast(1f)
+            val denomW = layer.effectiveSourceWidth.coerceAtLeast(1f)
+            val denomH = layer.effectiveSourceHeight.coerceAtLeast(1f)
+            val rx = layer.dstWidth / denomW
+            val ry = layer.dstHeight / denomH
             val layerU = maxOf(rx, ry)
             if (layerU > maxRatio) {
                 maxRatio = layerU
@@ -108,32 +104,16 @@ object SharpnessMeter {
 
     /**
      * Largest ratio of output pixels to source pixels over the clip,
-     * including crop, video window, and maximum zoom scale.
+     * including live zoom scale, rotation, and output resolution.
      */
     fun effectiveUpscale(
         layout: Layout,
-        zoomMoments: List<ZoomMoment>,
         srcW: Int,
         srcH: Int,
         outW: Int,
         outH: Int
     ): Float {
-        val baseU = baseLayoutUpscale(layout, srcW, srcH, outW, outH)
-        if (layout is Layout.Split) {
-            return baseU
-        }
-        val maxZoom = maxZoomScaleInMoments(zoomMoments)
-        return (baseU * maxZoom).coerceAtLeast(0.1f)
-    }
-
-    fun maxZoomScaleInMoments(zoomMoments: List<ZoomMoment>): Float {
-        val enabled = zoomMoments.filter { it.enabled }
-        if (enabled.isEmpty()) return 1.0f
-        var maxScale = 1.0f
-        for (m in enabled) {
-            maxScale = maxOf(maxScale, m.fromScale, m.toScale)
-        }
-        return maxScale.coerceIn(1.0f, 4.0f)
+        return baseLayoutUpscale(layout, srcW, srcH, outW, outH).coerceAtLeast(0.1f)
     }
 
     fun rate(upscaleFactor: Float): SharpnessRating {
@@ -145,62 +125,68 @@ object SharpnessMeter {
         }
     }
 
-    /**
-     * Soft zoom cap that keeps effective upscale U <= 1.6 for the current layout & source size.
-     * Returned scale is at least 1.0f and at most 2.0f.
-     */
-    fun softZoomCapScale(
-        layout: Layout,
-        srcW: Int,
-        srcH: Int,
-        outW: Int,
-        outH: Int,
-        targetMaxU: Float = SOFT_ZOOM_UPSCALE_CAP
-    ): Float {
-        val baseU = baseLayoutUpscale(layout, srcW, srcH, outW, outH)
-        return (targetMaxU / baseU).coerceIn(1.0f, 2.0f)
-    }
-
     fun formatUpscaleNumber(upscale: Float): String {
         return String.format(Locale.US, "%.1fx", upscale)
     }
 
     fun assess(
         layout: Layout,
-        zoomMoments: List<ZoomMoment>,
         srcW: Int,
         srcH: Int,
         outW: Int,
         outH: Int
     ): SharpnessAssessment {
         val baseU = baseLayoutUpscale(layout, srcW, srcH, outW, outH)
-        val maxZoom = if (layout is Layout.Split) 1.0f else maxZoomScaleInMoments(zoomMoments)
-        val u = (baseU * maxZoom).coerceAtLeast(0.1f)
+        val u = baseU.coerceAtLeast(0.1f)
         val rating = rate(u)
         val badgeText = "Sharpness: ${rating.label} (${formatUpscaleNumber(u)})"
         val explanationText = when (rating) {
             SharpnessRating.SHARP ->
                 "Picture sharpness: Sharp means your video has no stretching blur (${formatUpscaleNumber(u)})."
             SharpnessRating.GOOD ->
-                "Picture sharpness: Good means your video has light stretching (${formatUpscaleNumber(u)})."
+                "Picture sharpness: OK means your video has light stretching (${formatUpscaleNumber(u)})."
             SharpnessRating.SOFT, SharpnessRating.VERY_SOFT ->
-                "Picture sharpness: ${rating.label} means your video is being stretched ${formatUpscaleNumber(u)}; use a higher-resolution video or the Fit layout"
+                if (layout is Layout.Canvas) {
+                    "Picture sharpness: Soft means your video is stretched ${formatUpscaleNumber(u)}; pinch in or Reset zoom."
+                } else {
+                    "Picture sharpness: Soft means your video is being stretched ${formatUpscaleNumber(u)}; use a higher-resolution video or the Fit layout"
+                }
         }
 
         if (rating == SharpnessRating.SHARP || rating == SharpnessRating.GOOD) {
             return SharpnessAssessment(
                 upscaleFactor = u,
                 baseLayoutUpscale = baseU,
-                maxZoomScale = maxZoom,
                 rating = rating,
                 badgeText = badgeText,
                 explanationText = explanationText
             )
         }
 
+        val minSrcDim = minOf(srcW, srcH)
+
+        if (layout is Layout.Canvas) {
+            val isZoomed = layout.window.scale > 1.02f
+            val tipMsg = when {
+                isZoomed && minSrcDim <= 720 -> "Source is ${minSrcDim}p. Zooming in makes the picture look soft."
+                isZoomed -> "Zoomed ${formatUpscaleNumber(u)}. Pinch in or tap Reset for sharper detail."
+                minSrcDim <= 720 -> "Source is ${minSrcDim}p. Output upscale looks softer at ${outW}×${outH}."
+                else -> "Video is stretched beyond native pixels."
+            }
+            return SharpnessAssessment(
+                upscaleFactor = u,
+                baseLayoutUpscale = baseU,
+                rating = rating,
+                badgeText = badgeText,
+                explanationText = explanationText,
+                tipMessage = tipMsg,
+                primaryActionLabel = if (isZoomed) "Reset" else null,
+                primaryAction = if (isZoomed) SharpnessTipAction.ResetToFitted else null
+            )
+        }
+
         val isLandscapeSource = srcW > srcH
         val isVerticalOutput = outH > outW
-        val minSrcDim = minOf(srcW, srcH)
 
         return when {
             isLandscapeSource && isVerticalOutput && layout !is Layout.Split -> {
@@ -211,7 +197,6 @@ object SharpnessMeter {
                     SharpnessAssessment(
                         upscaleFactor = u,
                         baseLayoutUpscale = baseU,
-                        maxZoomScale = maxZoom,
                         rating = rating,
                         badgeText = badgeText,
                         explanationText = explanationText,
@@ -221,7 +206,6 @@ object SharpnessMeter {
                     SharpnessAssessment(
                         upscaleFactor = u,
                         baseLayoutUpscale = baseU,
-                        maxZoomScale = maxZoom,
                         rating = rating,
                         badgeText = badgeText,
                         explanationText = explanationText,
@@ -237,7 +221,6 @@ object SharpnessMeter {
                 SharpnessAssessment(
                     upscaleFactor = u,
                     baseLayoutUpscale = baseU,
-                    maxZoomScale = maxZoom,
                     rating = rating,
                     badgeText = badgeText,
                     explanationText = explanationText,
@@ -248,53 +231,13 @@ object SharpnessMeter {
                 SharpnessAssessment(
                     upscaleFactor = u,
                     baseLayoutUpscale = baseU,
-                    maxZoomScale = maxZoom,
                     rating = rating,
                     badgeText = badgeText,
                     explanationText = explanationText,
-                    tipMessage = "Reduce crop or zoom scale for a sharper picture."
+                    tipMessage = "Use Fit with a blurred background or tighten crop for a sharper picture."
                 )
             }
         }
-    }
-
-    /**
-     * Composes layout normalized source rect [srcNorm] and [zoom] into ONE normalized source rect
-     * strictly clamped inside [0..1] (and inside [srcNorm]), so the frame is sampled ONCE.
-     */
-    fun composeNormalizedSourceRect(
-        srcNorm: NormRect,
-        zoom: ZoomState
-    ): NormRect {
-        val safeScale = zoom.scale.coerceIn(1.0f, 4.0f)
-        if (safeScale <= 1.0001f) {
-            return srcNorm
-        }
-        val baseW = (srcNorm.right - srcNorm.left).coerceAtLeast(1e-4f)
-        val baseH = (srcNorm.bottom - srcNorm.top).coerceAtLeast(1e-4f)
-        val subW = baseW / safeScale
-        val subH = baseH / safeScale
-
-        // Normalized focus (0..1) inside the window mapped into [srcNorm]
-        val fx = zoom.focusX.coerceIn(0f, 1f)
-        val fy = zoom.focusY.coerceIn(0f, 1f)
-
-        // Window UV formula: zoomedUv = (uv - focus) / scale + focus
-        // At uv=0 -> focus * (1 - 1/scale); at uv=1 -> focus * (1 - 1/scale) + 1/scale
-        val normStartX = (fx * (1f - 1f / safeScale)).coerceIn(0f, 1f - 1f / safeScale)
-        val normStartY = (fy * (1f - 1f / safeScale)).coerceIn(0f, 1f - 1f / safeScale)
-
-        val left = (srcNorm.left + normStartX * baseW).coerceIn(srcNorm.left, srcNorm.right - subW)
-        val top = (srcNorm.top + normStartY * baseH).coerceIn(srcNorm.top, srcNorm.bottom - subH)
-        val right = (left + subW).coerceAtMost(srcNorm.right)
-        val bottom = (top + subH).coerceAtMost(srcNorm.bottom)
-
-        return NormRect(
-            left = left.coerceIn(0f, 1f),
-            top = top.coerceIn(0f, 1f),
-            right = right.coerceIn(0f, 1f),
-            bottom = bottom.coerceIn(0f, 1f)
-        )
     }
 
     /**

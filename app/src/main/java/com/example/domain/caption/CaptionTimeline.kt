@@ -5,6 +5,7 @@ import com.example.domain.model.AnimationSpeed
 import com.example.domain.model.CaptionGroupMode
 import com.example.domain.model.CaptionStyleOverrides
 import com.example.domain.model.CaptionTemplate
+import com.example.domain.model.DisplayMode
 import com.example.domain.model.EntryAnimation
 import com.example.domain.model.ExitAnimation
 import com.example.domain.model.GroupEntryAnimation
@@ -26,7 +27,9 @@ data class WordTimelineState(
     val isActive: Boolean,
     val animProgress: Float,
     val effectiveStartMs: Long,
-    val effectiveEndMs: Long
+    val effectiveEndMs: Long,
+    val visibleCharCount: Int? = null,
+    val showTypewriterCursor: Boolean = false
 )
 
 data class GroupTimelineState(
@@ -212,6 +215,10 @@ object CaptionTimeline {
 
         val wordEntryDurMs = (resolvedWordEntry.durationMs * speedMultiplier).toLong()
         val popEaseBackDurMs = (POP_EASE_BACK_MS * speedMultiplier).toLong().coerceAtLeast(1L)
+        val isTypewriter = template.displayMode == DisplayMode.TYPEWRITER || template.id == "typewriter"
+        val typewriterCursorOn = isTypewriter && ((timeMs / 450L) % 2L == 0L)
+
+        val isPairedFastSingleWord = isSingleWordMode && group.words.size > 1
 
         // Level (b): Per-word reveal & entry state
         val states = ArrayList<WordTimelineState>(group.words.size)
@@ -222,6 +229,7 @@ object CaptionTimeline {
             val isWordActive = (k == activeWordIndex)
 
             val visible = when {
+                isPairedFastSingleWord -> timeMs >= groupStart
                 isSingleWordMode -> isWordActive && timeMs >= wStart
                 resolvedReveal == WordRevealMode.WORD_BY_WORD -> timeMs >= wStart
                 else -> true
@@ -252,9 +260,25 @@ object CaptionTimeline {
             var wordTranslateX = 0f
             var wordWipe = 1f
             var wordProgress = 0f
+            var visibleCharCount: Int? = null
+            var showTypewriterCursor = false
 
-            // 1. Template per-word reveal animation (WORD_BY_WORD or SINGLE_WORD)
-            if (resolvedReveal == WordRevealMode.WORD_BY_WORD) {
+            // 1. Template per-word reveal animation (Typewriter or WORD_BY_WORD / SINGLE_WORD)
+            if (isTypewriter) {
+                val rawTypeEndMs = if (k < group.words.lastIndex) {
+                    maxOf(effectiveStarts[k + 1], wStart + 1L)
+                } else {
+                    maxOf(wEnd, wStart + 1L)
+                }
+                val typeEndMs = minOf(rawTypeEndMs, maxOf(groupEnd, wStart + 1L))
+                val elapsedWordMs = (timeMs - wStart).coerceAtLeast(0L)
+                val typeDurMs = (typeEndMs - wStart).coerceAtLeast(1L)
+                val frac = (elapsedWordMs.toFloat() / typeDurMs.toFloat()).coerceIn(0f, 1f)
+                val len = countGraphemes(w.text).coerceAtLeast(1)
+                visibleCharCount = kotlin.math.ceil(frac * len).toInt().coerceIn(1, len)
+                wordProgress = frac
+                showTypewriterCursor = isWordActive && typewriterCursorOn
+            } else if (resolvedReveal == WordRevealMode.WORD_BY_WORD) {
                 val elapsedWordMs = (timeMs - wStart).coerceAtLeast(0L)
                 wordProgress = if (wordEntryDurMs <= 0L) {
                     1f
@@ -386,7 +410,9 @@ object CaptionTimeline {
                     isActive = isWordActive,
                     animProgress = wordProgress,
                     effectiveStartMs = wStart,
-                    effectiveEndMs = wEnd
+                    effectiveEndMs = wEnd,
+                    visibleCharCount = visibleCharCount,
+                    showTypewriterCursor = showTypewriterCursor
                 )
             )
         }
@@ -413,6 +439,17 @@ object CaptionTimeline {
         }
         return keys
     }
+
+    internal fun countGraphemes(text: String): Int {
+        if (text.isEmpty()) return 0
+        val it = java.text.BreakIterator.getCharacterInstance()
+        it.setText(text)
+        var count = 0
+        while (it.next() != java.text.BreakIterator.DONE) {
+            count++
+        }
+        return count
+    }
 }
 
 /**
@@ -428,7 +465,8 @@ object CaptionTimingChecker {
         overrides: CaptionStyleOverrides? = null,
         syncMs: Long = 0L,
         manualBreaks: ManualBreaks = ManualBreaks(),
-        is916: Boolean = true
+        is916: Boolean = true,
+        wordsPerCaption: Int? = null
     ): CaptionTimingCheckResult {
         val visibleWords = words.filter { !it.outsideClip }
         if (visibleWords.isEmpty()) {
@@ -445,7 +483,11 @@ object CaptionTimingChecker {
         }
 
         val effectiveSyncMs = overrides?.syncMs ?: syncMs
-        val effectiveMaxWords = overrides?.maxWordsPerGroup ?: template.maxWords
+        val effectiveMaxWords = if (template.groupMode == CaptionGroupMode.SINGLE_WORD) {
+            1
+        } else {
+            (overrides?.maxWordsPerGroup ?: wordsPerCaption ?: template.maxWords).coerceIn(1, 6)
+        }
         val effTemplate = if (effectiveMaxWords != template.maxWords) {
             template.copy(maxWords = effectiveMaxWords)
         } else {
@@ -457,7 +499,8 @@ object CaptionTimingChecker {
             template = effTemplate,
             manualBreaks = manualBreaks,
             syncMs = effectiveSyncMs,
-            is916 = is916
+            is916 = is916,
+            wordsPerCaption = wordsPerCaption
         )
 
         val violations = mutableListOf<CaptionTimingViolation>()
@@ -490,16 +533,16 @@ object CaptionTimingChecker {
         val isSingleWordMode = effTemplate.groupMode == CaptionGroupMode.SINGLE_WORD || effTemplate.maxWords == 1
         val resolvedReveal = if (isSingleWordMode) WordRevealMode.WORD_BY_WORD else (overrides?.wordReveal ?: effTemplate.wordReveal)
 
-        // Check group disjointness & SINGLE_WORD strict 1-word grouping
+        // Check group disjointness & SINGLE_WORD (1 word or 2-word fast-speech pair) grouping
         for (gIdx in groups.indices) {
             val g = groups[gIdx]
-            if (isSingleWordMode && g.words.size != 1) {
+            if (isSingleWordMode && g.words.size !in 1..2) {
                 violations.add(
                     CaptionTimingViolation(
                         wordText = g.text,
                         timeMs = g.startMs,
                         rule = "Single-word group size",
-                        details = "Expected 1 word in group, found ${g.words.size}"
+                        details = "Expected 1 or 2 words (fast-speech pair) in group, found ${g.words.size}"
                     )
                 )
             }
@@ -600,13 +643,14 @@ object CaptionTimingChecker {
 
                 if (isSingleWordMode) {
                     val visCount = s1.wordStates.count { it.visible }
-                    if (s1.wordStates.isNotEmpty() && t >= s1.wordStates[0].effectiveStartMs && visCount != 1) {
+                    val expectedVis = if (g.words.size > 1) g.words.size else 1
+                    if (s1.wordStates.isNotEmpty() && t >= s1.wordStates[0].effectiveStartMs && visCount != expectedVis) {
                         violations.add(
                             CaptionTimingViolation(
                                 wordText = g.words.firstOrNull()?.text ?: "",
                                 timeMs = t,
                                 rule = "Single word count",
-                                details = "Expected 1 visible word at ${t}ms, got $visCount"
+                                details = "Expected $expectedVis visible word(s) at ${t}ms, got $visCount"
                             )
                         )
                     }
