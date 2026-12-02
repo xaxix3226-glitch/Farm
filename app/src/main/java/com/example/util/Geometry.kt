@@ -7,7 +7,10 @@ data class CropRect(
     val height: Float,
     val right: Float,
     val bottom: Float
-)
+) {
+    val centerX: Float get() = (left + right) * 0.5f
+    val centerY: Float get() = (top + bottom) * 0.5f
+}
 
 /**
  * Calculates a crop rectangle inside a source frame of size [srcW] x [srcH]
