@@ -58,6 +58,28 @@ object SharpnessMeter {
         }
     }
 
+    fun outputDimensionsForSource(
+        resolution: String,
+        sourceWidth: Int,
+        sourceHeight: Int,
+        fallbackAspect: AspectRatio
+    ): Pair<Int, Int> {
+        if (sourceWidth <= 0 || sourceHeight <= 0) {
+            return outputDimensions(resolution, fallbackAspect)
+        }
+        val targetShort = when (resolution) {
+            "720p" -> 720
+            "1440p" -> 1440
+            else -> 1080
+        }
+        val srcMin = minOf(sourceWidth, sourceHeight).coerceAtLeast(1)
+        val clampedShort = minOf(targetShort, srcMin).coerceAtLeast(360)
+        val scale = clampedShort.toDouble() / srcMin.toDouble()
+        val evenW = ((kotlin.math.round(sourceWidth * scale).toInt() + 1) and 1.inv()).coerceAtLeast(2)
+        val evenH = ((kotlin.math.round(sourceHeight * scale).toInt() + 1) and 1.inv()).coerceAtLeast(2)
+        return evenW to evenH
+    }
+
     /**
      * Computes the upscale factor U (output pixels / source pixels) from layoutRects.
      */

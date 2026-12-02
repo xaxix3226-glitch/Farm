@@ -235,9 +235,13 @@ class AutoCaptionsFlowTest {
         val viewModel = MainViewModel(app)
         val fastFile = viewModel.whisperModelManager.getModelFile("fast")
         fastFile.parentFile?.mkdirs()
-        fastFile.writeBytes(ByteArray(2048) { 0x1 })
+        java.io.RandomAccessFile(fastFile, "rw").use {
+            it.setLength(viewModel.whisperModelManager.modelFast.estimatedSizeBytes)
+        }
         val accFile = viewModel.whisperModelManager.getModelFile("accurate")
-        accFile.writeBytes(ByteArray(2048) { 0x2 })
+        java.io.RandomAccessFile(accFile, "rw").use {
+            it.setLength(viewModel.whisperModelManager.modelAccurate.estimatedSizeBytes)
+        }
         viewModel.whisperModelManager.refreshDownloadedModels()
 
         val video = DeviceVideo(

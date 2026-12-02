@@ -97,10 +97,9 @@ class ThumbnailRepository(private val context: Context) {
             throw ce
         } catch (oom: OutOfMemoryError) {
             timelineStripCache.evictAll()
-            AppErrorReporter.report("ThumbnailRepository", oom, "Out of memory decoding timeline strip", severity = AppErrorSeverity.WARNING, showBanner = false)
+            AppErrorReporter.report("ThumbnailRepository", oom, "Out of memory decoding timeline strip", severity = AppErrorSeverity.WARNING, showBanner = true)
         } catch (e: Exception) {
-            // Invalid/missing source file in test or corrupt container; avoid spamming user banner per tile
-            AppErrorReporter.report("ThumbnailRepository", e, "Timeline strip decode error: ${e.localizedMessage}", severity = AppErrorSeverity.WARNING, showBanner = false)
+            AppErrorReporter.report("ThumbnailRepository", e, "Timeline strip decode error: ${e.localizedMessage}", severity = AppErrorSeverity.WARNING, showBanner = true)
             synchronized(timelineLock) {
                 releaseRetrieverLocked()
             }
@@ -148,7 +147,7 @@ class ThumbnailRepository(private val context: Context) {
                 timelineRetriever = r
                 r
             } catch (e: Exception) {
-                AppErrorReporter.report("ThumbnailRepository", e, "Unable to open video for timeline thumbnails: ${e.localizedMessage}", severity = AppErrorSeverity.WARNING, showBanner = false)
+                AppErrorReporter.report("ThumbnailRepository", e, "Unable to open video for timeline thumbnails: ${e.localizedMessage}", severity = AppErrorSeverity.WARNING, showBanner = true)
                 null
             }
         }
@@ -220,9 +219,9 @@ class ThumbnailRepository(private val context: Context) {
             throw ce
         } catch (oom: OutOfMemoryError) {
             clear()
-            AppErrorReporter.report("ThumbnailRepository", oom, "Out of memory decoding thumbnail", severity = AppErrorSeverity.WARNING, showBanner = false)
+            AppErrorReporter.report("ThumbnailRepository", oom, "Out of memory decoding thumbnail", severity = AppErrorSeverity.WARNING, showBanner = true)
         } catch (e: Exception) {
-            AppErrorReporter.report("ThumbnailRepository", e, "Failed extracting frame thumbnail: ${e.localizedMessage}", severity = AppErrorSeverity.WARNING, showBanner = false)
+            AppErrorReporter.report("ThumbnailRepository", e, "Failed extracting frame thumbnail: ${e.localizedMessage}", severity = AppErrorSeverity.WARNING, showBanner = true)
         } finally {
             try {
                 retriever?.release()

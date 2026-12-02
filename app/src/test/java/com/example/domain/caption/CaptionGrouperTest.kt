@@ -23,10 +23,19 @@ class CaptionGrouperTest {
         )
 
         val groups = CaptionGrouper.group(words, defaultTemplate, ManualBreaks(), syncMs = 0)
-        // Group 1 should end at "world."
+        // Group 1 breaks at raw "world." while stripping "." by default
         assertEquals(2, groups.size)
-        assertEquals("Hello world.", groups[0].text)
+        assertEquals("Hello world", groups[0].text)
         assertEquals("How are you", groups[1].text)
+
+        val keptPunctGroups = CaptionGrouper.group(
+            words,
+            defaultTemplate,
+            ManualBreaks(),
+            syncMs = 0,
+            removePunctuation = false
+        )
+        assertEquals("Hello world.", keptPunctGroups[0].text)
     }
 
     @Test
@@ -46,20 +55,22 @@ class CaptionGrouperTest {
 
     @Test
     fun testWeakWordAvoidanceAtGroupEnd() {
-        // "This is a great big test"
-        // Without weak-word rule, 3 words might be "This is a". But "a" is a weak word!
+        // Without weak-word rule, 3 words would split as "Watch how a" | "game changes".
+        // Weak-word avoidance carries "a" into the second group -> "Watch how" | "a game changes".
         val words = listOf(
-            Word("This", 0L, 200L),
-            Word("is", 210L, 400L),
+            Word("Watch", 0L, 200L),
+            Word("how", 210L, 400L),
             Word("a", 410L, 500L),
             Word("game", 510L, 800L),
-            Word("changer", 810L, 1200L)
+            Word("changes", 810L, 1200L)
         )
 
         val template = defaultTemplate.copy(maxWords = 3)
         val groups = CaptionGrouper.group(words, template, ManualBreaks(), syncMs = 0)
-        
-        // Ensure no group ends with weak word 'a'
+
+        assertEquals(2, groups.size)
+        assertEquals("Watch how", groups[0].text)
+        assertEquals("a game changes", groups[1].text)
         for (g in groups) {
             val lastWord = g.words.last().text.trim().lowercase()
             assertFalse("Group ended on weak word '$lastWord'", CaptionGrouper.isWeakWord(lastWord))
@@ -127,7 +138,10 @@ class CaptionGrouperTest {
         val groups = CaptionGrouper.group(words, defaultTemplate, manualBreaks, syncMs = 0)
 
         assertEquals(1, groups.size)
-        assertEquals("Stop. Continue", groups[0].text)
+        assertEquals("Stop Continue", groups[0].text)
+
+        val kept = CaptionGrouper.group(words, defaultTemplate, manualBreaks, syncMs = 0, removePunctuation = false)
+        assertEquals("Stop. Continue", kept[0].text)
     }
 
     @Test
@@ -167,8 +181,8 @@ class CaptionGrouperTest {
     }
 
     @Test
-    fun testSingleWordGrouping_fastSpeechMergesConsecutiveShortWordsAndMeetsMinDisplay() {
-        val singleWordTemplate = BuiltInTemplates.SINGLE_WORD_CALM
+    fun testSingleWordGrouping_strictlyOneWordAtATimeEvenInFastSpeech() {
+        val singleWordTemplate = BuiltInTemplates.CALM_SINGLE_WORD
 
         val words = listOf(
             Word("This", 0L, 300L),
@@ -180,8 +194,9 @@ class CaptionGrouperTest {
 
         val groups = CaptionGrouper.group(words, singleWordTemplate, ManualBreaks(), syncMs = 0)
 
-        assertEquals(4, groups.size)
-        assertEquals(listOf("This", "is a", "great", "moment"), groups.map { it.text })
+        assertEquals(5, groups.size)
+        assertEquals(listOf("This", "is", "a", "great", "moment"), groups.map { it.text })
+        assertTrue(groups.all { it.words.size == 1 })
         groups.forEach { g ->
             assertTrue("Expected min display >= 150ms for '${g.text}'", (g.endMs - g.startMs) >= 150L)
         }
@@ -223,5 +238,49 @@ class CaptionGrouperTest {
         assertEquals(g0.startMs + 50L, g50.startMs)
         assertEquals(g0.endMs + 50L, g50.endMs)
         assertEquals(50L, g50.syncMs)
+    }
+
+    @Test
+    fun testPunctuationStrippingRules_preservesQuestionExclamationApostrophesDecimalsEmojis() {
+        assertEquals("hello", CaptionGrouper.stripPunctuationToken("hello,", true))
+        assertEquals("end", CaptionGrouper.stripPunctuationToken("end.", true))
+        assertEquals("wait", CaptionGrouper.stripPunctuationToken("wait;", true))
+        assertEquals("look", CaptionGrouper.stripPunctuationToken("look:", true))
+        assertEquals("quoted", CaptionGrouper.stripPunctuationToken("“quoted”", true))
+        assertEquals("paren", CaptionGrouper.stripPunctuationToken("(paren)", true))
+        assertEquals("bracket", CaptionGrouper.stripPunctuationToken("[bracket]", true))
+        assertEquals("dash", CaptionGrouper.stripPunctuationToken("—dash—", true))
+        assertEquals("what?", CaptionGrouper.stripPunctuationToken("what?", true))
+        assertEquals("wow!", CaptionGrouper.stripPunctuationToken("wow!", true))
+        assertEquals("don't", CaptionGrouper.stripPunctuationToken("don't", true))
+        assertEquals("3.5", CaptionGrouper.stripPunctuationToken("3.5", true))
+        assertEquals("fire🔥!", CaptionGrouper.stripPunctuationToken("fire🔥!", true))
+        assertEquals("hello,", CaptionGrouper.stripPunctuationToken("hello,", false))
+    }
+
+    @Test
+    fun testMinimum40MsGapBetweenConsecutiveGroups_forBothFewWordsAndSingleWord() {
+        val denseWords = listOf(
+            Word("One", 0L, 200L),
+            Word("two", 210L, 400L),
+            Word("three", 410L, 600L),
+            Word("four", 610L, 800L),
+            Word("five", 810L, 1000L),
+            Word("six", 1010L, 1200L)
+        )
+
+        val fewWordGroups = CaptionGrouper.group(denseWords, defaultTemplate)
+        assertTrue(fewWordGroups.size >= 2)
+        for (i in 0 until fewWordGroups.lastIndex) {
+            val gap = fewWordGroups[i + 1].startMs - fewWordGroups[i].endMs
+            assertTrue("Expected >= 40ms gap between few-word groups, got $gap", gap >= CaptionGrouper.MIN_GROUP_GAP_MS)
+        }
+
+        val singleGroups = CaptionGrouper.group(denseWords, BuiltInTemplates.CALM_SINGLE_WORD)
+        assertEquals(denseWords.size, singleGroups.size)
+        for (i in 0 until singleGroups.lastIndex) {
+            val gap = singleGroups[i + 1].startMs - singleGroups[i].endMs
+            assertTrue("Expected >= 40ms gap between single-word groups, got $gap", gap >= CaptionGrouper.MIN_GROUP_GAP_MS)
+        }
     }
 }

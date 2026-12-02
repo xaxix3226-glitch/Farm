@@ -26,6 +26,7 @@ class ClipAudioProcessor(
 ) : BaseAudioProcessor() {
 
     private var processedFrames: Long = 0L
+    private var cleanAudioFilter: CleanAudioFilter? = null
 
     override fun onConfigure(inputAudioFormat: AudioFormat): AudioFormat {
         if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT &&
@@ -33,15 +34,25 @@ class ClipAudioProcessor(
         ) {
             throw UnhandledAudioFormatException(inputAudioFormat)
         }
+        cleanAudioFilter = if (settings.cleanAudio) {
+            CleanAudioFilter(
+                sampleRate = inputAudioFormat.sampleRate.coerceAtLeast(8000),
+                channels = inputAudioFormat.channelCount.coerceAtLeast(1)
+            )
+        } else {
+            null
+        }
         return inputAudioFormat
     }
 
     override fun onReset() {
         processedFrames = 0L
+        cleanAudioFilter?.reset()
     }
 
     override fun onFlush() {
         processedFrames = 0L
+        cleanAudioFilter?.reset()
     }
 
     override fun queueInput(inputBuffer: ByteBuffer) {
@@ -56,6 +67,7 @@ class ClipAudioProcessor(
         val effectiveGain = computeEffectiveLinearGain(settings, normalizationGainLinear)
         val fadeInFrames = computeFadeInSeconds(settings).let { (it * sampleRate).toLong() }
         val fadeOutFrames = computeFadeOutSeconds(settings).let { (it * sampleRate).toLong() }
+        val denoiser = cleanAudioFilter
 
         when (inputAudioFormat.encoding) {
             C.ENCODING_PCM_16BIT -> {
@@ -65,7 +77,8 @@ class ClipAudioProcessor(
                     val totalGain = effectiveGain * env
                     for (c in 0 until channels) {
                         val rawSample = inputBuffer.short / 32768.0f
-                        val limited = applyGainAndLimiter(rawSample, totalGain)
+                        val cleaned = denoiser?.processSample(rawSample, c) ?: rawSample
+                        val limited = applyGainAndLimiter(cleaned, totalGain)
                         val outShort = (limited * 32767.0f).toInt().coerceIn(-32768, 32767).toShort()
                         outBuffer.putShort(outShort)
                     }
@@ -83,7 +96,8 @@ class ClipAudioProcessor(
                     val totalGain = effectiveGain * env
                     for (c in 0 until channels) {
                         val rawSample = inputBuffer.float
-                        val limited = applyGainAndLimiter(rawSample, totalGain)
+                        val cleaned = denoiser?.processSample(rawSample, c) ?: rawSample
+                        val limited = applyGainAndLimiter(cleaned, totalGain)
                         outBuffer.putFloat(limited)
                     }
                     processedFrames++
@@ -92,6 +106,75 @@ class ClipAudioProcessor(
         }
 
         outBuffer.flip()
+    }
+
+    /**
+     * Light, natural-sounding speech cleaner:
+     * 1) ~95 Hz first-order high-pass filter removes low room rumble, wind, and AC hum.
+     * 2) Smooth adaptive noise-floor downward expander suppresses steady background hiss/fan noise
+     *    between words without chopping vocal attacks.
+     */
+    internal class CleanAudioFilter(
+        sampleRate: Int,
+        channels: Int
+    ) {
+        private val safeSr = sampleRate.coerceAtLeast(8000).toFloat()
+        private val chCount = channels.coerceAtLeast(1)
+        private val prevInput = FloatArray(chCount)
+        private val prevHighPass = FloatArray(chCount)
+        private val hpAlpha: Float = run {
+            val rc = 1.0f / (2.0f * kotlin.math.PI.toFloat() * 95.0f)
+            val dt = 1.0f / safeSr
+            rc / (rc + dt)
+        }
+        private var speechEnv = 0f
+        private var noiseFloor = 0.008f
+        private var currentGateGain = 1.0f
+        private val attackCoef = 1.0f - kotlin.math.exp(-1.0f / (0.006f * safeSr))
+        private val releaseCoef = 1.0f - kotlin.math.exp(-1.0f / (0.095f * safeSr))
+        private val gateSmoothCoef = 1.0f - kotlin.math.exp(-1.0f / (0.018f * safeSr))
+        private val noiseAdaptUp = 1.0f - kotlin.math.exp(-1.0f / (0.85f * safeSr))
+        private val noiseAdaptDown = 1.0f - kotlin.math.exp(-1.0f / (0.06f * safeSr))
+
+        fun reset() {
+            prevInput.fill(0f)
+            prevHighPass.fill(0f)
+            speechEnv = 0f
+            noiseFloor = 0.008f
+            currentGateGain = 1.0f
+        }
+
+        fun processSample(sample: Float, channel: Int): Float {
+            val idx = channel.coerceIn(0, chCount - 1)
+            val hp = hpAlpha * (prevHighPass[idx] + sample - prevInput[idx])
+            prevInput[idx] = sample
+            prevHighPass[idx] = hp
+
+            // Update envelope & noise tracker on channel 0 to keep stereo image balanced
+            if (idx == 0) {
+                val level = abs(hp)
+                val envCoef = if (level > speechEnv) attackCoef else releaseCoef
+                speechEnv += envCoef * (level - speechEnv)
+
+                if (speechEnv < noiseFloor) {
+                    noiseFloor += noiseAdaptDown * (speechEnv - noiseFloor)
+                } else if (speechEnv < noiseFloor * 2.2f) {
+                    noiseFloor += noiseAdaptUp * (speechEnv - noiseFloor)
+                }
+                noiseFloor = noiseFloor.coerceIn(0.0015f, 0.045f)
+
+                val threshold = maxOf(noiseFloor * 1.9f, 0.006f)
+                val targetGain = if (speechEnv >= threshold) {
+                    1.0f
+                } else {
+                    val ratio = (speechEnv / threshold).coerceIn(0f, 1f)
+                    // Soft downward expansion (floor at ~0.18 so room tone fades naturally, never dead silence)
+                    0.18f + 0.82f * ratio * ratio
+                }
+                currentGateGain += gateSmoothCoef * (targetGain - currentGateGain)
+            }
+            return hp * currentGateGain
+        }
     }
 
     companion object {
@@ -167,10 +250,12 @@ class ClipAudioProcessor(
             val effectiveGain = computeEffectiveLinearGain(settings, normalizationGainLinear)
             val fadeInFrames = (computeFadeInSeconds(settings) * sampleRate).toLong()
             val fadeOutFrames = (computeFadeOutSeconds(settings) * sampleRate).toLong()
+            val denoiser = if (settings.cleanAudio) CleanAudioFilter(sampleRate, 1) else null
 
             for (i in samples.indices) {
                 val env = envelopeGain(i.toLong(), totalFrames, fadeInFrames, fadeOutFrames)
-                out[i] = applyGainAndLimiter(samples[i], effectiveGain * env)
+                val cleaned = denoiser?.processSample(samples[i], 0) ?: samples[i]
+                out[i] = applyGainAndLimiter(cleaned, effectiveGain * env)
             }
             return out
         }

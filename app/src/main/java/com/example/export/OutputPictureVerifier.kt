@@ -79,7 +79,7 @@ object OutputPictureVerifier {
                     }
                 } catch (e: Throwable) {
                     Log.w(TAG, "Frame decode error at ${timeUs}us: ${e.message}")
-                    AppErrorReporter.report("OutputPictureVerifier.decodeFrame", e, AppErrorSeverity.WARNING, showBanner = false)
+                    AppErrorReporter.report("OutputPictureVerifier.decodeFrame", e, AppErrorSeverity.WARNING, showBanner = true)
                 } finally {
                     if (scaled != null && scaled !== raw) {
                         try {
@@ -113,7 +113,7 @@ object OutputPictureVerifier {
             )
         } catch (t: Throwable) {
             Log.w(TAG, "Verification failed for ${outputFile.name}: ${t.message}")
-            AppErrorReporter.report("OutputPictureVerifier.verifyOutputFile", t, AppErrorSeverity.WARNING, showBanner = false)
+            AppErrorReporter.report("OutputPictureVerifier.verifyOutputFile", t, AppErrorSeverity.WARNING, showBanner = true)
             PictureVerificationResult(
                 isCollapsed = false,
                 frameVariances = variances,

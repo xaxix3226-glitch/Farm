@@ -111,7 +111,12 @@ class ExportQueueWorker(
                     }
                 )
 
-                val snapshotJson = runCatching { json.encodeToString(preparedClip) }.getOrNull()
+                val snapshotJson = try {
+                    json.encodeToString(preparedClip)
+                } catch (e: Exception) {
+                    AppErrorReporter.report("ExportQueueWorker.snapshotJson", e, AppErrorSeverity.WARNING, showBanner = true)
+                    null
+                }
                 val doneClip = JobDependencyMap.stampAllCompletedHashes(
                     clip = preparedClip.copy(
                         status = ClipStatus.DONE,
@@ -136,6 +141,7 @@ class ExportQueueWorker(
                     progressPercent = 100,
                     phaseMessage = "Saved"
                 )
+                AppErrorReporter.resolve("ExportQueueWorker")
                 Result.success()
             } catch (ce: CancellationException) {
                 queueRepo.updateItemProgress(

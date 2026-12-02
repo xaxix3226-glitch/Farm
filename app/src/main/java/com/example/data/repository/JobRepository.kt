@@ -7,13 +7,16 @@ import com.example.domain.model.Job
 import com.example.domain.model.JobSettings
 import com.example.domain.model.WizardStep
 import com.example.util.AppErrorReporter
+import com.example.util.AppErrorSeverity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job as CoroutineJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -23,6 +26,11 @@ import java.io.File
 import java.util.UUID
 
 class JobRepository(private val context: Context) {
+    companion object {
+        private val _backgroundJobUpdates = MutableSharedFlow<Job>(extraBufferCapacity = 16)
+        val backgroundJobUpdates = _backgroundJobUpdates.asSharedFlow()
+    }
+
     private val json = Json {
         ignoreUnknownKeys = true
         prettyPrint = false
@@ -44,6 +52,20 @@ class JobRepository(private val context: Context) {
     init {
         loadPersistedJob()
         loadRecentProjects()
+        scope.launch {
+            backgroundJobUpdates.collect { external ->
+                synchronized(lock) {
+                    val existing = _recentProjects.value.find { it.id == external.id }
+                    if (existing != null && existing.lastEditedAt > external.lastEditedAt) return@synchronized
+                    val filtered = _recentProjects.value.filterNot { it.id == external.id }
+                    _recentProjects.value = (listOf(external) + filtered).sortedByDescending { it.lastEditedAt }
+                    val cur = _currentJob.value
+                    if (cur?.id == external.id && cur.lastEditedAt <= external.lastEditedAt) {
+                        _currentJob.value = external
+                    }
+                }
+            }
+        }
     }
 
     private fun sanitizeLoadedJob(loaded: Job): Job {
@@ -59,7 +81,6 @@ class JobRepository(private val context: Context) {
         }
         val resolvedStepId = when (loaded.currentStepId) {
             "clip" -> WizardStep.CUT.id
-            "hook" -> WizardStep.CAPTIONS.id
             "zoom" -> WizardStep.LAYOUT.id
             "output" -> WizardStep.EXPORT.id
             else -> loaded.currentStepId
@@ -184,7 +205,14 @@ class JobRepository(private val context: Context) {
                         if (loaded.id == jobId) return@synchronized sanitizeLoadedJob(loaded)
                     }
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                AppErrorReporter.report(
+                    source = "JobRepository.findJobById",
+                    throwable = e,
+                    userMessage = "Failed reading saved project $jobId: ${e.localizedMessage}",
+                    severity = AppErrorSeverity.WARNING,
+                    showBanner = true
+                )
             }
             null
         }
@@ -212,6 +240,7 @@ class JobRepository(private val context: Context) {
                 }
                 saveProjectsListOnlyLocked()
             }
+            _backgroundJobUpdates.tryEmit(normalized)
         }
     }
 

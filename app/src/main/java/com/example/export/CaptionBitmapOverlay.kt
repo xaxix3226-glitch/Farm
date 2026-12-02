@@ -42,6 +42,7 @@ class CaptionBitmapOverlay(
     private val hookTitle: HookTitle = HookTitle(),
     private val sourceUriString: String? = null,
     private val clipStartMs: Long = 0L,
+    private val clipDurationMs: Long? = null,
     private val layout: Layout? = null
 ) : BitmapOverlay() {
 
@@ -151,7 +152,8 @@ class CaptionBitmapOverlay(
                 overrides = overrides,
                 textCards = textCards,
                 hookTitle = hookTitle,
-                backgroundLuminance = bgLuminance
+                backgroundLuminance = bgLuminance,
+                clipDurationMs = clipDurationMs
             )
 
             reusableBitmap!!
@@ -171,7 +173,7 @@ class CaptionBitmapOverlay(
         } catch (e: Exception) {
             if (!hasReportedDrawError) {
                 hasReportedDrawError = true
-                AppErrorReporter.report("CaptionBitmapOverlay.getBitmap", e, AppErrorSeverity.WARNING, showBanner = false)
+                AppErrorReporter.report("CaptionBitmapOverlay.getBitmap", e, AppErrorSeverity.WARNING, showBanner = true)
             }
             EMPTY_TRANSPARENT_BITMAP
         }
@@ -223,8 +225,9 @@ class CaptionBitmapOverlay(
             } else {
                 null
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
             retrieverFailed = true
+            AppErrorReporter.report("CaptionBitmapOverlay.resolveBackgroundLuminance", t, AppErrorSeverity.WARNING, showBanner = true)
             null
         }
     }

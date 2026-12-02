@@ -50,6 +50,7 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -128,6 +129,7 @@ fun HomeScreen(
     val showBatteryOptimizationPrompt by viewModel.showBatteryOptimizationPrompt.collectAsState()
     val errorEntries by AppErrorReporter.entries.collectAsState()
     val pendingDelete by viewModel.pendingMediaDelete.collectAsState()
+    val findClipsRecord by viewModel.findClipsJobRecord.collectAsState()
 
     var projectForRename by remember { mutableStateOf<Job?>(null) }
     var renameInput by remember { mutableStateOf("") }
@@ -197,7 +199,7 @@ fun HomeScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .testTag("home_lazy_list"),
-            contentPadding = PaddingValues(start = 16.dp, top = 14.dp, end = 16.dp, bottom = 92.dp),
+            contentPadding = PaddingValues(start = 16.dp, top = 14.dp, end = 16.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             // TITLE HEADER + SMALL DIAGNOSTICS BUTTON TOP RIGHT
@@ -226,21 +228,224 @@ fun HomeScreen(
                         )
                     }
 
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Surface)
+                                .border(1.dp, DividerColor, RoundedCornerShape(14.dp))
+                                .clickable { viewModel.openSettingsDiagnostics() }
+                                .testTag("home_diagnostics_button"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.ErrorOutline,
+                                contentDescription = "Diagnostics",
+                                tint = if (errorEntries.isNotEmpty()) ErrorRed else TextSecondary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Surface)
+                                .border(1.dp, DividerColor, RoundedCornerShape(14.dp))
+                                .clickable { viewModel.openSettings() }
+                                .testTag("home_settings_button"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Settings,
+                                contentDescription = "Settings",
+                                tint = TextPrimary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // PRIMARY CARD: FIND CLIPS WITH AI
+            item {
+                val isFindingRunning = findClipsRecord.status == com.example.domain.findclips.FindClipsJobStatus.RUNNING
+                val isFindingReady = findClipsRecord.status == com.example.domain.findclips.FindClipsJobStatus.COMPLETED &&
+                    findClipsRecord.candidates.isNotEmpty()
+                val isFindingFailed = findClipsRecord.status == com.example.domain.findclips.FindClipsJobStatus.FAILED
+                val exportedMomentsCount = findClipsRecord.candidates.count {
+                    it.momentStatus == com.example.domain.findclips.FoundMomentStatus.EXPORTED
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Surface)
+                        .border(1.5.dp, if (isFindingFailed) ErrorRed else Accent, RoundedCornerShape(16.dp))
+                        .clickable { viewModel.openFindClipsFromHome() }
+                        .padding(16.dp)
+                        .testTag("home_find_clips_card"),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (isFindingFailed) ErrorRed else Accent)
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                        ) {
+                            Text(
+                                text = when {
+                                    isFindingReady -> "READY"
+                                    isFindingFailed -> "ERROR"
+                                    else -> "NEW"
+                                },
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (isFindingFailed) TextPrimary else OnAccent,
+                                letterSpacing = 0.6.sp
+                            )
+                        }
+                        when {
+                            isFindingRunning -> {
+                                Text(
+                                    text = "Running · ${findClipsRecord.overallProgressPercent}%",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Accent,
+                                    modifier = Modifier.testTag("home_find_clips_running_badge")
+                                )
+                            }
+                            isFindingReady -> {
+                                val foundCount = findClipsRecord.candidates.size
+                                val badgeText = if (exportedMomentsCount > 0) {
+                                    "$foundCount moment${if (foundCount == 1) "" else "s"} · $exportedMomentsCount exported"
+                                } else {
+                                    "$foundCount moment${if (foundCount == 1) "" else "s"} found"
+                                }
+                                Text(
+                                    text = badgeText,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Accent,
+                                    modifier = Modifier.testTag("home_find_clips_ready_badge")
+                                )
+                            }
+                            isFindingFailed -> {
+                                Text(
+                                    text = "Needs attention",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = ErrorRed,
+                                    modifier = Modifier.testTag("home_find_clips_error_badge")
+                                )
+                            }
+                        }
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = if (isFindingReady) {
+                                "${findClipsRecord.candidates.size} moment${if (findClipsRecord.candidates.size == 1) "" else "s"} found"
+                            } else {
+                                "Find Clips with AI"
+                            },
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = TextPrimary
+                        )
+                        Text(
+                            text = when {
+                                isFindingReady -> "${findClipsRecord.videoName.ifBlank { "Selected video" }} · Ready to review or cut"
+                                isFindingFailed -> findClipsRecord.errorMessage?.takeIf { it.isNotBlank() }
+                                    ?: "Gemini did not answer. Tap to retry."
+                                else -> "Drop in a long video. Gemini finds the best moments for you."
+                            },
+                            fontSize = 13.sp,
+                            color = if (isFindingFailed) ErrorRed else TextSecondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    Button(
+                        onClick = { viewModel.openFindClipsFromHome() },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Accent,
+                            contentColor = OnAccent
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("home_find_clips_button")
+                    ) {
+                        Text(
+                            text = when {
+                                isFindingRunning -> "View progress"
+                                isFindingReady -> "View clips"
+                                isFindingFailed -> "Review error"
+                                else -> "Find clips"
+                            },
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+
+            // SECONDARY CARD: NEW CLIP (EXISTING 5-STEP MANUAL FLOW)
+            item {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 64.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Surface)
+                        .border(1.dp, DividerColor, RoundedCornerShape(16.dp))
+                        .clickable { viewModel.startNewVideoFromHome() }
+                        .padding(14.dp)
+                        .testTag("home_new_video_button"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
                     Box(
                         modifier = Modifier
-                            .size(48.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(Surface)
-                            .border(1.dp, DividerColor, RoundedCornerShape(14.dp))
-                            .clickable { viewModel.openSettingsDiagnostics() }
-                            .testTag("home_diagnostics_button"),
+                            .size(44.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Raised)
+                            .border(1.dp, DividerColor, RoundedCornerShape(12.dp)),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
-                            imageVector = Icons.Default.ErrorOutline,
-                            contentDescription = "Diagnostics",
-                            tint = if (errorEntries.isNotEmpty()) ErrorRed else TextSecondary,
+                            imageVector = Icons.Default.Add,
+                            contentDescription = "New clip",
+                            tint = TextPrimary,
                             modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = "New clip",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextPrimary
+                        )
+                        Text(
+                            text = "Cut it yourself, step by step",
+                            fontSize = 12.sp,
+                            color = TextSecondary
                         )
                     }
                 }
@@ -627,7 +832,7 @@ fun HomeScreen(
                             color = TextPrimary
                         )
                         Text(
-                            text = "Tap \"New video\" below to import a video and start clipping.",
+                            text = "Tap \"Find clips\" or \"New clip\" above to start clipping.",
                             fontSize = 13.sp,
                             color = TextSecondary
                         )
@@ -658,40 +863,6 @@ fun HomeScreen(
                         HorizontalDivider(color = DividerColor, thickness = 1.dp)
                     }
                 }
-            }
-        }
-
-        // PRIMARY "NEW VIDEO" BUTTON PINNED TO BOTTOM
-        Box(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .background(Ground)
-                .padding(horizontal = 16.dp, vertical = 12.dp)
-        ) {
-            Button(
-                onClick = { viewModel.startNewVideoFromHome() },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = Accent,
-                    contentColor = OnAccent
-                ),
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(54.dp)
-                    .testTag("home_new_video_button")
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Add,
-                    contentDescription = null,
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = "New video",
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold
-                )
             }
         }
     }

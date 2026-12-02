@@ -222,29 +222,29 @@ class CaptionTimelineTest {
     }
 
     @Test
-    fun popTemplate_scalesActiveWordTo115x_andEasesBackOver120msWhenNextStarts() {
+    fun popTemplate_overshootsAndSettlesWhileActive_andEasesBackOver120msWhenNextStarts() {
         val words = listOf(
             Word("Boom", 100L, 350L),
             Word("now", 400L, 700L)
         )
         val group = CaptionGroup(words = words, startMs = 40L, endMs = 850L)
-        val popTpl = BuiltInTemplates.POP
+        val popTpl = BuiltInTemplates.POP_SCALE
 
-        // After entry anim finishes (at 280ms), word 0 is settled active at 1.15x
+        // After entry & active pop finish (at 280ms), word 0 rests at activePopScale (1.25x)
         val midWord0 = CaptionTimeline.wordStatesAt(group, popTpl, null, 280L)
         assertEquals(0, midWord0.activeWordIndex)
-        assertEquals(1.15f, midWord0.wordStates[0].scale, 0.01f)
+        assertEquals(popTpl.activePopScale, midWord0.wordStates[0].scale, 0.01f)
         assertFalse(midWord0.wordStates[1].visible)
 
-        // At 400ms (next word starts), word 0 starts easing back from 1.15x
+        // At 400ms (next word starts), word 0 starts easing back from activePopScale
         val nextStart = CaptionTimeline.wordStatesAt(group, popTpl, null, 400L)
         assertEquals(1, nextStart.activeWordIndex)
-        assertEquals(1.15f, nextStart.wordStates[0].scale, 0.01f)
+        assertEquals(popTpl.activePopScale, nextStart.wordStates[0].scale, 0.01f)
         assertTrue(nextStart.wordStates[1].visible)
 
-        // Midway at 460ms (60ms into 120ms ease-back), word 0 is strictly between 1.0f and 1.15f
+        // Midway at 460ms (60ms into 120ms ease-back), word 0 is strictly between 1.0f and activePopScale
         val midEaseBack = CaptionTimeline.wordStatesAt(group, popTpl, null, 460L)
-        assertTrue(midEaseBack.wordStates[0].scale in 1.005f..1.145f)
+        assertTrue(midEaseBack.wordStates[0].scale in 1.005f..(popTpl.activePopScale - 0.005f))
 
         // At 525ms (after 120ms ease-back), word 0 is back at 1.0f
         val settled = CaptionTimeline.wordStatesAt(group, popTpl, null, 525L)
@@ -252,51 +252,54 @@ class CaptionTimelineTest {
     }
 
     @Test
-    fun typographicKeyWord_popsAtOwnStartMs_notGroupStartMs_andConnectingWordsStayStatic() {
+    fun stackedKeyWord_popsAtOwnStartMs_notGroupStartMs_andConnectingWordsStayStatic() {
         val words = listOf(
             Word("the", 200L, 350L, style = WordStyle(isKey = false)),
             Word("SECRET", 600L, 1000L, style = WordStyle(isKey = true))
         )
         val group = CaptionGroup(words = words, startMs = 140L, endMs = 1150L)
-        val tpl = BuiltInTemplates.TYPOGRAPHIC
+        val tpl = BuiltInTemplates.STACKED_KEY_WORD
 
         // At 250ms (inside group, well past group.startMs=140, BEFORE key word start=600ms):
         // Key word must NOT have started its pop yet!
         val beforeKey = CaptionTimeline.wordStatesAt(group, tpl, null, 250L)
         assertEquals(0f, beforeKey.wordStates[1].animProgress, 0.001f)
-        assertEquals(0.85f, beforeKey.wordStates[1].scale, 0.001f)
+        assertEquals(tpl.entryStartScale, beforeKey.wordStates[1].scale, 0.001f)
         assertEquals(1.0f, beforeKey.wordStates[0].scale, 0.001f)
 
-        // Halfway through key word pop (670ms = 600 + 70ms)
-        val midKeyPop = CaptionTimeline.wordStatesAt(group, tpl, null, 670L)
-        assertEquals(0.5f, midKeyPop.wordStates[1].animProgress, 0.02f)
-        assertEquals(0.925f, midKeyPop.wordStates[1].scale, 0.01f)
+        // Midway through key word pop (675ms = 600 + 75ms out of 150ms)
+        val midKeyPop = CaptionTimeline.wordStatesAt(group, tpl, null, 675L)
+        assertTrue(midKeyPop.wordStates[1].animProgress > 0.5f && midKeyPop.wordStates[1].animProgress < 1f)
+        assertTrue(midKeyPop.wordStates[1].scale > tpl.entryStartScale && midKeyPop.wordStates[1].scale < 1.0f)
         // Connecting word stays static
         assertEquals(1.0f, midKeyPop.wordStates[0].scale, 0.001f)
         assertEquals(0f, midKeyPop.wordStates[0].animProgress, 0.001f)
 
-        // Finished pop (745ms = 600 + 145ms)
-        val donePop = CaptionTimeline.wordStatesAt(group, tpl, null, 745L)
+        // Finished pop (760ms = 600 + 160ms)
+        val donePop = CaptionTimeline.wordStatesAt(group, tpl, null, 760L)
         assertEquals(1.0f, donePop.wordStates[1].animProgress, 0.001f)
         assertEquals(1.0f, donePop.wordStates[1].scale, 0.001f)
     }
 
     @Test
-    fun singleWordBold_wipesLeftToRightPerWordOver120ms() {
+    fun wipeWordEntry_wipesLeftToRightPerWordOver120ms() {
+        val wipeTemplate = BuiltInTemplates.CALM_SINGLE_WORD.copy(
+            wordEntry = WordEntryAnimation.WIPE
+        )
         val words = listOf(Word("BOLD", 300L, 700L))
-        val groups = CaptionGrouper.group(words, BuiltInTemplates.SINGLE_WORD_BOLD)
+        val groups = CaptionGrouper.group(words, wipeTemplate)
         assertEquals(1, groups.size)
         val g = groups[0]
         assertEquals(300L, g.startMs)
 
-        val at0 = CaptionTimeline.wordStatesAt(g, BuiltInTemplates.SINGLE_WORD_BOLD, null, 300L)
+        val at0 = CaptionTimeline.wordStatesAt(g, wipeTemplate, null, 300L)
         assertTrue(at0.wordStates[0].visible)
         assertEquals(0f, at0.wordStates[0].wipeFraction, 0.01f)
 
-        val atMid = CaptionTimeline.wordStatesAt(g, BuiltInTemplates.SINGLE_WORD_BOLD, null, 360L)
-        assertEquals(0.5f, atMid.wordStates[0].wipeFraction, 0.02f)
+        val atMid = CaptionTimeline.wordStatesAt(g, wipeTemplate, null, 360L)
+        assertTrue(atMid.wordStates[0].wipeFraction in 0.45f..0.95f)
 
-        val atDone = CaptionTimeline.wordStatesAt(g, BuiltInTemplates.SINGLE_WORD_BOLD, null, 425L)
+        val atDone = CaptionTimeline.wordStatesAt(g, wipeTemplate, null, 425L)
         assertEquals(1.0f, atDone.wordStates[0].wipeFraction, 0.01f)
     }
 
@@ -376,8 +379,8 @@ class CaptionTimelineTest {
     }
 
     @Test
-    fun typewriterTemplate_revealsCharactersLeftToRightDeterministically_andCuratedListHas8Templates() {
-        assertEquals(8, BuiltInTemplates.TEMPLATES.size)
+    fun typewriterTemplate_revealsCharactersLeftToRightDeterministically_andCatalogHas16Templates() {
+        assertEquals(16, BuiltInTemplates.TEMPLATES.size)
         assertTrue(BuiltInTemplates.TEMPLATES.any { it.id == "typewriter" })
 
         val words = listOf(

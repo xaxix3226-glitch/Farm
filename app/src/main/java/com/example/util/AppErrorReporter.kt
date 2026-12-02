@@ -35,6 +35,7 @@ data class AppErrorEntry(
 object AppErrorReporter {
 
     private const val MAX_ENTRIES = 100
+    private const val MAX_BANNERS = 20
     private const val MAX_LOG_BYTES = 500L * 1024L
 
     @Volatile
@@ -45,6 +46,9 @@ object AppErrorReporter {
 
     private val _entries = MutableStateFlow<List<AppErrorEntry>>(emptyList())
     val entries: StateFlow<List<AppErrorEntry>> = _entries.asStateFlow()
+
+    private val _activeBanners = MutableStateFlow<List<AppErrorEntry>>(emptyList())
+    val activeBanners: StateFlow<List<AppErrorEntry>> = _activeBanners.asStateFlow()
 
     private val _activeBanner = MutableStateFlow<AppErrorEntry?>(null)
     val activeBanner: StateFlow<AppErrorEntry?> = _activeBanner.asStateFlow()
@@ -60,16 +64,17 @@ object AppErrorReporter {
         severity: AppErrorSeverity = AppErrorSeverity.ERROR,
         showBanner: Boolean = true
     ) {
-        val rawMsg = userMessage?.takeIf { it.isNotBlank() }
+        val unsafeMsg = userMessage?.takeIf { it.isNotBlank() }
             ?: throwable?.localizedMessage?.takeIf { it.isNotBlank() }
             ?: throwable?.javaClass?.simpleName
             ?: "Unexpected operation failure"
-        val trace = throwable?.let { safeStackTrace(it) }.orEmpty()
+        val rawMsg = ApiKeyErrorFormatter.redactApiKeys(unsafeMsg)
+        val trace = throwable?.let { ApiKeyErrorFormatter.redactApiKeys(safeStackTrace(it)) }.orEmpty()
         val now = System.currentTimeMillis()
         val timeFmt = synchronized(fileLock) { timeFormatter.format(Date(now)) }
         val fullTimeFmt = synchronized(fileLock) { fullTimeFormatter.format(Date(now)) }
 
-        safeLog(severity, source, rawMsg, throwable)
+        safeLog(severity, source, rawMsg, null)
 
         val entry = AppErrorEntry(
             timestampMs = now,
@@ -84,7 +89,12 @@ object AppErrorReporter {
             val nextList = (listOf(entry) + _entries.value).take(MAX_ENTRIES)
             _entries.value = nextList
             if (showBanner) {
-                _activeBanner.value = entry
+                val deduped = _activeBanners.value.filterNot {
+                    it.source == entry.source && it.message == entry.message
+                }
+                val nextBanners = (listOf(entry) + deduped).take(MAX_BANNERS)
+                _activeBanners.value = nextBanners
+                _activeBanner.value = nextBanners.firstOrNull()
             }
             appendToLogFileLocked(fullTimeFmt, entry)
         }
@@ -120,12 +130,47 @@ object AppErrorReporter {
     }
 
     fun dismissBanner() {
-        _activeBanner.value = null
+        synchronized(fileLock) {
+            val next = _activeBanners.value.drop(1)
+            _activeBanners.value = next
+            _activeBanner.value = next.firstOrNull()
+        }
+    }
+
+    fun dismissBanner(id: String) {
+        synchronized(fileLock) {
+            val next = _activeBanners.value.filterNot { it.id == id }
+            _activeBanners.value = next
+            _activeBanner.value = next.firstOrNull()
+        }
+    }
+
+    fun dismissAllBanners() {
+        synchronized(fileLock) {
+            _activeBanners.value = emptyList()
+            _activeBanner.value = null
+        }
+    }
+
+    fun resolve(source: String) {
+        if (source.isBlank()) return
+        synchronized(fileLock) {
+            val current = _activeBanners.value
+            if (current.isEmpty()) return
+            val next = current.filterNot { entry ->
+                entry.source == source || entry.source.startsWith("$source.")
+            }
+            if (next.size != current.size) {
+                _activeBanners.value = next
+                _activeBanner.value = next.firstOrNull()
+            }
+        }
     }
 
     fun clearAll() {
         synchronized(fileLock) {
             _entries.value = emptyList()
+            _activeBanners.value = emptyList()
             _activeBanner.value = null
             val ctx = appContext ?: return
             val logFile = resolveLogFileLocked(ctx)

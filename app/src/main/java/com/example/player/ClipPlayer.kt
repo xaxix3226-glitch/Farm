@@ -334,7 +334,7 @@ class ClipPlayer(private val context: Context) {
                 exoPlayer.seekTo(exoPlayer.currentPosition)
             }
         } catch (e: Exception) {
-            AppErrorReporter.report("ClipPlayer.setVideoEffects", e, AppErrorSeverity.WARNING, showBanner = false)
+            AppErrorReporter.report("ClipPlayer.setVideoEffects", e, AppErrorSeverity.WARNING, showBanner = true)
         }
     }
 
@@ -344,7 +344,7 @@ class ClipPlayer(private val context: Context) {
             hasActiveVideoEffects = false
             exoPlayer.setVideoEffects(emptyList())
         } catch (e: Exception) {
-            AppErrorReporter.report("ClipPlayer.clearVideoEffects", e, AppErrorSeverity.WARNING, showBanner = false)
+            AppErrorReporter.report("ClipPlayer.clearVideoEffects", e, AppErrorSeverity.WARNING, showBanner = true)
         }
     }
 

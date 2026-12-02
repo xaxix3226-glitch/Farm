@@ -46,13 +46,19 @@ object SrtExporter {
         val effSyncMs = overrides.syncMs ?: settings.captionSettings.syncMs
         val is916 = settings.aspect.isPortraitOrSquare
 
+        val removePunctuation = settings.captionSettings.isRemovePunctuationEnabled(
+            overrides = overrides,
+            templateDefaultShowPunct = baseTemplate.defaultShowPunctuation
+        )
+
         val groups = CaptionGrouper.group(
             words = visibleWords,
             template = baseTemplate,
             manualBreaks = clip.manualBreaks,
             syncMs = effSyncMs,
             is916 = is916,
-            wordsPerCaption = effMaxWords
+            wordsPerCaption = effMaxWords,
+            removePunctuation = removePunctuation
         )
 
         val sb = StringBuilder()

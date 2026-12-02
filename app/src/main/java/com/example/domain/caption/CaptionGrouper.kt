@@ -34,6 +34,16 @@ object CaptionGrouper {
         "never", "always", "secret", "free", "nobody", "everything", "crazy", "best", "worst"
     )
 
+    const val MIN_WORD_DISPLAY_MS: Long = 150L
+    const val MIN_GROUP_GAP_MS: Long = 40L
+
+    private val STRIP_PUNCTUATION_CHARS = setOf(
+        ',', '.', ';', ':', '،', '。',
+        '"', '\'', '“', '”', '‘', '’', '«', '»',
+        '(', ')', '[', ']', '{', '}', '<', '>',
+        '-', '–', '—'
+    )
+
     fun isWeakWord(text: String): Boolean {
         val clean = text.lowercase().replace(Regex("[^a-z]"), "")
         return clean in WEAK_WORDS
@@ -46,22 +56,70 @@ object CaptionGrouper {
     }
 
     fun hasSentencePunctuation(text: String): Boolean {
-        return text.endsWith(".") || text.endsWith("?") || text.endsWith("!") ||
-            text.endsWith("؟") || text.endsWith("。")
+        val trimmed = text.trimEnd('"', '\'', '”', '’', '»', ')', ']', '}')
+        return trimmed.endsWith(".") || trimmed.endsWith("?") || trimmed.endsWith("!") ||
+            trimmed.endsWith("؟") || trimmed.endsWith("。")
     }
 
     fun hasSoftPunctuation(text: String): Boolean {
-        return text.endsWith(",") || text.endsWith(";") || text.endsWith(":") || text.endsWith("،")
+        val trimmed = text.trimEnd('"', '\'', '”', '’', '»', ')', ']', '}')
+        return trimmed.endsWith(",") || trimmed.endsWith(";") || trimmed.endsWith(":") || trimmed.endsWith("،")
     }
+
+    /**
+     * Strips commas, periods, semicolons, colons, outer quotes, brackets, and dashes.
+     * Preserves question marks (?), exclamation points (!), decimals (e.g. 3.5),
+     * emojis, and apostrophes inside words (e.g. don't, it's).
+     */
+    fun stripPunctuationToken(text: String, removePunctuation: Boolean = true): String {
+        if (!removePunctuation || text.isEmpty()) return text
+
+        val codePoints = mutableListOf<Int>()
+        var offset = 0
+        while (offset < text.length) {
+            val cp = Character.codePointAt(text, offset)
+            codePoints.add(cp)
+            offset += Character.charCount(cp)
+        }
+
+        val sb = StringBuilder(text.length)
+        for (i in codePoints.indices) {
+            val cp = codePoints[i]
+            val ch = if (cp <= 0xFFFF) cp.toChar() else '\u0000'
+            if (cp <= 0xFFFF && ch in STRIP_PUNCTUATION_CHARS) {
+                val prevCp = codePoints.getOrNull(i - 1)
+                val nextCp = codePoints.getOrNull(i + 1)
+                val isInternalApostrophe = (ch == '\'' || ch == '’') &&
+                    prevCp != null && nextCp != null &&
+                    Character.isLetterOrDigit(prevCp) && Character.isLetterOrDigit(nextCp)
+                val isDecimalDot = ch == '.' &&
+                    prevCp != null && nextCp != null &&
+                    Character.isDigit(prevCp) && Character.isDigit(nextCp)
+                if (isInternalApostrophe || isDecimalDot) {
+                    sb.appendCodePoint(cp)
+                }
+            } else {
+                sb.appendCodePoint(cp)
+            }
+        }
+        return sb.toString().trim()
+    }
+
+    private data class PreparedGroupWord(
+        val cleanedWord: Word,
+        val rawText: String,
+        val originalIndex: Int
+    )
 
     /**
      * Pure, deterministic caption grouping engine used by preview AND export.
      * Applies [syncMs] once to every group's [startMs] and [endMs], and stores [syncMs]
      * on the group so [CaptionTimeline] shifts raw [Word] times strictly once.
      *
-     * [wordsPerCaption] (1..6) controls multi-word templates. Templates with
-     * [CaptionGroupMode.SINGLE_WORD] always ignore [wordsPerCaption] and show 1 word at a time.
-     * Multi-word lines never leave a single orphan word on its own line unless setting is 1.
+     * Rules:
+     * - Strips configured punctuation before grouping when [removePunctuation] is true.
+     * - Groups 2–4 words (~18 chars/line on 9:16), max 2 lines (or 1 word in [CaptionGroupMode.SINGLE_WORD]).
+     * - Strictly one group on screen at a time with >= [MIN_GROUP_GAP_MS] (40 ms) gap.
      */
     fun group(
         words: List<Word>,
@@ -70,49 +128,55 @@ object CaptionGrouper {
         syncMs: Long = 0L,
         is916: Boolean = true,
         groupModeOverride: CaptionGroupMode? = null,
-        wordsPerCaption: Int? = null
+        wordsPerCaption: Int? = null,
+        removePunctuation: Boolean = true
     ): List<CaptionGroup> {
         if (words.isEmpty()) return emptyList()
 
+        val prepared = ArrayList<PreparedGroupWord>(words.size)
+        for (i in words.indices) {
+            val rawWord = words[i]
+            val cleanedText = stripPunctuationToken(rawWord.text, removePunctuation)
+            if (cleanedText.isBlank()) continue
+            val updatedWord = if (cleanedText == rawWord.text) rawWord else rawWord.copy(text = cleanedText)
+            prepared.add(PreparedGroupWord(cleanedWord = updatedWord, rawText = rawWord.text, originalIndex = i))
+        }
+        if (prepared.isEmpty()) return emptyList()
+
         val effectiveGroupMode = groupModeOverride ?: template.groupMode
         if (effectiveGroupMode == CaptionGroupMode.SINGLE_WORD) {
-            // Single Word template strictly ignores the Words per caption setting
-            return groupSingleWord(words, syncMs)
+            return groupSingleWord(prepared.map { it.cleanedWord }, syncMs)
         }
 
-        val resolvedMaxWords = (wordsPerCaption ?: template.maxWords).coerceIn(1, 6)
-        if (resolvedMaxWords == 1) {
-            return groupSingleWord(words, syncMs)
-        }
-
-        val maxWordsPerGroup = resolvedMaxWords.coerceIn(2, 6)
+        val resolvedMaxWords = (wordsPerCaption ?: template.maxWords).coerceIn(2, 4)
+        val maxWordsPerGroup = resolvedMaxWords
         val maxLines = template.maxLines.coerceIn(1, 2)
-        val maxCharsPerLine = if (is916) 16 else 28
+        val maxCharsPerLine = if (is916) 18 else 28
         val maxCharsPerGroup = maxCharsPerLine * maxLines
 
-        // 1. Initial chunking pass based on punctuation, pauses, word limits, and manual breaks
-        val chunks = mutableListOf<MutableList<Word>>()
-        var currentChunk = mutableListOf<Word>()
+        // 1. Initial chunking pass based on raw sentence/pause cues, cleaned line width, word limits, and manual breaks
+        val chunks = mutableListOf<MutableList<PreparedGroupWord>>()
+        var currentChunk = mutableListOf<PreparedGroupWord>()
 
-        for (i in words.indices) {
-            val word = words[i]
-            val prevWord = words.getOrNull(i - 1)
+        for (i in prepared.indices) {
+            val item = prepared[i]
+            val prevItem = prepared.getOrNull(i - 1)
 
-            val forcedBreakHere = i in manualBreaks.forcedBreaks
-            val forcedJoinHere = i in manualBreaks.forcedJoins
+            val forcedBreakHere = item.originalIndex in manualBreaks.forcedBreaks
+            val forcedJoinHere = item.originalIndex in manualBreaks.forcedJoins
 
             var shouldBreakBefore = false
 
-            if (currentChunk.isNotEmpty() && prevWord != null) {
+            if (currentChunk.isNotEmpty() && prevItem != null) {
                 if (forcedBreakHere) {
                     shouldBreakBefore = true
                 } else if (!forcedJoinHere) {
-                    val pauseMs = word.startMs - prevWord.endMs
-                    val hasHardPunct = hasSentencePunctuation(prevWord.text)
+                    val pauseMs = item.cleanedWord.startMs - prevItem.cleanedWord.endMs
+                    val hasHardPunct = hasSentencePunctuation(prevItem.rawText)
                     val hasLongPause = pauseMs >= 300L
 
                     val currentWordCount = currentChunk.size
-                    val totalCharsWithWord = currentChunk.sumOf { it.text.length + 1 } + word.text.length
+                    val totalCharsWithWord = currentChunk.sumOf { it.cleanedWord.text.length + 1 } + item.cleanedWord.text.length
 
                     val atMaxWords = currentWordCount >= maxWordsPerGroup
                     val atMaxChars = totalCharsWithWord > maxCharsPerGroup
@@ -120,70 +184,82 @@ object CaptionGrouper {
                     if (hasHardPunct || hasLongPause) {
                         shouldBreakBefore = true
                     } else if (atMaxWords || atMaxChars) {
-                        // Avoid ending previous chunk on a weak word unless chunk already has max+1 words
-                        if (isWeakWord(prevWord.text) && currentChunk.size > 2) {
-                            if (currentWordCount >= maxWordsPerGroup + 1) {
-                                shouldBreakBefore = true
-                            }
-                        } else {
-                            shouldBreakBefore = true
-                        }
-                    } else if (hasSoftPunctuation(prevWord.text) && currentWordCount >= 2) {
+                        shouldBreakBefore = true
+                    } else if (hasSoftPunctuation(prevItem.rawText) && currentWordCount >= 2) {
                         shouldBreakBefore = true
                     }
                 }
             }
 
             if (shouldBreakBefore) {
+                val carryWeakWord = if (
+                    currentChunk.size >= 3 &&
+                    prevItem != null &&
+                    !hasSentencePunctuation(prevItem.rawText) &&
+                    !hasSoftPunctuation(prevItem.rawText) &&
+                    (item.cleanedWord.startMs - prevItem.cleanedWord.endMs) < 300L &&
+                    item.originalIndex !in manualBreaks.forcedBreaks &&
+                    prevItem.originalIndex !in manualBreaks.forcedJoins &&
+                    isWeakWord(prevItem.cleanedWord.text)
+                ) {
+                    currentChunk.removeAt(currentChunk.lastIndex)
+                } else {
+                    null
+                }
                 chunks.add(currentChunk)
-                currentChunk = mutableListOf()
+                currentChunk = if (carryWeakWord != null) {
+                    mutableListOf(carryWeakWord)
+                } else {
+                    mutableListOf()
+                }
             }
-            currentChunk.add(word)
+            currentChunk.add(item)
         }
         if (currentChunk.isNotEmpty()) {
             chunks.add(currentChunk)
         }
 
-        // 2. Eliminate single-word orphan chunks when wordsPerCaption > 1
-        //    (merge trailing or inline 1-word chunks with adjacent chunk unless separated by >= 500ms pause)
+        // 2. Eliminate single-word orphan chunks when wordsPerCaption > 1 without exceeding maxWordsPerGroup
         val nonOrphanChunks = mutableListOf<MutableList<Word>>()
         var chunkIdx = 0
         while (chunkIdx < chunks.size) {
-            val chunk = chunks[chunkIdx]
-            if (chunk.size == 1 && (nonOrphanChunks.isNotEmpty() || chunkIdx < chunks.lastIndex)) {
-                val orphanWord = chunk[0]
+            val chunkWords = chunks[chunkIdx].map { it.cleanedWord }.toMutableList()
+            if (chunkWords.size == 1 && (nonOrphanChunks.isNotEmpty() || chunkIdx < chunks.lastIndex)) {
+                val orphanWord = chunkWords[0]
                 val prevChunk = nonOrphanChunks.lastOrNull()
-                val nextChunk = chunks.getOrNull(chunkIdx + 1)
+                val nextChunkRaw = chunks.getOrNull(chunkIdx + 1)
 
                 val pauseBefore = if (prevChunk != null) orphanWord.startMs - prevChunk.last().endMs else Long.MAX_VALUE
-                val pauseAfter = if (nextChunk != null) nextChunk.first().startMs - orphanWord.endMs else Long.MAX_VALUE
+                val pauseAfter = if (nextChunkRaw != null) nextChunkRaw.first().cleanedWord.startMs - orphanWord.endMs else Long.MAX_VALUE
 
                 if (pauseBefore >= 500L && pauseAfter >= 500L) {
-                    // Preserve genuinely isolated single word surrounded by long silence on both sides
-                    nonOrphanChunks.add(chunk)
-                } else if (prevChunk != null && (pauseBefore <= pauseAfter || nextChunk == null)) {
+                    nonOrphanChunks.add(chunkWords)
+                } else if (prevChunk != null && prevChunk.size < maxWordsPerGroup && (pauseBefore <= pauseAfter || nextChunkRaw == null)) {
                     prevChunk.add(orphanWord)
-                } else if (nextChunk != null) {
-                    nextChunk.add(0, orphanWord)
+                } else if (nextChunkRaw != null && nextChunkRaw.size < maxWordsPerGroup) {
+                    nextChunkRaw.add(0, chunks[chunkIdx][0])
+                } else if (prevChunk != null && prevChunk.size >= 3) {
+                    // Rebalance e.g. [4] + [1] -> [3] + [2] so neither exceeds maxWordsPerGroup nor leaves a 1-word orphan
+                    val borrowed = prevChunk.removeAt(prevChunk.lastIndex)
+                    nonOrphanChunks.add(mutableListOf(borrowed, orphanWord))
                 } else {
-                    nonOrphanChunks.add(chunk)
+                    nonOrphanChunks.add(chunkWords)
                 }
             } else {
-                nonOrphanChunks.add(chunk)
+                nonOrphanChunks.add(chunkWords)
             }
             chunkIdx++
         }
 
-        // 3. Merge groups that would be shorter than 400 ms (so nothing flashes)
+        // 3. Merge adjacent tiny groups (< 400 ms) only when combined size fits maxWordsPerGroup
         val mergedDurationChunks = mutableListOf<List<Word>>()
         var mIdx = 0
         while (mIdx < nonOrphanChunks.size) {
             val chunk = nonOrphanChunks[mIdx]
-            val rawDuration = (chunk.last().endMs - chunk.first().startMs) + 210L // 60ms lead + 150ms hold
-            if (rawDuration < 400L && mIdx < nonOrphanChunks.lastIndex) {
-                val next = nonOrphanChunks[mIdx + 1]
-                val combined = chunk + next
-                mergedDurationChunks.add(combined)
+            val rawDuration = (chunk.last().endMs - chunk.first().startMs) + 210L
+            val next = nonOrphanChunks.getOrNull(mIdx + 1)
+            if (rawDuration < 400L && next != null && (chunk.size + next.size <= maxWordsPerGroup)) {
+                mergedDurationChunks.add(chunk + next)
                 mIdx += 2
             } else {
                 mergedDurationChunks.add(chunk)
@@ -192,7 +268,7 @@ object CaptionGrouper {
         }
 
         // 4. Calculate timing: starts 60 ms BEFORE first word, ends at last word's end plus 150 ms hold,
-        // minimum 400 ms duration when space permits, and strictly non-overlapping with the next group.
+        // minimum 400 ms duration when space permits, and strictly >= 40 ms gap before the next group.
         val rawStarts = LongArray(mergedDurationChunks.size)
         val rawEnds = LongArray(mergedDurationChunks.size)
         for (gIdx in mergedDurationChunks.indices) {
@@ -204,7 +280,7 @@ object CaptionGrouper {
             rawStarts[gIdx] = if (gIdx == 0) {
                 shiftedStart
             } else {
-                maxOf(shiftedStart, rawStarts[gIdx - 1] + 1L)
+                maxOf(shiftedStart, rawStarts[gIdx - 1] + MIN_WORD_DISPLAY_MS + MIN_GROUP_GAP_MS)
             }
             val desiredEnd = maxOf(lastW.endMs + 150L + syncMs, rawStarts[gIdx] + 400L)
             rawEnds[gIdx] = desiredEnd
@@ -215,7 +291,7 @@ object CaptionGrouper {
             val cWords = mergedDurationChunks[gIdx]
             val shiftedStart = rawStarts[gIdx]
             val shiftedEnd = if (gIdx < mergedDurationChunks.lastIndex) {
-                minOf(rawEnds[gIdx], rawStarts[gIdx + 1] - 1L).coerceAtLeast(shiftedStart)
+                minOf(rawEnds[gIdx], rawStarts[gIdx + 1] - MIN_GROUP_GAP_MS).coerceAtLeast(shiftedStart)
             } else {
                 rawEnds[gIdx]
             }
@@ -235,14 +311,10 @@ object CaptionGrouper {
         return timedGroups
     }
 
-    const val MIN_WORD_DISPLAY_MS: Long = 150L
-
     /**
-     * SINGLE_WORD grouping with fast-speech protection:
-     * - Displays every word for at least [MIN_WORD_DISPLAY_MS] (~150 ms) so nothing flashes for 1 frame.
-     * - When consecutive spoken words are faster than [MIN_WORD_DISPLAY_MS] (both shorter than 150ms
-     *   and starting less than 150ms apart), merges them cleanly into a 2-word pair.
-     * - Strictly non-overlapping across groups: group[i].endMs < group[i + 1].startMs.
+     * SINGLE_WORD grouping with strict 1 word per group and >= 40 ms inter-group gap:
+     * - Displays strictly one word at a time for at least [MIN_WORD_DISPLAY_MS] (150 ms).
+     * - Enforces >= [MIN_GROUP_GAP_MS] (40 ms) between consecutive groups.
      */
     private fun groupSingleWord(
         words: List<Word>,
@@ -250,49 +322,28 @@ object CaptionGrouper {
     ): List<CaptionGroup> {
         if (words.isEmpty()) return emptyList()
 
-        // Pair consecutive fast-speech (<150ms) short words so nothing flashes for 1 frame
-        val pairedWords = mutableListOf<List<Word>>()
-        var idx = 0
-        while (idx < words.size) {
-            val w1 = words[idx]
-            val w2 = words.getOrNull(idx + 1)
-            if (w2 != null) {
-                val w1DurMs = (w1.endMs - w1.startMs).coerceAtLeast(0L)
-                val w2DurMs = (w2.endMs - w2.startMs).coerceAtLeast(0L)
-                val gapToNextMs = (w2.startMs - w1.startMs).coerceAtLeast(0L)
-                val isFastPair = w1DurMs < MIN_WORD_DISPLAY_MS &&
-                    w2DurMs < MIN_WORD_DISPLAY_MS &&
-                    gapToNextMs < MIN_WORD_DISPLAY_MS
-                if (isFastPair) {
-                    pairedWords.add(listOf(w1, w2))
-                    idx += 2
-                    continue
-                }
-            }
-            pairedWords.add(listOf(w1))
-            idx++
-        }
+        val singleWords = words.map { listOf(it) }
 
-        val starts = LongArray(pairedWords.size)
-        for (i in pairedWords.indices) {
-            val firstW = pairedWords[i].first()
+        val starts = LongArray(singleWords.size)
+        for (i in singleWords.indices) {
+            val firstW = singleWords[i].first()
             val shifted = (firstW.startMs + syncMs).coerceAtLeast(0L)
             starts[i] = if (i == 0) {
                 shifted
             } else {
-                maxOf(shifted, starts[i - 1] + MIN_WORD_DISPLAY_MS + 1L)
+                maxOf(shifted, starts[i - 1] + MIN_WORD_DISPLAY_MS + MIN_GROUP_GAP_MS)
             }
         }
 
         val timedGroups = mutableListOf<CaptionGroup>()
-        for (i in pairedWords.indices) {
-            val gWords = pairedWords[i]
+        for (i in singleWords.indices) {
+            val gWords = singleWords[i]
             val lastW = gWords.last()
             val gStart = starts[i]
-            val minDur = if (gWords.size > 1) 260L else 250L
+            val minDur = 220L
             val desiredEnd = maxOf(lastW.endMs + syncMs + 200L, gStart + minDur)
-            val gEnd = if (i < pairedWords.lastIndex) {
-                minOf(desiredEnd, starts[i + 1] - 1L).coerceAtLeast(gStart + MIN_WORD_DISPLAY_MS)
+            val gEnd = if (i < singleWords.lastIndex) {
+                minOf(desiredEnd, starts[i + 1] - MIN_GROUP_GAP_MS).coerceAtLeast(gStart + MIN_WORD_DISPLAY_MS)
             } else {
                 desiredEnd
             }
@@ -302,7 +353,7 @@ object CaptionGrouper {
                     words = gWords,
                     startMs = gStart,
                     endMs = gEnd,
-                    lines = listOf(CaptionLine(words = gWords, text = gWords.joinToString(" ") { it.text })),
+                    lines = listOf(CaptionLine(words = gWords, text = gWords[0].text)),
                     syncMs = syncMs
                 )
             )
@@ -347,7 +398,6 @@ object CaptionGrouper {
                 val borrowed = prev.removeAt(prev.lastIndex)
                 rawLines.last().add(0, borrowed)
             } else {
-                // prev has 2 words, last has 1 (total 3): merge onto previous line rather than leaving 1 orphan word
                 prev.addAll(rawLines.removeAt(rawLines.lastIndex))
             }
         }

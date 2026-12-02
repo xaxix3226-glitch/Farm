@@ -41,6 +41,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
@@ -61,16 +62,18 @@ import com.example.util.AppErrorReporter
 import com.example.util.AppErrorSeverity
 
 /**
- * Persistent top banner shown above all screens whenever [AppErrorReporter] reports
- * an error, warning, or silent-fallback notice, with Details (stack trace + Copy) and Dismiss.
+ * Floating top toast banner shown over screens whenever [AppErrorReporter] reports
+ * an error, warning, or notice, with Details (stack trace + Copy) and Dismiss.
  */
 @Composable
 fun ErrorBannerHost(modifier: Modifier = Modifier) {
     val context = LocalContext.current
-    val activeEntry by AppErrorReporter.activeBanner.collectAsState()
-    var detailsEntry by remember { mutableStateOf<AppErrorEntry?>(null) }
+    val activeBanners by AppErrorReporter.activeBanners.collectAsState()
+    var showDetails by remember { mutableStateOf(false) }
 
-    val entry = activeEntry
+    val entry = activeBanners.firstOrNull()
+    val extraCount = (activeBanners.size - 1).coerceAtLeast(0)
+
     if (entry != null) {
         val tint = when (entry.severity) {
             AppErrorSeverity.ERROR -> ErrorRed
@@ -88,8 +91,9 @@ fun ErrorBannerHost(modifier: Modifier = Modifier) {
                 .fillMaxWidth()
                 .statusBarsPadding()
                 .padding(horizontal = 12.dp, vertical = 6.dp)
+                .shadow(elevation = 10.dp, shape = RoundedCornerShape(12.dp), clip = false)
                 .clip(RoundedCornerShape(12.dp))
-                .background(Surface)
+                .background(Surface.copy(alpha = 0.97f))
                 .border(1.dp, tint.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
                 .padding(horizontal = 12.dp, vertical = 8.dp)
                 .testTag("error_banner")
@@ -106,14 +110,33 @@ fun ErrorBannerHost(modifier: Modifier = Modifier) {
                     modifier = Modifier.size(18.dp)
                 )
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "${entry.source} • ${entry.severity.label}",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = tint,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "${entry.source} • ${entry.severity.label}",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = tint,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (extraCount > 0) {
+                            Text(
+                                text = "+$extraCount more",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = TextPrimary,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(Raised)
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    .testTag("error_banner_more_badge")
+                            )
+                        }
+                    }
                     Text(
                         text = entry.message,
                         fontSize = 13.sp,
@@ -130,16 +153,21 @@ fun ErrorBannerHost(modifier: Modifier = Modifier) {
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 TextButton(
-                    onClick = { detailsEntry = entry },
+                    onClick = { showDetails = true },
                     modifier = Modifier
                         .defaultMinSize(minHeight = 48.dp)
                         .testTag("error_banner_details_button")
                 ) {
-                    Text("Details", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Accent)
+                    Text(
+                        text = if (extraCount > 0) "Details (${activeBanners.size})" else "Details",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Accent
+                    )
                 }
                 Spacer(Modifier.width(4.dp))
                 TextButton(
-                    onClick = { AppErrorReporter.dismissBanner() },
+                    onClick = { AppErrorReporter.dismissBanner(entry.id) },
                     modifier = Modifier
                         .defaultMinSize(minHeight = 48.dp)
                         .testTag("error_banner_dismiss_button")
@@ -150,24 +178,30 @@ fun ErrorBannerHost(modifier: Modifier = Modifier) {
         }
     }
 
-    detailsEntry?.let { detail ->
-        val fullText = buildString {
-            appendLine("Time: ${detail.timeFormatted}")
-            appendLine("Source: ${detail.source}")
-            appendLine("Severity: ${detail.severity.label}")
-            appendLine("Message: ${detail.message}")
-            if (detail.stackTrace.isNotBlank()) {
-                appendLine()
-                appendLine(detail.stackTrace.trim())
-            }
-        }.trim()
+    if (showDetails && activeBanners.isNotEmpty()) {
+        val fullText = activeBanners.joinToString("\n\n") { detail ->
+            buildString {
+                appendLine("Time: ${detail.timeFormatted}")
+                appendLine("Source: ${detail.source}")
+                appendLine("Severity: ${detail.severity.label}")
+                appendLine("Message: ${detail.message}")
+                if (detail.stackTrace.isNotBlank()) {
+                    appendLine()
+                    appendLine(detail.stackTrace.trim())
+                }
+            }.trim()
+        }
 
         AlertDialog(
-            onDismissRequest = { detailsEntry = null },
+            onDismissRequest = { showDetails = false },
             modifier = Modifier.testTag("error_details_dialog"),
             title = {
                 Text(
-                    text = "${detail.source} (${detail.severity.label})",
+                    text = if (activeBanners.size == 1) {
+                        "${activeBanners.first().source} (${activeBanners.first().severity.label})"
+                    } else {
+                        "Active Notices & Errors (${activeBanners.size})"
+                    },
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold,
                     color = TextPrimary
@@ -177,28 +211,65 @@ fun ErrorBannerHost(modifier: Modifier = Modifier) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 320.dp)
-                        .verticalScroll(rememberScrollState())
+                        .heightIn(max = 360.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text(
-                        text = detail.message,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = TextPrimary
-                    )
-                    if (detail.stackTrace.isNotBlank()) {
-                        Spacer(Modifier.height(10.dp))
-                        Text(
-                            text = detail.stackTrace.trim(),
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                            color = TextSecondary,
+                    activeBanners.forEachIndexed { idx, detail ->
+                        val itemTint = when (detail.severity) {
+                            AppErrorSeverity.ERROR -> ErrorRed
+                            AppErrorSeverity.WARNING -> Amber
+                            AppErrorSeverity.NOTICE -> Accent
+                        }
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
+                                .clip(RoundedCornerShape(10.dp))
                                 .background(Raised)
-                                .padding(8.dp)
-                        )
+                                .border(1.dp, itemTint.copy(alpha = 0.4f), RoundedCornerShape(10.dp))
+                                .padding(10.dp)
+                                .testTag("error_details_item_$idx")
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "[${detail.timeFormatted}] ${detail.source} • ${detail.severity.label}",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = itemTint,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(
+                                    onClick = { AppErrorReporter.dismissBanner(detail.id) },
+                                    modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                                ) {
+                                    Text("Dismiss", fontSize = 11.sp, color = TextSecondary)
+                                }
+                            }
+                            Text(
+                                text = detail.message,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = TextPrimary
+                            )
+                            if (detail.stackTrace.isNotBlank()) {
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    text = detail.stackTrace.trim(),
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = TextSecondary,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(Surface)
+                                        .padding(6.dp)
+                                )
+                            }
+                        }
                     }
                 }
             },
@@ -221,11 +292,26 @@ fun ErrorBannerHost(modifier: Modifier = Modifier) {
                 }
             },
             dismissButton = {
-                TextButton(
-                    onClick = { detailsEntry = null },
-                    modifier = Modifier.defaultMinSize(minHeight = 48.dp)
-                ) {
-                    Text("Close", fontSize = 13.sp, color = TextSecondary)
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (activeBanners.size > 1) {
+                        TextButton(
+                            onClick = {
+                                AppErrorReporter.dismissAllBanners()
+                                showDetails = false
+                            },
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag("error_details_dismiss_all_button")
+                        ) {
+                            Text("Dismiss all", fontSize = 13.sp, color = TextSecondary)
+                        }
+                    }
+                    TextButton(
+                        onClick = { showDetails = false },
+                        modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                    ) {
+                        Text("Close", fontSize = 13.sp, color = TextSecondary)
+                    }
                 }
             },
             containerColor = Surface

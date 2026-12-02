@@ -245,7 +245,7 @@ object SharpnessTestFrameSaver {
                 }
             }
         } catch (e: Exception) {
-            AppErrorReporter.report("SharpnessTestFrameSaver.retrieveFullResolutionFrame", e, AppErrorSeverity.WARNING, showBanner = false)
+            AppErrorReporter.report("SharpnessTestFrameSaver.retrieveFullResolutionFrame", e, AppErrorSeverity.WARNING, showBanner = true)
             null
         } finally {
             try {
@@ -349,7 +349,7 @@ object SharpnessTestFrameSaver {
                         drawn = true
                     }
                 } catch (e: Exception) {
-                    AppErrorReporter.report("SharpnessTestFrameSaver.drawBackgroundImage", e, AppErrorSeverity.WARNING, showBanner = false)
+                    AppErrorReporter.report("SharpnessTestFrameSaver.drawBackgroundImage", e, AppErrorSeverity.WARNING, showBanner = true)
                 }
                 if (!drawn) {
                     AppErrorReporter.reportNotice("SharpnessTestFrameSaver.drawBackgroundImage", "Background image unavailable; using black fallback in test frame")

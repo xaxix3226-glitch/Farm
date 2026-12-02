@@ -116,7 +116,7 @@ class ExportWorker(
                     throwable = t,
                     userMessage = "Notification update error: ${t.localizedMessage}",
                     severity = AppErrorSeverity.WARNING,
-                    showBanner = false
+                    showBanner = true
                 )
             }
         }
@@ -128,10 +128,18 @@ class ExportWorker(
         phase: String,
         progressPercent: Int
     ) {
-        runCatching {
+        try {
             ensureNotificationChannel()
             val mgr = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
             mgr?.notify(notificationIdForJob(jobId), buildNotification(clipTitle, phase, progressPercent))
+        } catch (t: Throwable) {
+            AppErrorReporter.report(
+                source = "ExportWorker.notification",
+                throwable = t,
+                userMessage = "Notification update error: ${t.localizedMessage}",
+                severity = AppErrorSeverity.WARNING,
+                showBanner = true
+            )
         }
     }
 
@@ -421,6 +429,7 @@ class ExportWorker(
                                     errorMessage = null
                                 )
                                 updateNotif(jobId, displayTitle, "Done", 100)
+                                AppErrorReporter.resolve("ExportWorker")
                                 continue
                             }
 
@@ -448,12 +457,10 @@ class ExportWorker(
                                 onPhase = { phase, pct ->
                                     val mapped = when (phase) {
                                         "TRANSCRIBING" -> (pct * 0.18f).toInt().coerceIn(0, 18)
-                                        "TRACKING_SPEAKER" -> (18 + (pct - 60).coerceAtLeast(0) * 0.16f).toInt().coerceIn(18, 22)
                                         else -> (18 + pct * 0.07f).toInt().coerceIn(18, 25)
                                     }
                                     val label = when (phase) {
                                         "TRANSCRIBING" -> "Transcribing"
-                                        "TRACKING_SPEAKER" -> "Tracking speaker"
                                         else -> "Preparing"
                                     }
                                     reportProgress(mapped, label)
@@ -487,7 +494,12 @@ class ExportWorker(
                                 }
                             )
 
-                            val snapshotJson = runCatching { json.encodeToString(preparedClip) }.getOrNull()
+                            val snapshotJson = try {
+                                json.encodeToString(preparedClip)
+                            } catch (e: Exception) {
+                                AppErrorReporter.report("ExportWorker.snapshotJson", e, AppErrorSeverity.WARNING, showBanner = true)
+                                null
+                            }
                             val doneClip = JobDependencyMap.stampAllCompletedHashes(
                                 clip = preparedClip.copy(
                                     status = ClipStatus.DONE,
@@ -519,7 +531,18 @@ class ExportWorker(
                                 savedLocation = savedLoc,
                                 errorMessage = null
                             )
+                            val fcMomentId = workingJob.sourceFindClipsMomentId
+                            if (!fcMomentId.isNullOrBlank()) {
+                                com.example.data.repository.FindClipsRepository(appContext).markCandidateExported(
+                                    jobId = workingJob.sourceFindClipsJobId,
+                                    momentId = fcMomentId,
+                                    exportedUri = mainOutput?.uriString,
+                                    exportedFilePath = mainOutput?.filePath
+                                )
+                            }
                             updateNotif(jobId, displayTitle, "Done", 100)
+                            AppErrorReporter.resolve("ExportWorker")
+                            AppErrorReporter.resolve("ClipRenderEngine")
                         } catch (ce: CancellationException) {
                             if (queueRepo.isJobExplicitlyCancelled(jobId)) {
                                 queueRepo.updateItemOutput(
@@ -584,6 +607,13 @@ class ExportWorker(
                     if (anyItemFailed) {
                         failureOrContinueChain(queueRepo, jobId, lastErrorMessage ?: "Export failed")
                     } else {
+                        AppErrorReporter.resolve("ExportWorker")
+                        AppErrorReporter.resolve("ClipRenderEngine")
+                        AppErrorReporter.resolve("LayoutGlEffect")
+                        AppErrorReporter.resolve("CaptionBitmapOverlay")
+                        AppErrorReporter.resolve("OutputPictureVerifier")
+                        AppErrorReporter.resolve("PictureAreaDetector")
+                        AppErrorReporter.resolve("ExportQueueRepository")
                         Result.success()
                     }
                 } catch (ce: CancellationException) {

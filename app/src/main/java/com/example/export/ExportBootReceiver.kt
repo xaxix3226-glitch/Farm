@@ -14,6 +14,14 @@ class ExportBootReceiver : BroadcastReceiver() {
             runCatching {
                 ExportQueueRepository(context.applicationContext)
                     .resumeUnfinishedOnStartup(enqueueWithWorkManager = true)
+            }.onFailure { t ->
+                com.example.util.AppErrorReporter.report(
+                    source = "ExportBootReceiver",
+                    throwable = t,
+                    userMessage = "Failed resuming background exports after reboot: ${t.localizedMessage}",
+                    severity = com.example.util.AppErrorSeverity.WARNING,
+                    showBanner = true
+                )
             }
         }
     }

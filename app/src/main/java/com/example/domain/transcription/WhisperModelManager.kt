@@ -6,9 +6,13 @@ import com.example.util.AppErrorReporter
 import com.example.util.AppErrorSeverity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
@@ -16,6 +20,8 @@ import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.Locale
+import kotlin.coroutines.coroutineContext
 
 data class WhisperModelInfo(
     val id: String,
@@ -77,7 +83,7 @@ class WhisperModelManager(private val context: Context) {
             actManager.getMemoryInfo(memInfo)
             memInfo.totalMem.toDouble() / (1024.0 * 1024.0 * 1024.0)
         } catch (e: Exception) {
-            AppErrorReporter.report("WhisperModelManager.getDeviceRamGb", e, AppErrorSeverity.WARNING, showBanner = false)
+            AppErrorReporter.report("WhisperModelManager.getDeviceRamGb", e, AppErrorSeverity.WARNING, showBanner = true)
             4.0
         }
     }
@@ -94,11 +100,18 @@ class WhisperModelManager(private val context: Context) {
 
     private val modelsDir = File(context.filesDir, "whisper_models").apply { mkdirs() }
 
-    private val _downloadState = MutableStateFlow<ModelDownloadState>(ModelDownloadState.Idle)
-    val downloadState: StateFlow<ModelDownloadState> = _downloadState.asStateFlow()
+    private val downloadMutex = Mutex()
+    private val activeDownloadLock = Any()
 
-    private val _downloadingModelId = MutableStateFlow<String?>(null)
-    val downloadingModelId: StateFlow<String?> = _downloadingModelId.asStateFlow()
+    internal var connectionFactory: (String) -> HttpURLConnection = { urlString ->
+        URL(urlString).openConnection() as HttpURLConnection
+    }
+
+    private val _downloadStates = MutableStateFlow<Map<String, ModelDownloadState>>(emptyMap())
+    val downloadStates: StateFlow<Map<String, ModelDownloadState>> = _downloadStates.asStateFlow()
+
+    private val _activeDownloadIds = MutableStateFlow<Set<String>>(emptySet())
+    val activeDownloadIds: StateFlow<Set<String>> = _activeDownloadIds.asStateFlow()
 
     private val _selectedModelId = MutableStateFlow(determineDefaultModelId())
     val selectedModelId: StateFlow<String> = _selectedModelId.asStateFlow()
@@ -106,11 +119,44 @@ class WhisperModelManager(private val context: Context) {
     private val _downloadedModelIds = MutableStateFlow(scanDownloadedModelIds())
     val downloadedModelIds: StateFlow<Set<String>> = _downloadedModelIds.asStateFlow()
 
+    fun findModel(modelId: String): WhisperModelInfo =
+        listOf(modelFast, modelAccurate, modelBest).find { it.id == modelId } ?: modelFast
+
+    fun isModelSizeValid(sizeBytes: Long, estimatedSizeBytes: Long): Boolean {
+        val minBytes = (estimatedSizeBytes * 0.90).toLong()
+        val maxBytes = (estimatedSizeBytes * 1.10).toLong()
+        return sizeBytes in minBytes..maxBytes
+    }
+
+    fun isModelFileValid(modelId: String, file: File): Boolean {
+        val model = findModel(modelId)
+        val valid = validateOrDeleteFile(file, model)
+        if (!valid && _downloadedModelIds.value.contains(model.id)) {
+            _downloadedModelIds.value = _downloadedModelIds.value - model.id
+        }
+        return valid
+    }
+
+    private fun validateOrDeleteFile(file: File, model: WhisperModelInfo): Boolean {
+        if (!file.exists()) return false
+        if (isModelSizeValid(file.length(), model.estimatedSizeBytes)) return true
+        file.delete()
+        AppErrorReporter.resolve("WhisperModelManager")
+        AppErrorReporter.resolve("WhisperProvider")
+        return false
+    }
+
+    private fun updateModelState(modelId: String, state: ModelDownloadState) {
+        synchronized(activeDownloadLock) {
+            _downloadStates.value = _downloadStates.value + (modelId to state)
+        }
+    }
+
     private fun resolveExistingModelFile(model: WhisperModelInfo): File {
         val primary = File(modelsDir, model.fileName)
-        if (primary.exists() && primary.length() > 1024) return primary
+        if (validateOrDeleteFile(primary, model)) return primary
         val legacy = model.legacyFileName?.let { File(modelsDir, it) }
-        if (legacy != null && legacy.exists() && legacy.length() > 1024) return legacy
+        if (legacy != null && validateOrDeleteFile(legacy, model)) return legacy
         return primary
     }
 
@@ -118,7 +164,7 @@ class WhisperModelManager(private val context: Context) {
         return listOf(modelFast, modelAccurate, modelBest)
             .filter { model ->
                 val file = resolveExistingModelFile(model)
-                file.exists() && file.length() > 1024
+                validateOrDeleteFile(file, model)
             }
             .map { it.id }
             .toSet()
@@ -140,31 +186,46 @@ class WhisperModelManager(private val context: Context) {
     }
 
     fun unloadModel() {
-        _downloadState.value = ModelDownloadState.Idle
-        _downloadingModelId.value = null
+        synchronized(activeDownloadLock) {
+            val active = _activeDownloadIds.value
+            _downloadStates.value = _downloadStates.value.filterKeys { it in active }
+        }
     }
 
     fun selectModel(modelId: String) {
         _selectedModelId.value = modelId
         refreshDownloadedModels()
-        val file = getModelFile(modelId)
-        if (_downloadingModelId.value == null) {
-            if (file.exists() && file.length() > 1024) {
-                _downloadState.value = ModelDownloadState.Ready
-            } else {
-                _downloadState.value = ModelDownloadState.Idle
+        val isValid = isModelDownloaded(modelId)
+        synchronized(activeDownloadLock) {
+            val current = _downloadStates.value[modelId]
+            if (current !is ModelDownloadState.Downloading &&
+                current !is ModelDownloadState.Verifying &&
+                current !is ModelDownloadState.Error
+            ) {
+                _downloadStates.value = _downloadStates.value + (
+                    modelId to if (isValid) ModelDownloadState.Ready else ModelDownloadState.Idle
+                )
             }
         }
     }
 
     fun getModelFile(modelId: String): File {
-        val model = listOf(modelFast, modelAccurate, modelBest).find { it.id == modelId } ?: modelFast
-        return resolveExistingModelFile(model)
+        val model = findModel(modelId)
+        val file = resolveExistingModelFile(model)
+        if (!file.exists() && _downloadedModelIds.value.contains(model.id)) {
+            _downloadedModelIds.value = _downloadedModelIds.value - model.id
+        }
+        return file
     }
 
     fun isModelDownloaded(modelId: String): Boolean {
-        val file = getModelFile(modelId)
-        return file.exists() && file.length() > 1024
+        val model = findModel(modelId)
+        val file = resolveExistingModelFile(model)
+        val valid = validateOrDeleteFile(file, model)
+        if (!valid && _downloadedModelIds.value.contains(model.id)) {
+            _downloadedModelIds.value = _downloadedModelIds.value - model.id
+        }
+        return valid
     }
 
     fun getModelSizeBytes(modelId: String): Long {
@@ -173,17 +234,45 @@ class WhisperModelManager(private val context: Context) {
     }
 
     fun deleteModel(modelId: String): Boolean {
-        val model = listOf(modelFast, modelAccurate, modelBest).find { it.id == modelId } ?: modelFast
+        val model = findModel(modelId)
         val primary = File(modelsDir, model.fileName)
         val legacy = model.legacyFileName?.let { File(modelsDir, it) }
+        val partFile = File(modelsDir, "${model.fileName}.part")
         val deletedPrimary = if (primary.exists()) primary.delete() else true
         val deletedLegacy = if (legacy != null && legacy.exists()) legacy.delete() else true
+        if (partFile.exists() && !_activeDownloadIds.value.contains(model.id)) {
+            partFile.delete()
+        }
         val deleted = deletedPrimary && deletedLegacy
+        if (deleted) {
+            AppErrorReporter.resolve("WhisperModelManager")
+            AppErrorReporter.resolve("WhisperProvider")
+        }
         refreshDownloadedModels()
-        if (_selectedModelId.value == modelId || _downloadingModelId.value == modelId) {
-            _downloadState.value = ModelDownloadState.Idle
+        synchronized(activeDownloadLock) {
+            if (!_activeDownloadIds.value.contains(model.id)) {
+                _downloadStates.value = _downloadStates.value + (model.id to ModelDownloadState.Idle)
+            }
         }
         return deleted
+    }
+
+    fun markModelCorruptedAndRemoved(modelId: String) {
+        val model = findModel(modelId)
+        val primary = File(modelsDir, model.fileName)
+        val legacy = model.legacyFileName?.let { File(modelsDir, it) }
+        if (primary.exists()) primary.delete()
+        if (legacy != null && legacy.exists()) legacy.delete()
+        AppErrorReporter.resolve("WhisperModelManager")
+        AppErrorReporter.resolve("WhisperProvider")
+        refreshDownloadedModels()
+        updateModelState(
+            model.id,
+            ModelDownloadState.Error(
+                "Model file was corrupted and removed. Download it again.",
+                canRetry = true
+            )
+        )
     }
 
     private val networkMonitor = com.example.util.NetworkMonitor(context)
@@ -194,18 +283,72 @@ class WhisperModelManager(private val context: Context) {
 
     fun isCellular(): Boolean = networkMonitor.isCellular()
 
-    suspend fun downloadModel(modelId: String, allowMobileData: Boolean = true) = withContext(Dispatchers.IO) {
-        val model = listOf(modelFast, modelAccurate, modelBest).find { it.id == modelId } ?: modelFast
+    suspend fun downloadModel(modelId: String, allowMobileData: Boolean = true) {
+        val model = findModel(modelId)
+
+        val otherRunningModelName: String? = synchronized(activeDownloadLock) {
+            val active = _activeDownloadIds.value
+            if (model.id in active) {
+                return
+            }
+            val otherId = active.firstOrNull()
+            if (otherId != null) {
+                findModel(otherId).displayName
+            } else {
+                _activeDownloadIds.value = active + model.id
+                null
+            }
+        }
+
+        if (otherRunningModelName != null) {
+            updateModelState(
+                model.id,
+                ModelDownloadState.Error(
+                    "Finish downloading $otherRunningModelName first",
+                    canRetry = true
+                )
+            )
+            return
+        }
+
+        updateModelState(
+            model.id,
+            ModelDownloadState.Downloading(0f, 0L, model.estimatedSizeBytes)
+        )
+
+        try {
+            withContext(Dispatchers.IO) {
+                downloadMutex.withLock {
+                    downloadModelInternal(model, allowMobileData)
+                }
+            }
+        } catch (ce: CancellationException) {
+            withContext(NonCancellable) {
+                synchronized(activeDownloadLock) {
+                    val cur = _downloadStates.value[model.id]
+                    if (cur is ModelDownloadState.Downloading || cur is ModelDownloadState.Verifying) {
+                        _downloadStates.value = _downloadStates.value + (model.id to ModelDownloadState.Idle)
+                    }
+                }
+            }
+            throw ce
+        } finally {
+            synchronized(activeDownloadLock) {
+                _activeDownloadIds.value = _activeDownloadIds.value - model.id
+            }
+        }
+    }
+
+    private suspend fun downloadModelInternal(model: WhisperModelInfo, allowMobileData: Boolean) {
         val targetFile = File(modelsDir, model.fileName)
         val partFile = File(modelsDir, "${model.fileName}.part")
 
-        _downloadingModelId.value = model.id
-
-        if (targetFile.exists() && targetFile.length() >= model.estimatedSizeBytes * 0.9) {
+        if (validateOrDeleteFile(targetFile, model)) {
             refreshDownloadedModels()
-            _downloadState.value = ModelDownloadState.Ready
-            _downloadingModelId.value = null
-            return@withContext
+            updateModelState(model.id, ModelDownloadState.Ready)
+            AppErrorReporter.resolve("WhisperModelManager")
+            AppErrorReporter.resolve("WhisperProvider")
+            return
         }
 
         val networkBlockReason = networkMonitor.checkOnlineAllowed(
@@ -213,52 +356,72 @@ class WhisperModelManager(private val context: Context) {
             actionLabel = "downloading speech model"
         )
         if (networkBlockReason != null) {
-            _downloadState.value = ModelDownloadState.Error(networkBlockReason, canRetry = true)
-            _downloadingModelId.value = null
-            return@withContext
+            updateModelState(model.id, ModelDownloadState.Error(networkBlockReason, canRetry = true))
+            return
         }
 
         val usableSpace = context.filesDir.usableSpace
         val requiredSpace = model.estimatedSizeBytes + 40_000_000L
         if (usableSpace < requiredSpace) {
-            _downloadState.value = ModelDownloadState.Error(
-                "Insufficient storage. Need at least ${(requiredSpace / (1024 * 1024))} MB free.",
-                canRetry = false
+            updateModelState(
+                model.id,
+                ModelDownloadState.Error(
+                    "Insufficient storage. Need at least ${(requiredSpace / (1024 * 1024))} MB free.",
+                    canRetry = false
+                )
             )
-            _downloadingModelId.value = null
-            return@withContext
+            return
         }
 
-        var downloadedBytes = if (partFile.exists()) partFile.length() else 0L
+        var existingPartBytes = if (partFile.exists()) partFile.length() else 0L
+        val maxValidBytes = (model.estimatedSizeBytes * 1.10).toLong()
+        if (existingPartBytes > maxValidBytes) {
+            partFile.delete()
+            existingPartBytes = 0L
+        }
+
         var connection: HttpURLConnection? = null
         var inputStream: InputStream? = null
         var outputStream: FileOutputStream? = null
 
         try {
-            val url = URL(model.downloadUrl)
-            connection = url.openConnection() as HttpURLConnection
-            connection.connectTimeout = 15000
-            connection.readTimeout = 20000
-
-            if (downloadedBytes > 0) {
-                connection.setRequestProperty("Range", "bytes=$downloadedBytes-")
+            connection = connectionFactory(model.downloadUrl).apply {
+                connectTimeout = 15000
+                readTimeout = 20000
+                if (existingPartBytes > 0L) {
+                    setRequestProperty("Range", "bytes=$existingPartBytes-")
+                }
             }
 
             val responseCode = connection.responseCode
-            val isPartial = responseCode == HttpURLConnection.HTTP_PARTIAL
+            val isPartial = responseCode == HttpURLConnection.HTTP_PARTIAL && existingPartBytes > 0L
             val isOk = responseCode == HttpURLConnection.HTTP_OK
 
             if (!isOk && !isPartial) {
-                _downloadState.value = ModelDownloadState.Error("Server returned code $responseCode. Check your internet connection.")
-                return@withContext
+                if (responseCode == 416) {
+                    partFile.delete()
+                }
+                updateModelState(
+                    model.id,
+                    ModelDownloadState.Error("Server returned code $responseCode. Check your internet connection.")
+                )
+                return
             }
 
-            val totalBytes = if (isPartial) {
-                downloadedBytes + connection.contentLengthLong
-            } else {
-                downloadedBytes = 0L
-                connection.contentLengthLong
-            }
+            val contentLength = connection.contentLengthLong
+            val resumeBaseBytes = if (isPartial) existingPartBytes else 0L
+            val totalBytes = if (contentLength >= 0L) resumeBaseBytes + contentLength else -1L
+            var bytesWritten = 0L
+            var downloadedBytes = resumeBaseBytes
+
+            updateModelState(
+                model.id,
+                ModelDownloadState.Downloading(
+                    progressFraction = if (totalBytes > 0L) (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f,
+                    bytesDownloaded = downloadedBytes,
+                    totalBytes = totalBytes
+                )
+            )
 
             inputStream = connection.inputStream
             outputStream = FileOutputStream(partFile, isPartial)
@@ -267,40 +430,93 @@ class WhisperModelManager(private val context: Context) {
             var bytesRead: Int
 
             while (inputStream.read(buffer).also { bytesRead = it } != -1) {
+                coroutineContext.ensureActive()
                 outputStream.write(buffer, 0, bytesRead)
+                bytesWritten += bytesRead
                 downloadedBytes += bytesRead
 
-                val fraction = if (totalBytes > 0) (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0.5f
-                _downloadState.value = ModelDownloadState.Downloading(fraction, downloadedBytes, totalBytes)
+                val fraction = if (totalBytes > 0L) {
+                    (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+                } else {
+                    0.5f
+                }
+                updateModelState(
+                    model.id,
+                    ModelDownloadState.Downloading(fraction, downloadedBytes, totalBytes)
+                )
             }
 
             outputStream.flush()
             outputStream.close()
             outputStream = null
 
-            _downloadState.value = ModelDownloadState.Verifying
+            updateModelState(model.id, ModelDownloadState.Verifying)
+
+            if (contentLength >= 0L && bytesWritten != contentLength) {
+                partFile.delete()
+                updateModelState(
+                    model.id,
+                    ModelDownloadState.Error(
+                        "Download incomplete ($bytesWritten of $contentLength bytes received). Please retry."
+                    )
+                )
+                return
+            }
+
+            val actualSize = partFile.length()
+            if (!isModelSizeValid(actualSize, model.estimatedSizeBytes)) {
+                partFile.delete()
+                val actualMb = actualSize / (1024.0 * 1024.0)
+                val expectedMb = model.estimatedSizeBytes / (1024.0 * 1024.0)
+                updateModelState(
+                    model.id,
+                    ModelDownloadState.Error(
+                        String.format(
+                            Locale.US,
+                            "Downloaded file size (%.1f MB) does not match expected size (~%.1f MB). Deleted corrupted download.",
+                            actualMb,
+                            expectedMb
+                        )
+                    )
+                )
+                return
+            }
 
             if (model.sha256Hex != null) {
                 val computedHash = calculateSha256(partFile)
                 if (!computedHash.equals(model.sha256Hex, ignoreCase = true)) {
                     partFile.delete()
-                    _downloadState.value = ModelDownloadState.Error("Downloaded model checksum mismatch. Corrupted file, please retry.")
-                    return@withContext
+                    updateModelState(
+                        model.id,
+                        ModelDownloadState.Error("Downloaded model checksum mismatch. Corrupted file, please retry.")
+                    )
+                    return
                 }
             }
 
+            if (targetFile.exists()) {
+                targetFile.delete()
+            }
             if (partFile.renameTo(targetFile)) {
                 refreshDownloadedModels()
-                _downloadState.value = ModelDownloadState.Ready
-                _downloadingModelId.value = null
+                updateModelState(model.id, ModelDownloadState.Ready)
+                AppErrorReporter.resolve("WhisperModelManager")
+                AppErrorReporter.resolve("WhisperProvider")
             } else {
-                _downloadState.value = ModelDownloadState.Error("Failed to finalize model file in app storage.")
+                partFile.delete()
+                updateModelState(
+                    model.id,
+                    ModelDownloadState.Error("Failed to finalize model file in app storage.")
+                )
             }
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Exception) {
             AppErrorReporter.report("WhisperModelManager.downloadModel", e, AppErrorSeverity.ERROR, showBanner = true)
-            _downloadState.value = ModelDownloadState.Error(e.localizedMessage ?: "Network error downloading model")
+            updateModelState(
+                model.id,
+                ModelDownloadState.Error(e.localizedMessage ?: "Network error downloading model")
+            )
         } finally {
             try {
                 outputStream?.close()
@@ -313,7 +529,6 @@ class WhisperModelManager(private val context: Context) {
                 AppErrorReporter.report("WhisperModelManager.closeInputStream", e, AppErrorSeverity.WARNING, showBanner = false)
             }
             connection?.disconnect()
-            _downloadingModelId.value = null
         }
     }
 

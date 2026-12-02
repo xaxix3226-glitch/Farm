@@ -130,9 +130,9 @@ class TranscriptionModalTest {
             }
         }
 
-        composeTestRule.onNodeWithTag("quality_option_fast")
-            .performScrollTo()
-            .performClick()
+        composeTestRule.onNodeWithTag("manage_whisper_models_button").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("model_card_fast").performClick()
         composeTestRule.waitForIdle()
 
         assertEquals("fast", viewModel.whisperModelManager.selectedModelId.value)
@@ -173,9 +173,7 @@ class TranscriptionModalTest {
         }
 
         composeTestRule.onNodeWithTag("captions_generate_button").assertDoesNotExist()
-        composeTestRule.onNodeWithTag("captions_retry_button")
-            .performScrollTo()
-            .performClick()
+        composeTestRule.onNodeWithTag("captions_transcribe_now_button").performClick()
         composeTestRule.waitForIdle()
 
         composeTestRule.onNodeWithTag("transcription_settings_sheet").assertIsDisplayed()
@@ -195,6 +193,7 @@ class TranscriptionModalTest {
             }
         }
 
+        composeTestRule.waitForIdle()
         viewModel.transcribeClipById(clearTranscriptHash = true)
         composeTestRule.waitUntil(timeoutMillis = 5000) {
             Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
@@ -202,11 +201,8 @@ class TranscriptionModalTest {
         }
         composeTestRule.waitForIdle()
 
-        composeTestRule.onNodeWithTag("captions_transcription_error_card")
-            .performScrollTo()
-            .assertIsDisplayed()
-        composeTestRule.onNodeWithTag("captions_retry_button").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("captions_switch_engine_button").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("captions_slim_banner").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("captions_slim_banner_retry").assertIsDisplayed()
     }
 
     @Test
@@ -233,7 +229,7 @@ class TranscriptionModalTest {
         val manager = WhisperModelManager(app)
         val fastFile = manager.getModelFile("fast")
         fastFile.parentFile?.mkdirs()
-        fastFile.writeBytes(ByteArray(2048) { 0x2 })
+        java.io.RandomAccessFile(fastFile, "rw").use { it.setLength(manager.modelFast.estimatedSizeBytes) }
 
         manager.refreshDownloadedModels()
         assertTrue(manager.downloadedModelIds.value.contains("fast"))

@@ -37,6 +37,8 @@ import com.example.ui.theme.TextPrimary
 fun CaptionsStatusBanner(
     state: MainViewModel.ClipTranscriptionState,
     onRetry: (() -> Unit)? = null,
+    onOpenSettings: (() -> Unit)? = null,
+    onUseOnDevice: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     when (state) {
@@ -76,6 +78,11 @@ fun CaptionsStatusBanner(
         }
 
         is MainViewModel.ClipTranscriptionState.Error -> {
+            val messageText = if (state.isMissingKey) {
+                state.message.ifBlank { "Add your Transcription API key in Settings" }
+            } else {
+                "Captions failed: ${state.message}"
+            }
             Row(
                 modifier = modifier
                     .fillMaxWidth()
@@ -85,7 +92,7 @@ fun CaptionsStatusBanner(
                     .padding(horizontal = 12.dp, vertical = 7.dp)
                     .testTag("captions_slim_banner"),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Icon(
                     imageVector = Icons.Default.Error,
@@ -94,7 +101,7 @@ fun CaptionsStatusBanner(
                     modifier = Modifier.size(16.dp)
                 )
                 Text(
-                    text = "Captions failed: ${state.message}",
+                    text = messageText,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
                     color = TextPrimary,
@@ -102,7 +109,33 @@ fun CaptionsStatusBanner(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
-                if (onRetry != null) {
+                if (state.isMissingKey && onOpenSettings != null) {
+                    Text(
+                        text = "Settings",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Accent,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(onClick = onOpenSettings)
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                            .testTag("captions_slim_banner_settings")
+                    )
+                }
+                if (state.isMissingKey && onUseOnDevice != null) {
+                    Text(
+                        text = "On-device",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Accent,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(onClick = onUseOnDevice)
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                            .testTag("captions_slim_banner_on_device")
+                    )
+                }
+                if (!state.isMissingKey && onRetry != null) {
                     Text(
                         text = "Retry",
                         fontSize = 12.sp,

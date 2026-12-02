@@ -67,7 +67,7 @@ class CaptionSpacingAndFontTest {
         for (template in BuiltInTemplates.TEMPLATES) {
             val fontIdsToTest = buildSet {
                 add(FontRepository.resolveTemplateFontId(context, template, reportMissing = false))
-                if (template.id == "typographic") {
+                if (template.id == "stacked_key_word") {
                     add("inter_medium")
                     add("playfair_display_bold_italic")
                 }
@@ -316,7 +316,7 @@ class CaptionSpacingAndFontTest {
     }
 
     @Test
-    fun fontSelfCheck_enumeratesResFontsFlagsDuplicatesAndReportsMissingWeights() {
+    fun fontSelfCheck_enumeratesResFontsFlagsDuplicates_andSuppressesBannerForOptionalWeights() {
         val result = FontRepository.runFontSelfCheck(context, reportWarnings = true)
 
         assertTrue("Expected bundled res/font entries", result.fontFiles.isNotEmpty())
@@ -336,24 +336,41 @@ class CaptionSpacingAndFontTest {
             duplicateItems.any { it.resName == "oswald_bold" && "oswald.ttf" in it.identicalTo }
         )
 
-        // Missing optional weights must never fall back silently
-        val warningMessages = result.templateWarnings.map { it.message }
-        assertTrue(warningMessages.contains("montserrat_black missing; using montserrat_extrabold"))
-        assertTrue(warningMessages.contains("poppins_semibold missing; using poppins_bold"))
-        assertTrue(warningMessages.contains("poppins_extrabold missing; using poppins_bold"))
-        assertTrue(warningMessages.contains("inter_semibold missing; using inter_bold"))
-
-        val banner = AppErrorReporter.activeBanner.value
-        assertNotNull("Missing weights/font check issues must trigger visible error banner", banner)
+        // All built-in templates now use existing res/font files, so self-check produces zero template warnings or banners
         assertTrue(
-            "Banner or entries must contain missing weight warning",
-            AppErrorReporter.entries.value.any { it.message.contains("montserrat_black missing; using montserrat_extrabold") }
+            "Built-in templates must not emit missing font warnings: ${result.templateWarnings}",
+            result.templateWarnings.isEmpty()
         )
+        assertEquals(null, AppErrorReporter.activeBanner.value)
+        assertTrue(FontRepository.activeFontWarnings.value.isEmpty())
 
-        // Fallback resolution chooses nearest existing weight rather than crashing or failing silently
-        assertEquals(
-            "montserrat_extrabold",
-            BuiltInTemplates.resolveFontRef(context, BuiltInTemplates.SINGLE_WORD_BOLD, reportMissing = true)
-        )
+        // Resolving an optional missing weight logs only and must NOT show a visible warning banner
+        FontRepository.resolve(context, com.example.util.FontRef.INTER_SEMIBOLD)
+        assertEquals(null, AppErrorReporter.activeBanner.value)
+        assertTrue(FontRepository.activeFontWarnings.value.isEmpty())
+
+        // Missing REQUIRED font must still show a visible ERROR banner
+        FontRepository.resolve(context, "definitely_missing_required_font_abc")
+        val requiredErrBanner = AppErrorReporter.activeBanner.value
+        assertNotNull("Missing required font must show visible error banner", requiredErrBanner)
+        assertEquals(com.example.util.AppErrorSeverity.ERROR, requiredErrBanner?.severity)
+        assertTrue(requiredErrBanner?.message?.contains("definitely_missing_required_font_abc") == true)
+    }
+
+    @Test
+    fun builtInTemplates_allFontRefsResolveViaFontRepositoryWithZeroWarnings() {
+        for (template in BuiltInTemplates.ALL_TEMPLATES) {
+            val preferredRef = BuiltInTemplates.preferredWeightRef(template)
+            assertTrue(
+                "Template '${template.id}' font '$preferredRef' failed to load",
+                FontRepository.isFontAvailable(context, preferredRef)
+            )
+            val resolvedId = BuiltInTemplates.resolveFontRef(context, template, reportMissing = true)
+            assertTrue(
+                "Resolved font '$resolvedId' for '${template.id}' must be available",
+                FontRepository.isFontAvailable(context, resolvedId)
+            )
+        }
+        assertTrue(FontRepository.activeFontWarnings.value.isEmpty())
     }
 }

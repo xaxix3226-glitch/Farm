@@ -76,11 +76,14 @@ class HomeExportsAndErrorsTest {
         assertEquals(AppErrorSeverity.ERROR, entries[1].severity)
         assertEquals("Export failed: disk full", entries[1].message)
         assertNotNull(AppErrorReporter.activeBanner.value)
+        assertEquals(2, AppErrorReporter.activeBanners.value.size)
 
         val copied = AppErrorReporter.formatAllForCopy()
         assertTrue(copied.contains("Export failed: disk full"))
         assertTrue(copied.contains("Used fallback encoder"))
 
+        AppErrorReporter.dismissBanner()
+        assertEquals("TestSource", AppErrorReporter.activeBanner.value?.source)
         AppErrorReporter.dismissBanner()
         assertNull(AppErrorReporter.activeBanner.value)
 
@@ -216,6 +219,9 @@ class HomeExportsAndErrorsTest {
         composeTestRule.onNodeWithText("Templates").assertIsDisplayed()
         composeTestRule.onNodeWithText("Font").assertIsDisplayed()
         composeTestRule.onNodeWithText("Highlight").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Style").assertDoesNotExist()
+        composeTestRule.onNodeWithText("Options").assertDoesNotExist()
+        composeTestRule.onNodeWithText("Words").assertDoesNotExist()
         composeTestRule.onNodeWithText("Preview").assertDoesNotExist()
         composeTestRule.onNodeWithText("Caption").assertDoesNotExist()
         composeTestRule.onNodeWithText("short").assertDoesNotExist()
@@ -223,7 +229,7 @@ class HomeExportsAndErrorsTest {
 
         composeTestRule.onNodeWithTag("captions_tab_font").performClick()
         composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithTag("font_case_original")
+        composeTestRule.onNodeWithTag("captions_case_original")
             .performScrollTo()
             .assertIsDisplayed()
         composeTestRule.onNodeWithText("Aa").assertIsDisplayed()

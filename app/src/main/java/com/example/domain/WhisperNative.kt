@@ -39,11 +39,11 @@ object WhisperNative {
         } catch (e: UnsatisfiedLinkError) {
             isNativeLoaded = false
             loadError = e.message
-            AppErrorReporter.report("WhisperNative.loadLibrary", e, AppErrorSeverity.WARNING, showBanner = false)
+            AppErrorReporter.report("WhisperNative.loadLibrary", e, AppErrorSeverity.WARNING, showBanner = true)
         } catch (e: Exception) {
             isNativeLoaded = false
             loadError = e.message
-            AppErrorReporter.report("WhisperNative.loadLibrary", e, AppErrorSeverity.WARNING, showBanner = false)
+            AppErrorReporter.report("WhisperNative.loadLibrary", e, AppErrorSeverity.WARNING, showBanner = true)
         }
     }
 

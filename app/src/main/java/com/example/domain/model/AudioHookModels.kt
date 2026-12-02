@@ -14,10 +14,11 @@ data class AudioSettings(
     val fadeInSec: Float = 0f, // 0f .. 1f
     val fadeOutSec: Float = 0f, // 0f .. 1f
     val videoFadeInBlack: Boolean = false, // 0.3s fade in from black (video + audio)
-    val videoFadeOutBlack: Boolean = false // 0.3s fade out to black (video + audio)
+    val videoFadeOutBlack: Boolean = false, // 0.3s fade out to black (video + audio)
+    val cleanAudio: Boolean = false // OFF by default; high-pass + adaptive background noise suppression
 ) {
     fun resolvedSummary(): String =
-        "$normalizeLoudness:$volumePct:$muted:$fadeInSec:$fadeOutSec:$videoFadeInBlack:$videoFadeOutBlack"
+        "$normalizeLoudness:$volumePct:$muted:$fadeInSec:$fadeOutSec:$videoFadeInBlack:$videoFadeOutBlack:$cleanAudio"
 }
 
 @Serializable
@@ -36,8 +37,52 @@ sealed class HookTitleDuration {
     data class FirstSeconds(val seconds: Int = 5) : HookTitleDuration()
 }
 
+@Serializable
+enum class HookPositionPreset(val label: String, val defaultY: Float) {
+    TOP("Top", 0.16f),
+    MIDDLE("Middle", 0.48f),
+    BOTTOM("Bottom", 0.78f),
+    CUSTOM("Custom", 0.16f)
+}
+
+@Serializable
+enum class HookEntranceAnimation(val label: String) {
+    NONE("None"),
+    FADE("Fade"),
+    POP("Pop"),
+    SLIDE("Slide")
+}
+
+@Serializable
+enum class GeminiAnalysisStatus {
+    IDLE,
+    ANALYZING,
+    MISSING_KEY,
+    READY,
+    ERROR
+}
+
+@Serializable
+data class SuggestedEmoji(
+    val wordIndex: Int,
+    val emoji: String
+)
+
+@Serializable
+data class GeminiClipAnalysis(
+    val status: GeminiAnalysisStatus = GeminiAnalysisStatus.IDLE,
+    val hooks: List<String> = emptyList(),
+    val highlightWordIndices: List<Int> = emptyList(),
+    val emojis: List<SuggestedEmoji> = emptyList(),
+    val errorMessage: String? = null,
+    val analyzedTranscriptHash: String? = null,
+    val hooksErrorMessage: String? = null,
+    val retryAfterEpochMs: Long? = null
+)
+
 /**
- * Top safe-zone (10%..25% frame height) hook title drawn in the shared overlay pass.
+ * Hook Title overlay drawn in the shared preview & export pass.
+ * Defaults preserve top safe-zone placement (10%..25%) when preset is TOP.
  */
 @Serializable
 data class HookTitle(
@@ -45,5 +90,20 @@ data class HookTitle(
     val style: HookTitleStyle = HookTitleStyle.WHITE_ON_BLACK_PILL,
     val enabled: Boolean = false,
     val durationMode: HookTitleDuration = HookTitleDuration.FirstSeconds(5),
-    val positionY: Float = 0.16f // Clamped to top safe zone 0.10f .. 0.25f
+    val positionY: Float = 0.16f,
+    val positionX: Float = 0.5f,
+    val positionPreset: HookPositionPreset = HookPositionPreset.TOP,
+    val fontId: String? = null,
+    val textColor: Long = 0xFFFFFFFFL,
+    val textGradientEndColor: Long? = null,
+    val highlightColor: Long = 0xFFFFD400L,
+    val sizeScale: Float = 1.0f,
+    val opacity: Float = 1.0f,
+    val boxEnabled: Boolean = true,
+    val boxColor: Long = 0xE60D0E11L,
+    val boxGradientEndColor: Long? = null,
+    val boxCornerRadiusDp: Float = 14f,
+    val durationSec: Float? = null, // 2f..6f custom duration override when non-null
+    val entranceAnimation: HookEntranceAnimation = HookEntranceAnimation.FADE,
+    val useCustomStyling: Boolean = false
 )

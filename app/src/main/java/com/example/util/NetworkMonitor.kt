@@ -52,7 +52,7 @@ class NetworkMonitor(context: Context) {
         try {
             connectivityManager?.registerDefaultNetworkCallback(networkCallback)
         } catch (t: Throwable) {
-            AppErrorReporter.report("NetworkMonitor.registerCallback", t, AppErrorSeverity.WARNING, showBanner = false)
+            AppErrorReporter.report("NetworkMonitor.registerCallback", t, AppErrorSeverity.WARNING, showBanner = true)
         }
     }
 
@@ -101,7 +101,7 @@ class NetworkMonitor(context: Context) {
                 else -> NetworkStatus.ONLINE_OTHER
             }
         } catch (t: Throwable) {
-            AppErrorReporter.report("NetworkMonitor.queryCurrentStatus", t, AppErrorSeverity.WARNING, showBanner = false)
+            AppErrorReporter.report("NetworkMonitor.queryCurrentStatus", t, AppErrorSeverity.WARNING, showBanner = true)
             NetworkStatus.OFFLINE
         }
     }

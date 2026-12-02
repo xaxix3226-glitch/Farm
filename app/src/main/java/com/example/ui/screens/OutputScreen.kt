@@ -261,6 +261,8 @@ fun OutputScreen(
         CaptionsStatusBanner(
             state = clipTranscriptionState,
             onRetry = { viewModel.retryCaptions() },
+            onOpenSettings = { viewModel.openSettings() },
+            onUseOnDevice = { viewModel.switchToOnDeviceTranscription() },
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 2.dp)
@@ -302,7 +304,8 @@ fun OutputScreen(
                 modifier = Modifier.fillMaxSize()
             )
 
-            if (activeClip != null && settings.captionSettings.enabled) {
+            val hasActiveHook = activeClip?.hookTitle?.enabled == true && activeClip.hookTitle.text.isNotBlank()
+            if (activeClip != null && (settings.captionSettings.enabled || hasActiveHook)) {
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     CaptionRenderer.drawCaptions(
                         context = context,
@@ -316,7 +319,8 @@ fun OutputScreen(
                         manualBreaks = activeClip.manualBreaks,
                         overrides = activeOverrides,
                         hookTitle = activeClip.hookTitle,
-                        backgroundLuminance = if (resolvedAutoContrast) sampledLuminance else null
+                        backgroundLuminance = if (resolvedAutoContrast) sampledLuminance else null,
+                        clipDurationMs = (activeClip.endMs - activeClip.startMs).coerceAtLeast(100L)
                     )
                 }
             }
@@ -1003,6 +1007,24 @@ fun OutputScreen(
 
                     if (detailsToShow != null) {
                         ExportDetailsSection(details = detailsToShow)
+                    }
+
+                    if (!currentJob.sourceFindClipsJobId.isNullOrBlank()) {
+                        OutlinedButton(
+                            onClick = { viewModel.backToFindClipsResultsFromWorkflow() },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("output_back_to_find_clips_button")
+                        ) {
+                            Text(
+                                text = "Back to Find Clips results",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Accent
+                            )
+                        }
                     }
                 }
             } else if (activeClip != null && hasTranscriptWords) {

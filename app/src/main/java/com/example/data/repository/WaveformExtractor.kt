@@ -128,10 +128,10 @@ object WaveformExtractor {
         } catch (ce: CancellationException) {
             throw ce
         } catch (oom: OutOfMemoryError) {
-            AppErrorReporter.report("WaveformExtractor", oom, "Out of memory extracting waveform", severity = AppErrorSeverity.WARNING, showBanner = false)
+            AppErrorReporter.report("WaveformExtractor", oom, "Out of memory extracting waveform", severity = AppErrorSeverity.WARNING, showBanner = true)
             WaveformUiState.Ready(List(safeBins) { 0f }, hasAudioTrack = false)
         } catch (e: Exception) {
-            AppErrorReporter.report("WaveformExtractor", e, "Failed extracting audio waveform: ${e.localizedMessage}", severity = AppErrorSeverity.WARNING, showBanner = false)
+            AppErrorReporter.report("WaveformExtractor", e, "Failed extracting audio waveform: ${e.localizedMessage}", severity = AppErrorSeverity.WARNING, showBanner = true)
             WaveformUiState.Ready(List(safeBins) { 0f }, hasAudioTrack = false)
         } finally {
             try {

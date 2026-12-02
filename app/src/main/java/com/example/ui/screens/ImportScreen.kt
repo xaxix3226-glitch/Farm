@@ -116,7 +116,7 @@ fun ImportScreen(
                     throwable = e,
                     userMessage = "Gallery picker returned session-only read access: ${e.localizedMessage}",
                     severity = AppErrorSeverity.WARNING,
-                    showBanner = false
+                    showBanner = true
                 )
             } catch (t: Throwable) {
                 AppErrorReporter.report(
@@ -124,7 +124,7 @@ fun ImportScreen(
                     throwable = t,
                     userMessage = "Could not persist gallery video permission: ${t.localizedMessage}",
                     severity = AppErrorSeverity.WARNING,
-                    showBanner = false
+                    showBanner = true
                 )
             }
             viewModel.pickStorageUri(uri)
@@ -146,7 +146,7 @@ fun ImportScreen(
                     throwable = e,
                     userMessage = "Document picker granted temporary read access: ${e.localizedMessage}",
                     severity = AppErrorSeverity.WARNING,
-                    showBanner = false
+                    showBanner = true
                 )
             } catch (t: Throwable) {
                 AppErrorReporter.report(
@@ -154,7 +154,7 @@ fun ImportScreen(
                     throwable = t,
                     userMessage = "Could not persist document video permission: ${t.localizedMessage}",
                     severity = AppErrorSeverity.WARNING,
-                    showBanner = false
+                    showBanner = true
                 )
             }
             viewModel.pickStorageUri(uri)
@@ -174,7 +174,7 @@ fun ImportScreen(
                     throwable = e,
                     userMessage = "Photo Picker unavailable, falling back to file browser: ${e.localizedMessage}",
                     severity = AppErrorSeverity.WARNING,
-                    showBanner = false
+                    showBanner = true
                 )
                 documentVideoLauncher.launch(arrayOf("video/*"))
             }

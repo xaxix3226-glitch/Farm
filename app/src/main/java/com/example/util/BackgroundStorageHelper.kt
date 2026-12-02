@@ -95,7 +95,7 @@ object BackgroundStorageHelper {
                 try {
                     context.contentResolver.openInputStream(uri)?.use { true } ?: false
                 } catch (e: Exception) {
-                    AppErrorReporter.report("BackgroundStorageHelper.resolveBackground", e, AppErrorSeverity.WARNING, showBanner = false)
+                    AppErrorReporter.report("BackgroundStorageHelper.resolveBackground", e, AppErrorSeverity.WARNING, showBanner = true)
                     false
                 }
             }

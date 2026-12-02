@@ -3,6 +3,7 @@ package com.example.util
 import android.content.Context
 import android.graphics.Typeface
 import android.net.Uri
+import android.os.Build
 import android.util.Log
 import androidx.core.content.res.ResourcesCompat
 import com.example.R
@@ -50,13 +51,19 @@ object FontRef {
     const val POPPINS_BOLD = "poppins_bold"
     const val INTER_SEMIBOLD = "inter_semibold"
     const val INTER_BOLD = "inter_bold"
+    const val INTER_EXTRABOLD = "inter_extrabold"
     const val INTER_MEDIUM = "inter_medium"
+    const val DM_SANS_MEDIUM = "dm_sans_medium"
+    const val DM_SANS_BOLD = "dm_sans_bold"
+    const val JETBRAINS_MONO = "jetbrains_mono"
+    const val JETBRAINS_MONO_BOLD = "jetbrains_mono_bold"
     const val PLAYFAIR_DISPLAY_BOLD = "playfair_display_bold"
     const val PLAYFAIR_DISPLAY_BOLD_ITALIC = "playfair_display_bold_italic"
     const val ARCHIVO_BLACK_REGULAR = "archivo_black_regular"
     const val PERMANENT_MARKER_REGULAR = "permanent_marker_regular"
     const val BANGERS_REGULAR = "bangers_regular"
     const val BEBAS_NEUE_REGULAR = "bebas_neue_regular"
+    const val ANTON_REGULAR = "anton_regular"
     const val BRICOLAGE_GROTESQUE = "bricolage_grotesque"
 }
 
@@ -136,50 +143,25 @@ object FontRepository {
     private val _fontsUpdateFlow = MutableStateFlow(System.currentTimeMillis())
     val fontsUpdateFlow: StateFlow<Long> = _fontsUpdateFlow.asStateFlow()
 
-    val OPTIONAL_WEIGHT_SPECS: List<OptionalWeightSpec> = listOf(
-        OptionalWeightSpec(
-            fontId = FontRef.MONTSERRAT_BLACK,
-            displayName = "Montserrat Black",
-            category = FontCategory.CLEAN,
-            templateIds = listOf("single_word_bold"),
-            fallbackFontId = FontRef.MONTSERRAT_EXTRABOLD,
-            declaredWeight = 900
-        ),
-        OptionalWeightSpec(
-            fontId = FontRef.POPPINS_SEMIBOLD,
-            displayName = "Poppins SemiBold",
-            category = FontCategory.CLEAN,
-            templateIds = listOf("pill"),
-            fallbackFontId = FontRef.POPPINS_BOLD,
-            declaredWeight = 600
-        ),
-        OptionalWeightSpec(
-            fontId = FontRef.POPPINS_EXTRABOLD,
-            displayName = "Poppins ExtraBold",
-            category = FontCategory.CLEAN,
-            templateIds = listOf("yellow_keyword"),
-            fallbackFontId = FontRef.POPPINS_BOLD,
-            declaredWeight = 800
-        ),
-        OptionalWeightSpec(
-            fontId = FontRef.INTER_SEMIBOLD,
-            displayName = "Inter SemiBold",
-            category = FontCategory.CLEAN,
-            templateIds = listOf("single_word_calm"),
-            fallbackFontId = FontRef.INTER_BOLD,
-            declaredWeight = 600
-        )
-    )
+    val OPTIONAL_WEIGHT_SPECS: List<OptionalWeightSpec> = emptyList()
 
     // Built-in Bundled Fonts (OFL)
     val BUNDLED_FONTS: List<FontItem> = listOf(
         // Clean
         FontItem("bricolage_grotesque", "Bricolage Grotesque", FontSource.BUNDLED, FontCategory.CLEAN, "bricolage_grotesque"),
         FontItem("montserrat_extrabold", "Montserrat ExtraBold", FontSource.BUNDLED, FontCategory.CLEAN, "montserrat_extrabold"),
+        FontItem("montserrat_black", "Montserrat Black", FontSource.BUNDLED, FontCategory.CLEAN, "montserrat_black"),
+        FontItem("poppins_semibold", "Poppins SemiBold", FontSource.BUNDLED, FontCategory.CLEAN, "poppins_semibold"),
         FontItem("poppins_bold", "Poppins Bold", FontSource.BUNDLED, FontCategory.CLEAN, "poppins_bold"),
-        FontItem("inter_bold", "Inter Bold", FontSource.BUNDLED, FontCategory.CLEAN, "inter_bold"),
+        FontItem("poppins_extrabold", "Poppins ExtraBold", FontSource.BUNDLED, FontCategory.CLEAN, "poppins_extrabold"),
         FontItem("inter_medium", "Inter Medium", FontSource.BUNDLED, FontCategory.CLEAN, "inter_medium"),
+        FontItem("inter_semibold", "Inter SemiBold", FontSource.BUNDLED, FontCategory.CLEAN, "inter_semibold"),
+        FontItem("inter_bold", "Inter Bold", FontSource.BUNDLED, FontCategory.CLEAN, "inter_bold"),
+        FontItem("inter_extrabold", "Inter ExtraBold", FontSource.BUNDLED, FontCategory.CLEAN, "inter_extrabold"),
+        FontItem("dm_sans_medium", "DM Sans Medium", FontSource.BUNDLED, FontCategory.CLEAN, "dm_sans_medium"),
         FontItem("dm_sans_bold", "DM Sans Bold", FontSource.BUNDLED, FontCategory.CLEAN, "dm_sans_bold"),
+        FontItem("jetbrains_mono", "JetBrains Mono", FontSource.BUNDLED, FontCategory.CLEAN, "jetbrains_mono"),
+        FontItem("jetbrains_mono_bold", "JetBrains Mono Bold", FontSource.BUNDLED, FontCategory.CLEAN, "jetbrains_mono_bold"),
         FontItem("open_sans_bold", "Open Sans Bold", FontSource.BUNDLED, FontCategory.CLEAN, "open_sans_bold"),
         FontItem("roboto_bold", "Roboto Bold", FontSource.BUNDLED, FontCategory.CLEAN, "roboto_bold"),
         FontItem("figtree_extrabold", "Figtree ExtraBold", FontSource.BUNDLED, FontCategory.CLEAN, "figtree_extrabold"),
@@ -231,16 +213,19 @@ object FontRepository {
 
     /**
      * Resolves the font ID a template should use:
-     * If a weight-specific file (e.g. montserrat_black) exists in res/font, returns it;
-     * otherwise keeps the nearest existing weight and visibly reports the missing weight.
+     * If a required font is missing, reports a visible ERROR banner.
+     * Missing optional weight files are logged only (never shown as a warning banner).
      */
     fun resolveTemplateFontId(
         context: Context,
         template: CaptionTemplate,
         reportMissing: Boolean = true
     ): String {
-        val spec = OPTIONAL_WEIGHT_SPECS.find { template.id in it.templateIds }
-        if (spec != null) {
+        val preferredId = BuiltInTemplates.preferredWeightRef(template)
+        val spec = OPTIONAL_WEIGHT_SPECS.find {
+            it.fontId.equals(preferredId, ignoreCase = true) || template.id in it.templateIds
+        }
+        if (spec != null && spec.fontId.equals(preferredId, ignoreCase = true)) {
             val preferredResId = getFontResourceId(context, spec.fontId)
             if (preferredResId != 0 && loadTypefaceUncached(context, spec.fontId) != null) {
                 registeredOptionalIds.add(spec.fontId)
@@ -248,25 +233,31 @@ object FontRepository {
             }
             val fallbackId = spec.fallbackFontId.takeIf { isFontAvailable(context, it) } ?: template.fontRef
             if (reportMissing) {
-                reportMissingFontOnce(
+                logOptionalWeightMissingOnce(
                     key = "tpl:${template.id}:${spec.fontId}->$fallbackId",
                     message = "${spec.fontId} missing; using $fallbackId"
                 )
             }
             return fallbackId
         }
-        if (!isFontAvailable(context, template.fontRef)) {
+        if (!isFontAvailable(context, preferredId)) {
             if (reportMissing) {
-                reportMissingFontOnce(
-                    key = "tpl:${template.id}:${template.fontRef}->system_default",
-                    message = "${template.fontRef} missing; using system default bold"
+                reportMissingRequiredFontOnce(
+                    key = "tpl:${template.id}:$preferredId->system_default",
+                    message = "Required font $preferredId missing for ${template.name}; using system default bold"
                 )
             }
         }
-        return template.fontRef
+        return preferredId
     }
 
-    private fun reportMissingFontOnce(key: String, message: String) {
+    private fun logOptionalWeightMissingOnce(key: String, message: String) {
+        if (reportedMissingKeys.add(key)) {
+            Log.w(TAG, message)
+        }
+    }
+
+    private fun reportMissingRequiredFontOnce(key: String, message: String) {
         if (reportedMissingKeys.add(key)) {
             val current = _activeFontWarnings.value
             if (message !in current) {
@@ -275,7 +266,7 @@ object FontRepository {
             AppErrorReporter.report(
                 source = TAG,
                 userMessage = message,
-                severity = AppErrorSeverity.WARNING,
+                severity = AppErrorSeverity.ERROR,
                 showBanner = true
             )
         }
@@ -300,7 +291,7 @@ object FontRepository {
             } catch (t: Throwable) {
                 val msg = "Bundled emoji font failed to load ($EMOJI_FONT_ASSET_PATH): ${t.localizedMessage ?: t.javaClass.simpleName}"
                 emojiLoadError = msg
-                reportMissingFontOnce("emoji:$EMOJI_FONT_ASSET_PATH", msg)
+                reportMissingRequiredFontOnce("emoji:$EMOJI_FONT_ASSET_PATH", msg)
                 null
             }
         }
@@ -316,7 +307,7 @@ object FontRepository {
 
     /**
      * Resolves a font ID to a Typeface.
-     * Reports missing fonts/weights visibly; never falls back silently.
+     * Reports missing required fonts visibly as errors; logs missing optional weights only.
      */
     fun resolve(context: Context, fontId: String?): Typeface {
         if (fontId.isNullOrBlank()) {
@@ -330,19 +321,45 @@ object FontRepository {
             } else {
                 val spec = OPTIONAL_WEIGHT_SPECS.find { it.fontId.equals(fontId, ignoreCase = true) }
                 if (spec != null) {
-                    reportMissingFontOnce(
+                    logOptionalWeightMissingOnce(
                         key = "resolve:${spec.fontId}->${spec.fallbackFontId}",
                         message = "${spec.fontId} missing; using ${spec.fallbackFontId}"
                     )
                     loadTypefaceUncached(context, spec.fallbackFontId) ?: Typeface.DEFAULT_BOLD
                 } else {
-                    reportMissingFontOnce(
+                    reportMissingRequiredFontOnce(
                         key = "resolve:$fontId->default",
-                        message = "$fontId missing; using system default bold"
+                        message = "Required font $fontId missing; using system default bold"
                     )
                     Typeface.DEFAULT_BOLD
                 }
             }
+        }
+    }
+
+    /**
+     * Resolves a font with an explicit weight (400..900) and italic flag using Android P+ weight API.
+     */
+    fun resolveWithWeight(
+        context: Context,
+        fontId: String?,
+        requestedWeight: Int?,
+        isItalic: Boolean = false
+    ): Typeface {
+        val base = resolve(context, fontId)
+        val weight = requestedWeight?.coerceIn(100, 900)
+        if (weight == null && !isItalic) return base
+        val targetWeight = weight ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) base.weight else 700
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            Typeface.create(base, targetWeight, isItalic)
+        } else {
+            val style = when {
+                isItalic && targetWeight >= 700 -> Typeface.BOLD_ITALIC
+                targetWeight >= 700 -> Typeface.BOLD
+                isItalic -> Typeface.ITALIC
+                else -> Typeface.NORMAL
+            }
+            Typeface.create(base, style)
         }
     }
 
@@ -357,7 +374,7 @@ object FontRepository {
                     if (tf != null) return tf
                 } catch (e: Exception) {
                     Log.w(TAG, "Failed to load imported font $fontId: ${e.message}")
-                    AppErrorReporter.report("FontRepository.loadImportedFont", e, AppErrorSeverity.WARNING, showBanner = true)
+                    AppErrorReporter.report("FontRepository.loadImportedFont", e, AppErrorSeverity.ERROR, showBanner = true)
                 }
             }
         }
@@ -372,25 +389,42 @@ object FontRepository {
         if (resId != 0) {
             try {
                 val tf = ResourcesCompat.getFont(context, resId)
-                if (tf != null) return tf
+                if (tf != null) return applyDeclaredFontWeight(tf, targetResName)
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to load font resource $resId for $fontId: ${e.message}")
-                AppErrorReporter.report("FontRepository.loadBundledFont", e, "Failed to load font $fontId: ${e.localizedMessage}", AppErrorSeverity.WARNING, showBanner = true)
+                AppErrorReporter.report("FontRepository.loadBundledFont", e, "Failed to load font $fontId: ${e.localizedMessage}", AppErrorSeverity.ERROR, showBanner = true)
             }
         }
 
         return null
     }
 
+    private fun applyDeclaredFontWeight(typeface: Typeface, resName: String): Typeface {
+        val (declaredWeight, _, isItalic) = inferDeclaredWeight(resName)
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            Typeface.create(typeface, declaredWeight, isItalic)
+        } else {
+            val style = when {
+                isItalic && declaredWeight >= 700 -> Typeface.BOLD_ITALIC
+                declaredWeight >= 700 -> Typeface.BOLD
+                isItalic -> Typeface.ITALIC
+                else -> Typeface.NORMAL
+            }
+            if (style == typeface.style) typeface else Typeface.create(typeface, style)
+        }
+    }
+
     private fun getFontResourceId(context: Context, resName: String): Int {
         val cleanName = resName.lowercase(Locale.US).replace('-', '_')
 
-        // Direct compile-time mapping for known bundled fonts
+        // Direct compile-time mapping for known bundled fonts & synthesized weight variants
         when (cleanName) {
-            "montserrat_extrabold", "montserrat" -> return R.font.montserrat_extrabold
-            "poppins_bold", "poppins" -> return R.font.poppins_bold
-            "inter_bold", "inter" -> return R.font.inter_bold
-            "dm_sans_bold", "dm_sans" -> return R.font.dm_sans_bold
+            "montserrat_extrabold", "montserrat_black", "montserrat" -> return R.font.montserrat_extrabold
+            "poppins_bold", "poppins_semibold", "poppins_extrabold", "poppins" -> return R.font.poppins_bold
+            "inter_bold", "inter_semibold", "inter_extrabold", "inter" -> return R.font.inter_bold
+            "inter_medium" -> return R.font.inter_medium
+            "dm_sans_bold", "dm_sans_medium", "dm_sans" -> return R.font.dm_sans_bold
+            "jetbrains_mono", "jetbrains_mono_bold" -> return R.font.jetbrains_mono
             "bebas_neue_regular", "bebas_neue" -> return R.font.bebas_neue_regular
             "anton_regular", "anton" -> return R.font.anton_regular
             "oswald_bold", "oswald" -> return R.font.oswald_bold
@@ -408,7 +442,6 @@ object FontRepository {
             "raleway_extrabold", "raleway" -> return R.font.raleway_extrabold
             "playfair_display_bold", "playfair_display" -> return R.font.playfair_display_bold
             "playfair_display_bold_italic" -> return R.font.playfair_display_bold_italic
-            "inter_medium" -> return R.font.inter_medium
             "bricolage_grotesque", "bricolage_grotesque_bold" -> return R.font.bricolage_grotesque
             "nunito_extrabold", "nunito" -> return R.font.nunito_extrabold
             "permanent_marker_regular", "permanent_marker" -> return R.font.permanent_marker_regular
@@ -419,7 +452,7 @@ object FontRepository {
             val id = context.resources.getIdentifier(cleanName, "font", context.packageName)
             if (id != 0) return id
         } catch (e: Exception) {
-            AppErrorReporter.report("FontRepository.getFontResourceId", e, AppErrorSeverity.WARNING, showBanner = false)
+            AppErrorReporter.report("FontRepository.getFontResourceId", e, AppErrorSeverity.WARNING, showBanner = true)
         }
 
         return 0
@@ -453,7 +486,8 @@ object FontRepository {
             val resName = field.name
             val resId = try {
                 field.getInt(null)
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                AppErrorReporter.report("FontCheck.readFieldId", t, "Failed reading resource ID for $resName", AppErrorSeverity.ERROR, showBanner = true)
                 0
             }
             if (resId == 0) continue
@@ -469,6 +503,7 @@ object FontRepository {
                 }
             } catch (t: Throwable) {
                 readError = t.localizedMessage ?: t.javaClass.simpleName
+                AppErrorReporter.report("FontCheck.openRawFont", t, "Failed reading $resName.ttf: $readError", AppErrorSeverity.ERROR, showBanner = true)
             }
 
             var loadedOk = false
@@ -483,6 +518,7 @@ object FontRepository {
                     }
                 } catch (t: Throwable) {
                     loadError = t.localizedMessage ?: t.javaClass.simpleName
+                    AppErrorReporter.report("FontCheck.loadTypeface", t, "Failed loading $resName.ttf: $loadError", AppErrorSeverity.ERROR, showBanner = true)
                 }
             }
 
@@ -519,36 +555,25 @@ object FontRepository {
             item.copy(identicalTo = dupes)
         }
 
-        // Check template weight requirements
-        val templateWarnings = mutableListOf<TemplateFontWarning>()
-        val seenWarningKeys = mutableSetOf<String>()
-
+        // Log missing optional weights only (no visible warning banner)
         for (spec in OPTIONAL_WEIGHT_SPECS) {
             val existsAndLoads = getFontResourceId(context, spec.fontId) != 0 &&
                 loadTypefaceUncached(context, spec.fontId) != null
             if (!existsAndLoads) {
-                for (tplId in spec.templateIds) {
-                    val tpl = BuiltInTemplates.getById(tplId)
-                    val msg = "${spec.fontId} missing; using ${spec.fallbackFontId}"
-                    val key = "${tpl.id}:${spec.fontId}"
-                    if (seenWarningKeys.add(key)) {
-                        templateWarnings.add(
-                            TemplateFontWarning(
-                                templateId = tpl.id,
-                                templateName = tpl.name,
-                                requestedFontId = spec.fontId,
-                                fallbackFontId = spec.fallbackFontId,
-                                message = msg
-                            )
-                        )
-                    }
-                }
+                logOptionalWeightMissingOnce(
+                    key = "selfcheck:${spec.fontId}",
+                    message = "${spec.fontId} missing; using ${spec.fallbackFontId}"
+                )
             }
         }
 
-        for (tpl in BuiltInTemplates.TEMPLATES) {
+        // Check ALL built-in template required fonts
+        val templateWarnings = mutableListOf<TemplateFontWarning>()
+        val seenWarningKeys = mutableSetOf<String>()
+
+        for (tpl in BuiltInTemplates.ALL_TEMPLATES) {
             if (!isFontAvailable(context, tpl.fontRef)) {
-                val msg = "${tpl.fontRef} missing; using system default bold"
+                val msg = "Required font ${tpl.fontRef} missing for ${tpl.name}; using system default bold"
                 val key = "${tpl.id}:${tpl.fontRef}"
                 if (seenWarningKeys.add(key)) {
                     templateWarnings.add(
@@ -570,7 +595,7 @@ object FontRepository {
                 AppErrorReporter.report(
                     source = "FontCheck",
                     userMessage = distinctMessages.joinToString("; "),
-                    severity = AppErrorSeverity.WARNING,
+                    severity = AppErrorSeverity.ERROR,
                     showBanner = true
                 )
             }
@@ -588,12 +613,11 @@ object FontRepository {
                 val summary = dupGroups.joinToString("; ") { grp ->
                     grp.joinToString(" == ") { it.fileName }
                 }
-                AppErrorReporter.report(
-                    source = "FontCheck",
-                    userMessage = "Identical checksum fonts in res/font (${dupGroups.size} group(s)): $summary",
-                    severity = AppErrorSeverity.WARNING,
-                    showBanner = templateWarnings.isEmpty() && failed.isEmpty()
-                )
+                Log.w(TAG, "Identical checksum fonts in res/font (${dupGroups.size} group(s)): $summary")
+            }
+            if (templateWarnings.isEmpty() && failed.isEmpty()) {
+                AppErrorReporter.resolve("FontCheck")
+                AppErrorReporter.resolve(TAG)
             }
         }
 
@@ -603,7 +627,7 @@ object FontRepository {
             AppErrorReporter.report(
                 source = "FontCheck",
                 userMessage = emojiErr,
-                severity = AppErrorSeverity.WARNING,
+                severity = AppErrorSeverity.ERROR,
                 showBanner = true
             )
         }
@@ -617,7 +641,7 @@ object FontRepository {
         )
     }
 
-    private fun inferDeclaredWeight(resName: String): Triple<Int, String, Boolean> {
+    internal fun inferDeclaredWeight(resName: String): Triple<Int, String, Boolean> {
         val lower = resName.lowercase(Locale.US)
         val isItalic = lower.contains("_italic") || lower.endsWith("italic")
         val (weight, label) = when {
@@ -786,7 +810,7 @@ object FontRepository {
             list
         } catch (e: Exception) {
             Log.e(TAG, "Error reading imported fonts: ${e.message}")
-            AppErrorReporter.report("FontRepository.getImportedFonts", e, AppErrorSeverity.WARNING, showBanner = false)
+            AppErrorReporter.report("FontRepository.getImportedFonts", e, AppErrorSeverity.WARNING, showBanner = true)
             emptyList()
         }
     }
@@ -837,7 +861,7 @@ object FontRepository {
             val testTypeface = try {
                 Typeface.createFromFile(tempFile)
             } catch (e: Exception) {
-                AppErrorReporter.report("FontRepository.validateImportedFont", e, AppErrorSeverity.WARNING, showBanner = false)
+                AppErrorReporter.report("FontRepository.validateImportedFont", e, AppErrorSeverity.WARNING, showBanner = true)
                 tempFile.delete()
                 return Result.failure(Exception("Invalid font format: ${e.message}"))
             }
@@ -871,10 +895,12 @@ object FontRepository {
             saveImportedFonts(context, currentList)
 
             typefaceCache[id] = testTypeface
+            AppErrorReporter.resolve("FontRepository.importFont")
+            AppErrorReporter.resolve("FontRepository.validateImportedFont")
             Result.success(fontItem)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to import font: ${e.message}", e)
-            AppErrorReporter.report("FontRepository.importFont", e, AppErrorSeverity.WARNING, showBanner = false)
+            AppErrorReporter.report("FontRepository.importFont", e, AppErrorSeverity.WARNING, showBanner = true)
             Result.failure(e)
         }
     }
@@ -900,7 +926,7 @@ object FontRepository {
             }
         } catch (e: Exception) {
             Log.e(TAG, "Error deleting imported font $fontId: ${e.message}")
-            AppErrorReporter.report("FontRepository.deleteImportedFont", e, AppErrorSeverity.WARNING, showBanner = false)
+            AppErrorReporter.report("FontRepository.deleteImportedFont", e, AppErrorSeverity.WARNING, showBanner = true)
             false
         }
     }

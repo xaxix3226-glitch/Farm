@@ -24,7 +24,16 @@ object BatteryOptimizationHelper {
         isIgnoringOverrideForTest?.let { return it }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
         val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
-        return runCatching { pm.isIgnoringBatteryOptimizations(context.packageName) }.getOrDefault(true)
+        return runCatching { pm.isIgnoringBatteryOptimizations(context.packageName) }
+            .onFailure { t ->
+                com.example.util.AppErrorReporter.report(
+                    source = "BatteryOptimizationHelper",
+                    throwable = t,
+                    severity = com.example.util.AppErrorSeverity.WARNING,
+                    showBanner = true
+                )
+            }
+            .getOrDefault(true)
     }
 
     fun shouldShowOneTimePrompt(context: Context): Boolean {

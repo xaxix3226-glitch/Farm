@@ -33,7 +33,7 @@ object DevicePerformance {
             val totalRam = memInfo.totalMem
             totalRam in 1L until LOW_RAM_THRESHOLD_BYTES
         } catch (t: Throwable) {
-            AppErrorReporter.report("DevicePerformance.isWeakDevice", t, AppErrorSeverity.WARNING, showBanner = false)
+            AppErrorReporter.report("DevicePerformance.isWeakDevice", t, AppErrorSeverity.WARNING, showBanner = true)
             false
         }
     }
@@ -77,7 +77,7 @@ object DevicePerformance {
             }
             (hardwarePreferred ?: matching.firstOrNull())?.name
         } catch (t: Throwable) {
-            AppErrorReporter.report("DevicePerformance.resolveVideoEncoderName", t, AppErrorSeverity.WARNING, showBanner = false)
+            AppErrorReporter.report("DevicePerformance.resolveVideoEncoderName", t, AppErrorSeverity.WARNING, showBanner = true)
             null
         }
     }
@@ -98,7 +98,7 @@ object DevicePerformance {
                 }
             }
         } catch (t: Throwable) {
-            AppErrorReporter.report("DevicePerformance.isHardwareHevcEncoderAvailable", t, AppErrorSeverity.WARNING, showBanner = false)
+            AppErrorReporter.report("DevicePerformance.isHardwareHevcEncoderAvailable", t, AppErrorSeverity.WARNING, showBanner = true)
             false
         }
     }
@@ -118,7 +118,7 @@ object DevicePerformance {
                 }
             }
         } catch (t: Throwable) {
-            AppErrorReporter.report("DevicePerformance.isH264HighProfileSupported", t, AppErrorSeverity.WARNING, showBanner = false)
+            AppErrorReporter.report("DevicePerformance.isH264HighProfileSupported", t, AppErrorSeverity.WARNING, showBanner = true)
             false
         }
     }

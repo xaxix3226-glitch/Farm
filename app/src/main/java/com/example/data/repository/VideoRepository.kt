@@ -371,7 +371,7 @@ class VideoRepository(private val context: Context) {
                 size
             }
         } catch (e: Exception) {
-            AppErrorReporter.report("VideoRepository", e, "Failed to query size for $uriString", showBanner = false)
+            AppErrorReporter.report("VideoRepository", e, "Failed to query size for $uriString", showBanner = true)
             0L
         }
     }
@@ -447,7 +447,7 @@ class VideoRepository(private val context: Context) {
                 throwable = e,
                 userMessage = "Could not probe video metadata: ${e.localizedMessage ?: "retriever error"}",
                 severity = AppErrorSeverity.WARNING,
-                showBanner = false
+                showBanner = true
             )
         } finally {
             try {
@@ -489,7 +489,7 @@ class VideoRepository(private val context: Context) {
                                         throwable = fltEx,
                                         userMessage = "Failed reading container frame rate",
                                         severity = AppErrorSeverity.WARNING,
-                                        showBanner = false
+                                        showBanner = true
                                     )
                                     0f
                                 }
@@ -522,7 +522,7 @@ class VideoRepository(private val context: Context) {
                     throwable = e,
                     userMessage = "Failed probing container format: ${e.localizedMessage}",
                     severity = AppErrorSeverity.WARNING,
-                    showBanner = false
+                    showBanner = true
                 )
             } finally {
                 try {
@@ -627,7 +627,7 @@ class VideoRepository(private val context: Context) {
                 source = "VideoRepository",
                 throwable = e,
                 userMessage = "Video URI is not readable: ${e.localizedMessage ?: uriString}",
-                showBanner = false
+                showBanner = true
             )
             false
         }

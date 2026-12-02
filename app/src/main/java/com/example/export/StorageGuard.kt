@@ -7,6 +7,8 @@ import android.os.StatFs
 import com.example.domain.layout.SharpnessMeter
 import com.example.domain.model.Clip
 import com.example.domain.model.Job
+import com.example.util.AppErrorReporter
+import com.example.util.AppErrorSeverity
 import java.io.File
 import kotlin.math.ceil
 import kotlin.math.roundToLong
@@ -147,6 +149,13 @@ object StorageGuard {
             }
         } catch (t: Throwable) {
             val detail = t.localizedMessage ?: t.javaClass.simpleName
+            AppErrorReporter.report(
+                source = "StorageGuard.checkSourceReadable",
+                throwable = t,
+                userMessage = "Source video is unreachable ($detail).",
+                severity = AppErrorSeverity.WARNING,
+                showBanner = true
+            )
             SourceCheckResult(
                 isReadable = false,
                 errorMessage = "Source video is unreachable ($detail). It may have been moved, deleted, or lost permission."

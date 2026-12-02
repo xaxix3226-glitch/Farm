@@ -147,7 +147,7 @@ class ClipExportService : Service() {
                 _exportState.value = ExportState.Error("Cannot start foreground export: ${e.message ?: "restricted"}")
                 return
             }
-            AppErrorReporter.report("ClipExportService.startForeground", e, AppErrorSeverity.WARNING, showBanner = false)
+            AppErrorReporter.report("ClipExportService.startForeground", e, AppErrorSeverity.WARNING, showBanner = true)
         }
 
         exportJob = serviceScope.launch {
@@ -256,7 +256,7 @@ class ClipExportService : Service() {
                             val snapshotJson = try {
                                 json.encodeToString(preparedClip)
                             } catch (e: Exception) {
-                                AppErrorReporter.report("ClipExportService.snapshotJson", e, AppErrorSeverity.WARNING, showBanner = false)
+                                AppErrorReporter.report("ClipExportService.snapshotJson", e, AppErrorSeverity.WARNING, showBanner = true)
                                 null
                             }
                             val doneClip = com.example.domain.job.JobDependencyMap.stampAllCompletedHashes(
@@ -302,6 +302,12 @@ class ClipExportService : Service() {
                     if (isActive) {
                         _exportState.value = ExportState.Completed(results)
                         updateNotification("Export completed! ${results.count { it.isSuccess }} clips ready.", 100)
+                        if (results.all { it.isSuccess }) {
+                            AppErrorReporter.resolve("ClipExportService")
+                            AppErrorReporter.resolve("ClipRenderEngine")
+                            AppErrorReporter.resolve("LayoutGlEffect")
+                            AppErrorReporter.resolve("CaptionBitmapOverlay")
+                        }
                     }
                 } finally {
                     stopForeground(STOP_FOREGROUND_DETACH)
@@ -323,7 +329,7 @@ class ClipExportService : Service() {
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Throwable) {
-            AppErrorReporter.report("ClipExportService.updateSingleClip.foreground", e, AppErrorSeverity.WARNING, showBanner = false)
+            AppErrorReporter.report("ClipExportService.updateSingleClip.foreground", e, AppErrorSeverity.WARNING, showBanner = true)
         }
 
         exportJob = serviceScope.launch {
@@ -334,7 +340,7 @@ class ClipExportService : Service() {
                     val parsed = try {
                         Uri.parse(out.uriString)
                     } catch (e: Exception) {
-                        AppErrorReporter.report("ClipExportService.parseOutputUri", e, AppErrorSeverity.WARNING, showBanner = false)
+                        AppErrorReporter.report("ClipExportService.parseOutputUri", e, AppErrorSeverity.WARNING, showBanner = true)
                         null
                     }
                     out.label to parsed
@@ -373,7 +379,7 @@ class ClipExportService : Service() {
                     val snapshotJson = try {
                         json.encodeToString(clip)
                     } catch (e: Exception) {
-                        AppErrorReporter.report("ClipExportService.updateSingleClip.snapshotJson", e, AppErrorSeverity.WARNING, showBanner = false)
+                        AppErrorReporter.report("ClipExportService.updateSingleClip.snapshotJson", e, AppErrorSeverity.WARNING, showBanner = true)
                         null
                     }
                     val updatedClip = clip.copy(
@@ -397,6 +403,10 @@ class ClipExportService : Service() {
                         )
                     )
                     updateNotification("${clip.title} updated successfully!", 100)
+                    AppErrorReporter.resolve("ClipExportService")
+                    AppErrorReporter.resolve("ClipRenderEngine")
+                    AppErrorReporter.resolve("LayoutGlEffect")
+                    AppErrorReporter.resolve("CaptionBitmapOverlay")
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (e: Throwable) {

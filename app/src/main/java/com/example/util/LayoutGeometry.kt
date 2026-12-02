@@ -86,9 +86,11 @@ fun normalizeQuarterRotation(rotationDeg: Int): Int {
  * [srcW] x [srcH]:
  * - [scale] == 1.0f means fitted cleanly at native (post-rotation) aspect ratio inside the frame.
  * - [scale] can pinch up to [coverScale] (where the video fully covers the frame).
- * - When zoomed larger than the frame on an axis, [clampedCenterNormX]/[clampedCenterNormY] clamps
- *   so no empty space is exposed on that axis.
- * - When smaller than the frame on an axis, it moves freely inside [0..dstW] or [0..dstH].
+ * - When larger than the frame on an axis, pan is interpreted as position along the overflow:
+ *   0 = video top/left edge aligned with frame top/left; 1 = video bottom/right edge aligned with
+ *   frame bottom/right (`centre = maxC + (minC - maxC) * pan`).
+ * - When smaller than or equal to the frame on an axis, it moves freely with centre = pan * dstSize.
+ * - [clampedCenterNormX]/[clampedCenterNormY] is returned in the exact same pan space per axis.
  */
 fun computeCanvasPlacement(
     window: VideoWindow,
@@ -125,13 +127,37 @@ fun computeCanvasPlacement(
     val vidW = fitW * clampedScale
     val vidH = fitH * clampedScale
 
-    val minCx = minOf(vidW * 0.5f, safeDstW - vidW * 0.5f)
-    val maxCx = maxOf(vidW * 0.5f, safeDstW - vidW * 0.5f)
-    val cx = (window.panX.coerceIn(0f, 1f) * safeDstW).coerceIn(minCx, maxCx)
+    val rawPanX = window.panX.coerceIn(0f, 1f)
+    val overflowW = vidW - safeDstW
+    val cx: Float
+    val clampedNormX: Float
+    if (overflowW > 0.01f) {
+        val minCx = safeDstW - vidW * 0.5f
+        val maxCx = vidW * 0.5f
+        cx = maxCx + (minCx - maxCx) * rawPanX
+        clampedNormX = ((maxCx - cx) / (maxCx - minCx)).coerceIn(0f, 1f)
+    } else {
+        val minCx = vidW * 0.5f
+        val maxCx = safeDstW - vidW * 0.5f
+        cx = (rawPanX * safeDstW).coerceIn(minCx, maxCx)
+        clampedNormX = (cx / safeDstW).coerceIn(0f, 1f)
+    }
 
-    val minCy = minOf(vidH * 0.5f, safeDstH - vidH * 0.5f)
-    val maxCy = maxOf(vidH * 0.5f, safeDstH - vidH * 0.5f)
-    val cy = (window.panY.coerceIn(0f, 1f) * safeDstH).coerceIn(minCy, maxCy)
+    val rawPanY = window.panY.coerceIn(0f, 1f)
+    val overflowH = vidH - safeDstH
+    val cy: Float
+    val clampedNormY: Float
+    if (overflowH > 0.01f) {
+        val minCy = safeDstH - vidH * 0.5f
+        val maxCy = vidH * 0.5f
+        cy = maxCy + (minCy - maxCy) * rawPanY
+        clampedNormY = ((maxCy - cy) / (maxCy - minCy)).coerceIn(0f, 1f)
+    } else {
+        val minCy = vidH * 0.5f
+        val maxCy = safeDstH - vidH * 0.5f
+        cy = (rawPanY * safeDstH).coerceIn(minCy, maxCy)
+        clampedNormY = (cy / safeDstH).coerceIn(0f, 1f)
+    }
 
     val cornerRadiusDp = window.cornerRadiusDp.coerceIn(0f, 40f)
     val cornerRadiusPx = cornerRadiusDp * (minOf(safeDstW, safeDstH) / 360f)
@@ -147,8 +173,8 @@ fun computeCanvasPlacement(
         fitHeight = fitH,
         coverScale = coverScale,
         clampedScale = clampedScale,
-        clampedCenterNormX = (cx / safeDstW).coerceIn(0f, 1f),
-        clampedCenterNormY = (cy / safeDstH).coerceIn(0f, 1f),
+        clampedCenterNormX = clampedNormX,
+        clampedCenterNormY = clampedNormY,
         rotationDeg = normRot,
         flipHorizontal = window.flipHorizontal,
         cornerRadiusDp = cornerRadiusDp,

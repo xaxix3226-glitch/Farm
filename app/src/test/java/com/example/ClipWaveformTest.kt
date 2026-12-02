@@ -198,6 +198,6 @@ class ClipWaveformTest {
         composeTestRule.onNodeWithTag("clip_timeline_canvas").assertIsDisplayed()
         composeTestRule.onNodeWithTag("clip_split_button").assertIsDisplayed()
         composeTestRule.onNodeWithTag("clip_play_pause_button").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("clip_trim_outside_button").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("clip_delete_button").assertIsDisplayed()
     }
 }

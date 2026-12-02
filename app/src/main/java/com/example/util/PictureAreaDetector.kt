@@ -85,7 +85,7 @@ object PictureAreaDetector {
                 sourceHeight = safeH
             )
         } catch (t: Throwable) {
-            AppErrorReporter.report("PictureAreaDetector.detectPictureArea", t, AppErrorSeverity.WARNING, showBanner = false)
+            AppErrorReporter.report("PictureAreaDetector.detectPictureArea", t, AppErrorSeverity.WARNING, showBanner = true)
             PictureArea(safeW, safeH, blackBarsDetected = false)
         } finally {
             try {

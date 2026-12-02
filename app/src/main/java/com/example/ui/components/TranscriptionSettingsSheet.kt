@@ -106,14 +106,18 @@ fun TranscriptionSettingsSheet(
     micDictationState: MainViewModel.MicDictationState = MainViewModel.MicDictationState.Idle,
     onStartMicDictation: () -> Unit = {},
     onStopMicDictation: () -> Unit = {},
-    onDismissMicStatus: () -> Unit = {}
+    onDismissMicStatus: () -> Unit = {},
+    hasTranscriptionKey: Boolean = true,
+    onOpenSettings: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val selectedModelId by modelManager.selectedModelId.collectAsState()
-    val downloadState by modelManager.downloadState.collectAsState()
-    val downloadingModelId by modelManager.downloadingModelId.collectAsState()
+    val downloadStates by modelManager.downloadStates.collectAsState()
+    val activeDownloadIds by modelManager.activeDownloadIds.collectAsState()
     val downloadedModelIds by modelManager.downloadedModelIds.collectAsState()
     val isSelectedDownloaded = downloadedModelIds.contains(selectedModelId)
+    val isAnyDownloadRunning = activeDownloadIds.isNotEmpty() ||
+        downloadStates.values.any { it is ModelDownloadState.Downloading || it is ModelDownloadState.Verifying }
 
     var micPermissionError by remember { mutableStateOf<String?>(null) }
     val micPermissionLauncher = rememberLauncherForActivityResult(
@@ -529,11 +533,7 @@ fun TranscriptionSettingsSheet(
                 val isSelected = model.id == selectedModelId
                 val isDownloaded = downloadedModelIds.contains(model.id)
                 val modelSizeBytes = modelManager.getModelSizeBytes(model.id)
-                val activeStateForCard = if ((downloadingModelId ?: selectedModelId) == model.id) {
-                    downloadState
-                } else {
-                    ModelDownloadState.Idle
-                }
+                val activeStateForCard = downloadStates[model.id] ?: ModelDownloadState.Idle
 
                 ModelSelectionCard(
                     model = model,
@@ -541,6 +541,7 @@ fun TranscriptionSettingsSheet(
                     isDownloaded = isDownloaded,
                     modelSizeBytes = modelSizeBytes,
                     downloadState = activeStateForCard,
+                    isAnyDownloadRunning = isAnyDownloadRunning,
                     onSelect = { onSelectModel(model.id) },
                     onDownload = { onDownloadModel(model.id) },
                     onDelete = { onDeleteModel(model.id) }
@@ -548,10 +549,61 @@ fun TranscriptionSettingsSheet(
                 Spacer(modifier = Modifier.height(8.dp))
             }
 
+            if (transcriptionMode == TranscriptionMode.ONLINE_CLOUD && !hasTranscriptionKey) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Raised)
+                        .border(1.dp, Amber.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+                        .padding(12.dp)
+                        .testTag("sheet_missing_transcription_key_notice"),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Add your Transcription API key in Settings",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Amber
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                onDismiss()
+                                onOpenSettings()
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = OnAccent),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("sheet_open_settings_button")
+                        ) {
+                            Text("Settings", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                        OutlinedButton(
+                            onClick = { onSelectTranscriptionMode(TranscriptionMode.ON_DEVICE_WHISPER) },
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("sheet_switch_to_on_device_button")
+                        ) {
+                            Text("Use On-Device", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+            }
+
             // Primary action when triggered as pre-transcription / pre-queue chooser
             if (onContinuePendingAction != null) {
                 Spacer(modifier = Modifier.height(4.dp))
                 val canProceedOnline = transcriptionMode == TranscriptionMode.ONLINE_CLOUD &&
+                    hasTranscriptionKey &&
                     networkStatus.isOnline && (!networkStatus.isCellular || allowMobileData)
                 if (canProceedOnline) {
                     Button(
@@ -630,8 +682,9 @@ fun TranscriptionSettingsSheet(
                 } else {
                     val selectedDisplayName = modelManager.availableModels
                         .find { it.id == selectedModelId }?.displayName ?: selectedModelId
-                    val isDownloadingSelected = downloadState is ModelDownloadState.Downloading ||
-                        downloadState is ModelDownloadState.Verifying
+                    val selectedModelState = downloadStates[selectedModelId] ?: ModelDownloadState.Idle
+                    val isDownloadingSelected = selectedModelState is ModelDownloadState.Downloading ||
+                        selectedModelState is ModelDownloadState.Verifying
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -659,6 +712,7 @@ fun TranscriptionSettingsSheet(
                             if (!isDownloadingSelected) {
                                 Button(
                                     onClick = { onDownloadModel(selectedModelId) },
+                                    enabled = !isAnyDownloadRunning,
                                     shape = RoundedCornerShape(10.dp),
                                     colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = OnAccent),
                                     modifier = Modifier
@@ -715,6 +769,7 @@ fun ModelSelectionCard(
     isDownloaded: Boolean,
     modelSizeBytes: Long,
     downloadState: ModelDownloadState,
+    isAnyDownloadRunning: Boolean = false,
     onSelect: () -> Unit,
     onDownload: () -> Unit,
     onDelete: () -> Unit
@@ -824,13 +879,19 @@ fun ModelSelectionCard(
                             Spacer(modifier = Modifier.width(8.dp))
                             OutlinedButton(
                                 onClick = onDownload,
+                                enabled = !isAnyDownloadRunning,
                                 shape = RoundedCornerShape(8.dp),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                                 modifier = Modifier
                                     .minimumInteractiveComponentSize()
                                     .testTag("retry_download_model_${model.id}")
                             ) {
-                                Text("Retry", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Accent)
+                                Text(
+                                    "Retry",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (isAnyDownloadRunning) TextTertiary else Accent
+                                )
                             }
                         }
                     }
@@ -843,6 +904,7 @@ fun ModelSelectionCard(
                         if (!isDownloaded) {
                             Button(
                                 onClick = onDownload,
+                                enabled = !isAnyDownloadRunning,
                                 shape = RoundedCornerShape(8.dp),
                                 colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = OnAccent),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),

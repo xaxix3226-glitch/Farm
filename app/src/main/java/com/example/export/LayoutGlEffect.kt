@@ -15,13 +15,11 @@ import androidx.media3.effect.GlEffect
 import androidx.media3.effect.GlShaderProgram
 import androidx.media3.effect.SingleFrameGlShaderProgram
 import com.example.domain.layout.SharpnessMeter
-import com.example.domain.layout.SpeakerTracker
 import com.example.domain.model.AspectRatio
 import com.example.domain.model.Background
 import com.example.domain.model.Layout
 import com.example.domain.model.ScalerQuality
 import com.example.domain.model.SharpeningMode
-import com.example.domain.model.SpeakerCropKeyframe
 import com.example.util.AppErrorReporter
 import com.example.util.AppErrorSeverity
 import com.example.util.LayerType
@@ -42,7 +40,6 @@ class LayoutGlEffect(
     private val onFallback: ((String) -> Unit)? = null,
     private val onInputConfigured: ((Int, Int) -> Unit)? = null,
     private val diagnostics: ExportDiagnostics = ExportDiagnostics(),
-    private val speakerKeyframes: List<SpeakerCropKeyframe> = emptyList(),
     private val onFrameRenderedUs: ((Long) -> Unit)? = null
 ) : GlEffect {
 
@@ -61,12 +58,11 @@ class LayoutGlEffect(
                 onFallback = onFallback,
                 onInputConfigured = onInputConfigured,
                 diagnostics = diagnostics,
-                speakerKeyframes = speakerKeyframes,
                 onFrameRenderedUs = onFrameRenderedUs
             )
         } catch (e: Throwable) {
             Log.e("LayoutGlEffect", "LayoutShaderProgram init failed: ${e.message}", e)
-            AppErrorReporter.report("LayoutGlEffect.toGlShaderProgram", e, AppErrorSeverity.WARNING, showBanner = false)
+            AppErrorReporter.report("LayoutGlEffect.toGlShaderProgram", e, AppErrorSeverity.WARNING, showBanner = true)
             onFallback?.invoke("Fit background error; falling back to Fill")
             LayoutShaderProgram(
                 context = context,
@@ -81,7 +77,6 @@ class LayoutGlEffect(
                 onFallback = null,
                 onInputConfigured = onInputConfigured,
                 diagnostics = diagnostics,
-                speakerKeyframes = emptyList(),
                 onFrameRenderedUs = onFrameRenderedUs
             )
         }
@@ -102,7 +97,6 @@ private class LayoutShaderProgram(
     private val onFallback: ((String) -> Unit)?,
     private val onInputConfigured: ((Int, Int) -> Unit)?,
     private val diagnostics: ExportDiagnostics,
-    private val speakerKeyframes: List<SpeakerCropKeyframe>,
     private val onFrameRenderedUs: ((Long) -> Unit)?
 ) : SingleFrameGlShaderProgram(useHdr) {
 
@@ -388,7 +382,7 @@ private class LayoutShaderProgram(
             renderLayout(inputTexId, presentationTimeUs)
         } catch (e: Throwable) {
             Log.e("LayoutGlEffect", "renderLayout failed: ${e.message}", e)
-            AppErrorReporter.report("LayoutGlEffect.drawFrame", e, AppErrorSeverity.WARNING, showBanner = false)
+            AppErrorReporter.report("LayoutGlEffect.drawFrame", e, AppErrorSeverity.WARNING, showBanner = true)
             onFallback?.invoke("Fit background render error; falling back to Fill")
             layout = Layout.Fill()
             renderLayout(inputTexId, presentationTimeUs)
@@ -411,39 +405,8 @@ private class LayoutShaderProgram(
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
 
-        val effectiveLayout = if (layout is Layout.Canvas && speakerKeyframes.isNotEmpty()) {
-            val l = layout as Layout.Canvas
-            if (l.followSpeaker) {
-                val timeMs = (presentationTimeUs / 1000L).coerceAtLeast(0L)
-                val (panX, panY) = SpeakerTracker.interpolatePanAtTime(
-                    keyframes = speakerKeyframes,
-                    timeMs = timeMs,
-                    defaultPanX = l.window.panX,
-                    defaultPanY = l.window.panY
-                )
-                val clamped = computeCanvasPlacement(
-                    window = l.window.copy(panX = panX, panY = panY),
-                    srcW = inputW,
-                    srcH = inputH,
-                    dstW = outputWidth,
-                    dstH = outputHeight
-                )
-                l.copy(
-                    window = l.window.copy(
-                        scale = clamped.clampedScale,
-                        panX = clamped.clampedCenterNormX,
-                        panY = clamped.clampedCenterNormY
-                    )
-                )
-            } else {
-                l
-            }
-        } else {
-            layout
-        }
-
         val calc = layoutRects(
-            layout = effectiveLayout,
+            layout = layout,
             srcW = inputW,
             srcH = inputH,
             dstW = outputWidth,
@@ -459,7 +422,7 @@ private class LayoutShaderProgram(
         glProgram.setFloatsUniform("uSrcSize", floatArrayOf(srcWFloat, srcHFloat))
         glProgram.setFloatsUniform("uDstSize", floatArrayOf(dstWFloat, dstHFloat))
 
-        val baseU = SharpnessMeter.baseLayoutUpscale(effectiveLayout, inputW, inputH, outputWidth, outputHeight)
+        val baseU = SharpnessMeter.baseLayoutUpscale(layout, inputW, inputH, outputWidth, outputHeight)
         val effectiveU = baseU.coerceAtLeast(0.1f)
         val isHighQuality = scalerQuality == ScalerQuality.HIGH
         val sharpenStrength = if (isHighQuality) {
@@ -858,7 +821,7 @@ private class LayoutShaderProgram(
             }
         } catch (e: Exception) {
             Log.e("LayoutGlEffect", "Failed to load background image: ${e.message}", e)
-            AppErrorReporter.report("LayoutGlEffect.loadBgImageTexture", e, AppErrorSeverity.WARNING, showBanner = false)
+            AppErrorReporter.report("LayoutGlEffect.loadBgImageTexture", e, AppErrorSeverity.WARNING, showBanner = true)
             onFallback?.invoke("Failed to load background image; falling back to Blur")
         }
     }

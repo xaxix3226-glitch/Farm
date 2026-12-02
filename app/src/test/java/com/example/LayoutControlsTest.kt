@@ -251,8 +251,8 @@ class LayoutControlsTest {
             }
         }
 
-        composeTestRule.onNodeWithText("4 / 5").assertIsDisplayed()
-        assertEquals(5, total)
-        assertTrue(composeTestRule.onAllNodesWithText("4 of 6").fetchSemanticsNodes().isEmpty())
+        composeTestRule.onNodeWithText("4 / 6").assertIsDisplayed()
+        assertEquals(6, total)
+        assertTrue(composeTestRule.onAllNodesWithText("4 / 5").fetchSemanticsNodes().isEmpty())
     }
 }

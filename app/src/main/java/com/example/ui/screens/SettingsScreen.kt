@@ -1,0 +1,564 @@
+package com.example.ui.screens
+
+import android.content.Intent
+import android.net.Uri
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.material.icons.filled.Warning
+import com.example.ui.MainViewModel
+import com.example.ui.theme.Accent
+import com.example.ui.theme.Amber
+import com.example.ui.theme.DividerColor
+import com.example.ui.theme.ErrorRed
+import com.example.ui.theme.Ground
+import com.example.ui.theme.OnAccent
+import com.example.ui.theme.Raised
+import com.example.ui.theme.Surface
+import com.example.ui.theme.TextPrimary
+import com.example.ui.theme.TextSecondary
+import com.example.util.ApiKeyErrorFormatter
+import com.example.util.ApiKeyStatus
+import com.example.util.AppErrorReporter
+import com.example.util.SecureApiKeyStore
+
+@Composable
+fun SettingsScreen(
+    viewModel: MainViewModel,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val geminiKeyStatus by viewModel.geminiKeyStatus.collectAsState()
+    val transcriptionKeyStatus by viewModel.transcriptionKeyStatus.collectAsState()
+    val geminiStorageError by viewModel.geminiStorageError.collectAsState()
+    val transcriptionStorageError by viewModel.transcriptionStorageError.collectAsState()
+
+    var geminiDraft by rememberSaveable {
+        mutableStateOf(viewModel.secureApiKeyStore.getGeminiApiKey())
+    }
+    var transcriptionDraft by rememberSaveable {
+        mutableStateOf(viewModel.secureApiKeyStore.getTranscriptionApiKey())
+    }
+    var showGeminiKey by rememberSaveable { mutableStateOf(false) }
+    var showTranscriptionKey by rememberSaveable { mutableStateOf(false) }
+    var linkLaunchError by remember { mutableStateOf<String?>(null) }
+
+    BackHandler {
+        viewModel.closeSettings()
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(Ground)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .imePadding()
+            .testTag("settings_screen"),
+        contentAlignment = Alignment.TopCenter
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .widthIn(max = 600.dp)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            // Header
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                IconButton(
+                    onClick = { viewModel.closeSettings() },
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Raised)
+                        .testTag("settings_back_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "Back",
+                        tint = TextPrimary
+                    )
+                }
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = "Settings",
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = TextPrimary,
+                        modifier = Modifier.testTag("settings_title")
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Lock,
+                            contentDescription = null,
+                            tint = Accent,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = "Keys stored locally with EncryptedSharedPreferences",
+                            fontSize = 12.sp,
+                            color = TextSecondary
+                        )
+                    }
+                }
+            }
+
+            // Google AI Studio link
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Surface)
+                    .border(1.dp, DividerColor, RoundedCornerShape(16.dp))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 48.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Accent.copy(alpha = 0.12f))
+                        .border(1.dp, Accent.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
+                        .clickable {
+                            linkLaunchError = null
+                            runCatching {
+                                val intent = Intent(
+                                    Intent.ACTION_VIEW,
+                                    Uri.parse(SecureApiKeyStore.GEMINI_AI_STUDIO_URL)
+                                )
+                                context.startActivity(intent)
+                            }.onFailure { e ->
+                                val msg = e.localizedMessage?.takeIf { it.isNotBlank() }
+                                    ?: "No browser app found to open ${SecureApiKeyStore.GEMINI_AI_STUDIO_URL}"
+                                linkLaunchError = msg
+                                AppErrorReporter.report("SettingsScreen", e, msg)
+                            }
+                        }
+                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                        .testTag("settings_get_gemini_key_link"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Key,
+                            contentDescription = null,
+                            tint = Accent,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "Get a free Gemini key",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Accent,
+                            textDecoration = TextDecoration.Underline
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                        contentDescription = "Open Google AI Studio",
+                        tint = Accent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+
+                linkLaunchError?.let { err ->
+                    Text(
+                        text = err,
+                        fontSize = 12.sp,
+                        color = ErrorRed,
+                        modifier = Modifier.testTag("settings_link_error")
+                    )
+                }
+            }
+
+            // Gemini API key card
+            ApiKeyCard(
+                title = "Gemini API key",
+                value = geminiDraft,
+                onValueChange = { geminiDraft = it },
+                isVisible = showGeminiKey,
+                onToggleVisibility = { showGeminiKey = !showGeminiKey },
+                status = geminiKeyStatus,
+                storageError = geminiStorageError,
+                onSave = {
+                    val clean = ApiKeyErrorFormatter.normalizePastedApiKey(geminiDraft)
+                    geminiDraft = clean
+                    viewModel.saveGeminiApiKey(clean)
+                },
+                onClear = {
+                    geminiDraft = ""
+                    viewModel.clearGeminiApiKey()
+                },
+                onTestKey = {
+                    val clean = ApiKeyErrorFormatter.normalizePastedApiKey(geminiDraft)
+                    geminiDraft = clean
+                    viewModel.testGeminiApiKey(clean)
+                },
+                inputTag = "settings_gemini_key_input",
+                visibilityTag = "settings_gemini_toggle_visibility",
+                saveTag = "settings_gemini_save_button",
+                clearTag = "settings_gemini_clear_button",
+                testTag = "settings_gemini_test_button",
+                statusTag = "settings_gemini_status"
+            )
+
+            // Transcription API key card
+            ApiKeyCard(
+                title = "Transcription API key",
+                value = transcriptionDraft,
+                onValueChange = { transcriptionDraft = it },
+                isVisible = showTranscriptionKey,
+                onToggleVisibility = { showTranscriptionKey = !showTranscriptionKey },
+                status = transcriptionKeyStatus,
+                storageError = transcriptionStorageError,
+                onSave = {
+                    val clean = ApiKeyErrorFormatter.normalizePastedApiKey(transcriptionDraft)
+                    transcriptionDraft = clean
+                    viewModel.saveTranscriptionApiKey(clean)
+                },
+                onClear = {
+                    transcriptionDraft = ""
+                    viewModel.clearTranscriptionApiKey()
+                },
+                onTestKey = {
+                    val clean = ApiKeyErrorFormatter.normalizePastedApiKey(transcriptionDraft)
+                    transcriptionDraft = clean
+                    viewModel.testTranscriptionApiKey(clean)
+                },
+                inputTag = "settings_transcription_key_input",
+                visibilityTag = "settings_transcription_toggle_visibility",
+                saveTag = "settings_transcription_save_button",
+                clearTag = "settings_transcription_clear_button",
+                testTag = "settings_transcription_test_button",
+                statusTag = "settings_transcription_status"
+            )
+        }
+    }
+}
+
+@Composable
+private fun ApiKeyCard(
+    title: String,
+    value: String,
+    onValueChange: (String) -> Unit,
+    isVisible: Boolean,
+    onToggleVisibility: () -> Unit,
+    status: ApiKeyStatus,
+    storageError: String? = null,
+    onSave: () -> Unit,
+    onClear: () -> Unit,
+    onTestKey: () -> Unit,
+    inputTag: String,
+    visibilityTag: String,
+    saveTag: String,
+    clearTag: String,
+    testTag: String,
+    statusTag: String
+) {
+    val isTesting = status is ApiKeyStatus.Testing
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(Surface)
+            .border(1.dp, DividerColor, RoundedCornerShape(16.dp))
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text(
+            text = title,
+            fontSize = 16.sp,
+            fontWeight = FontWeight.Bold,
+            color = TextPrimary
+        )
+
+        OutlinedTextField(
+            value = value,
+            onValueChange = onValueChange,
+            placeholder = {
+                Text(
+                    text = "Paste key",
+                    fontSize = 13.sp,
+                    color = TextSecondary
+                )
+            },
+            singleLine = true,
+            visualTransformation = if (isVisible) VisualTransformation.None else PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(
+                keyboardType = KeyboardType.Password,
+                autoCorrectEnabled = false,
+                imeAction = ImeAction.Done
+            ),
+            trailingIcon = {
+                IconButton(
+                    onClick = onToggleVisibility,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag(visibilityTag)
+                ) {
+                    Icon(
+                        imageVector = if (isVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                        contentDescription = if (isVisible) "Hide $title" else "Show $title",
+                        tint = TextSecondary
+                    )
+                }
+            },
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedTextColor = TextPrimary,
+                unfocusedTextColor = TextPrimary,
+                focusedBorderColor = Accent,
+                unfocusedBorderColor = Raised,
+                focusedContainerColor = Ground,
+                unfocusedContainerColor = Ground
+            ),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag(inputTag)
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Button(
+                onClick = onSave,
+                enabled = !isTesting,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Accent,
+                    contentColor = OnAccent
+                ),
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .testTag(saveTag)
+            ) {
+                Text("Save", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+            }
+
+            OutlinedButton(
+                onClick = onClear,
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .testTag(clearTag)
+            ) {
+                Text("Clear", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+            }
+
+            OutlinedButton(
+                onClick = onTestKey,
+                enabled = !isTesting,
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp),
+                modifier = Modifier
+                    .weight(1.2f)
+                    .height(48.dp)
+                    .testTag(testTag)
+            ) {
+                if (isTesting) {
+                    CircularProgressIndicator(
+                        color = Accent,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("Testing", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TextSecondary)
+                } else {
+                    Text("Test key", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Accent)
+                }
+            }
+        }
+
+        // Status line under field: "Not set", "Saved", "Key removed", or the real error
+        val statusColor = when (status) {
+            ApiKeyStatus.NotSet -> TextSecondary
+            ApiKeyStatus.Saved, is ApiKeyStatus.Verified -> Accent
+            ApiKeyStatus.Testing -> TextSecondary
+            is ApiKeyStatus.Removed -> Amber
+            is ApiKeyStatus.Error -> ErrorRed
+        }
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(
+                    when (status) {
+                        is ApiKeyStatus.Error -> ErrorRed.copy(alpha = 0.12f)
+                        is ApiKeyStatus.Removed -> Amber.copy(alpha = 0.12f)
+                        ApiKeyStatus.Saved, is ApiKeyStatus.Verified -> Accent.copy(alpha = 0.10f)
+                        else -> Raised.copy(alpha = 0.6f)
+                    }
+                )
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                when (status) {
+                    is ApiKeyStatus.Error -> Icon(
+                        imageVector = Icons.Default.ErrorOutline,
+                        contentDescription = "Key error",
+                        tint = ErrorRed,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    is ApiKeyStatus.Removed -> Icon(
+                        imageVector = Icons.Default.Warning,
+                        contentDescription = "Key removed",
+                        tint = Amber,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    ApiKeyStatus.Saved, is ApiKeyStatus.Verified -> Icon(
+                        imageVector = Icons.Default.CheckCircle,
+                        contentDescription = "Key saved",
+                        tint = Accent,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    ApiKeyStatus.Testing -> CircularProgressIndicator(
+                        color = Accent,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    ApiKeyStatus.NotSet -> Unit
+                }
+                if (status is ApiKeyStatus.Error) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(ErrorRed.copy(alpha = 0.22f))
+                            .border(1.dp, ErrorRed.copy(alpha = 0.65f), RoundedCornerShape(6.dp))
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                            .testTag("${statusTag}_failed_badge")
+                    ) {
+                        Text(
+                            text = "Failed",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = ErrorRed
+                        )
+                    }
+                }
+                Text(
+                    text = status.statusText,
+                    fontSize = 13.sp,
+                    fontWeight = if (status is ApiKeyStatus.Error || status is ApiKeyStatus.Removed) FontWeight.Medium else FontWeight.SemiBold,
+                    color = statusColor,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag(statusTag)
+                )
+            }
+
+            if (status is ApiKeyStatus.NotSet && !storageError.isNullOrBlank()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.ErrorOutline,
+                        contentDescription = "Secure storage error",
+                        tint = ErrorRed,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Text(
+                        text = storageError,
+                        fontSize = 12.sp,
+                        color = ErrorRed,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("${statusTag}_storage_error")
+                    )
+                }
+            }
+        }
+    }
+}

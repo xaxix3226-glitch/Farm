@@ -120,7 +120,7 @@ dependencies {
   implementation(libs.androidx.media3.effect)
   implementation(libs.androidx.media3.common)
   implementation(libs.androidx.work.runtime.ktx)
-  implementation(libs.mlkit.face.detection)
+  implementation(libs.androidx.security.crypto)
   implementation(libs.androidx.room.ktx)
   implementation(libs.androidx.room.runtime)
   // implementation(libs.coil.compose)

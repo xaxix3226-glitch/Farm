@@ -11,6 +11,7 @@ import com.example.domain.transcription.TranscriptionResult
 import com.example.domain.transcription.TranscriptionStage
 import com.example.domain.transcription.WhisperModelManager
 import com.example.domain.transcription.WordCleaner
+import com.example.util.AppErrorReporter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -45,11 +46,25 @@ class WhisperProvider(
     var lastDiagnostics: TranscriptionDiagnostics? = null
         private set
 
-    fun isNativeLoaded(): Boolean = WhisperNative.isNativeLoaded
+    internal var nativeLoadedCheck: () -> Boolean = { WhisperNative.isNativeLoaded }
+    internal var initContextFn: (String) -> Long = { WhisperNative.initContext(it) }
+    internal var audioExtractorFn: suspend (Context, String, Long, Long, (Float) -> Unit) -> FloatArray =
+        { appContext, uri, startMs, endMs, onProgress ->
+            AudioExtractor.extractClipAudioPcm(
+                context = appContext,
+                sourceUriString = uri,
+                startMs = startMs,
+                endMs = endMs,
+                onProgress = onProgress,
+                throwOnFailure = true
+            )
+        }
+
+    fun isNativeLoaded(): Boolean = nativeLoadedCheck()
 
     fun initContext(modelPath: String): Long {
-        if (!WhisperNative.isNativeLoaded) return 0L
-        return WhisperNative.initContext(modelPath)
+        if (!nativeLoadedCheck()) return 0L
+        return initContextFn(modelPath)
     }
 
     fun freeContext(contextPtr: Long) {
@@ -109,15 +124,16 @@ class WhisperProvider(
         val totalAudioSec = (clipDurationMs / 1000f).coerceAtLeast(0.1f)
         val startTimeNs = System.nanoTime()
 
-        if (!WhisperNative.isNativeLoaded) {
+        if (!nativeLoadedCheck()) {
             throw IllegalStateException(
                 "On-device transcription engine not loaded: ${WhisperNative.loadError ?: "library clipfarm_whisper not found"}. Try Online transcription or retry."
             )
         }
         val selectedModelId = modelManager?.selectedModelId?.value ?: "fast"
         val modelFile: File? = modelManager?.getModelFile(selectedModelId)
-        val isModelReady = modelFile != null && modelFile.exists() && modelFile.length() > 1024
+        val isModelReady = modelManager != null && modelFile != null && modelManager.isModelFileValid(selectedModelId, modelFile)
         if (!isModelReady) {
+            modelManager?.refreshDownloadedModels()
             throw IllegalStateException("On-device model ($selectedModelId) is not downloaded. Download the model or switch to Online transcription.")
         }
         val appContext = context
@@ -133,24 +149,22 @@ class WhisperProvider(
                 isGranular = true
             )
         )
-        val pcm = AudioExtractor.extractClipAudioPcm(
-            context = appContext,
-            sourceUriString = clipAudioRange.sourceUri,
-            startMs = clipAudioRange.startMs,
-            endMs = clipAudioRange.endMs,
-            onProgress = { pcmProg ->
-                onProgressUpdate(
-                    TranscriptionProgressUpdate(
-                        overallProgress = TranscriptionStage.EXTRACT_AUDIO.stageToOverall(pcmProg),
-                        stage = TranscriptionStage.EXTRACT_AUDIO,
-                        transcribedAudioSec = 0f,
-                        totalAudioSec = totalAudioSec,
-                        isGranular = true
-                    )
+        val pcm = audioExtractorFn(
+            appContext,
+            clipAudioRange.sourceUri,
+            clipAudioRange.startMs,
+            clipAudioRange.endMs
+        ) { pcmProg ->
+            onProgressUpdate(
+                TranscriptionProgressUpdate(
+                    overallProgress = TranscriptionStage.EXTRACT_AUDIO.stageToOverall(pcmProg),
+                    stage = TranscriptionStage.EXTRACT_AUDIO,
+                    transcribedAudioSec = 0f,
+                    totalAudioSec = totalAudioSec,
+                    isGranular = true
                 )
-            },
-            throwOnFailure = true
-        )
+            )
+        }
         if (pcm.isEmpty()) {
             throw IllegalStateException("No audio samples could be decoded for this clip range.")
         }
@@ -176,6 +190,10 @@ class WhisperProvider(
                 peakMemoryMb = (Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) / (1024 * 1024),
                 wordCount = 0
             )
+            AppErrorReporter.resolve("WhisperProvider")
+            AppErrorReporter.resolve("WhisperModelManager")
+            AppErrorReporter.resolve("AudioExtractor")
+            AppErrorReporter.resolve("WhisperNative")
             return@withContext TranscriptionResult(words = emptyList())
         }
 
@@ -192,9 +210,11 @@ class WhisperProvider(
         val validModelFile = requireNotNull(modelFile)
         if (activeContextPtr == 0L || loadedModelPath != validModelFile.absolutePath) {
             releaseModelContext()
-            activeContextPtr = WhisperNative.initContext(validModelFile.absolutePath)
+            activeContextPtr = initContextFn(validModelFile.absolutePath)
             if (activeContextPtr == 0L) {
-                throw IllegalStateException("Failed to initialize on-device model (${validModelFile.name}). Retry or switch to Online transcription.")
+                validModelFile.delete()
+                modelManager?.markModelCorruptedAndRemoved(selectedModelId)
+                throw IllegalStateException("Model file was corrupted and removed. Download it again.")
             }
             loadedModelPath = validModelFile.absolutePath
         }
@@ -354,6 +374,10 @@ class WhisperProvider(
             languageConfidence = finalConfidence
         )
 
+        AppErrorReporter.resolve("WhisperProvider")
+        AppErrorReporter.resolve("WhisperModelManager")
+        AppErrorReporter.resolve("AudioExtractor")
+        AppErrorReporter.resolve("WhisperNative")
         TranscriptionResult(
             words = finalWords,
             detectedLanguageCode = finalDetectedLang,

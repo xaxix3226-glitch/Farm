@@ -32,7 +32,6 @@ import com.example.domain.caption.BuiltInTemplates
 import com.example.domain.caption.HookTitleSuggester
 import com.example.domain.card.TextCardPlanner
 import com.example.domain.layout.SharpnessMeter
-import com.example.domain.layout.SpeakerTracker
 import com.example.domain.model.AspectRatio
 import com.example.domain.model.Background
 import com.example.domain.model.Clip
@@ -170,49 +169,6 @@ class ClipRenderEngine(
             prepared = prepared.copy(textCards = prepared.textCards.filter { !it.auto })
         }
 
-        if (prepared.hookTitle.text.isBlank()) {
-            val suggested = HookTitleSuggester.suggest(prepared.words)
-            if (suggested.isNotBlank()) {
-                prepared = prepared.copy(hookTitle = prepared.hookTitle.copy(text = suggested))
-            }
-        }
-
-        val effectiveLayout = (prepared.layoutOverride ?: settings.layout).toCanvasLayout()
-        if (effectiveLayout.followSpeaker) {
-            onPhase("TRACKING_SPEAKER", 60)
-            val (outW, outH) = SharpnessMeter.outputDimensions(settings.resolution, settings.aspect)
-            val trackRes = SpeakerTracker.trackClip(
-                context = context,
-                sourceUriString = sourceUriString,
-                clipStartMs = prepared.startMs,
-                clipEndMs = prepared.endMs,
-                baseWindow = effectiveLayout.window,
-                srcW = sourceWidth,
-                srcH = sourceHeight,
-                dstW = outW,
-                dstH = outH,
-                preferredTrackingId = prepared.selectedSpeakerId,
-                anchorX = prepared.selectedSpeakerAnchorX,
-                anchorY = prepared.selectedSpeakerAnchorY,
-                existingCache = prepared.speakerTrackCache,
-                onProgress = { done, total ->
-                    val pct = if (total > 0) (60 + (done * 25f / total).toInt()).coerceIn(60, 85) else 85
-                    onPhase("TRACKING_SPEAKER", pct)
-                }
-            )
-            trackRes.fallbackMessage?.let { msg ->
-                AppErrorReporter.reportNotice("ClipRenderEngine.speakerTracking", msg)
-            }
-            prepared = prepared.copy(
-                speakerTrackCache = trackRes.cache,
-                layoutOverride = if (prepared.layoutOverride != null) {
-                    effectiveLayout.copy(window = trackRes.centeredWindow, followSpeaker = true)
-                } else {
-                    prepared.layoutOverride
-                }
-            )
-        }
-
         onPhase("PLANNING", 85)
         try {
             val midMs = prepared.startMs + clipDurationMs / 2
@@ -220,7 +176,7 @@ class ClipRenderEngine(
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Exception) {
-            AppErrorReporter.report("ClipRenderEngine.prepareClip.thumbnail", e, AppErrorSeverity.WARNING, showBanner = false)
+            AppErrorReporter.report("ClipRenderEngine.prepareClip.thumbnail", e, AppErrorSeverity.WARNING, showBanner = true)
         }
 
         prepared = prepared.copy(
@@ -273,7 +229,7 @@ class ClipRenderEngine(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
-                AppErrorReporter.report("ClipRenderEngine.loudness", t, AppErrorSeverity.WARNING, showBanner = false)
+                AppErrorReporter.report("ClipRenderEngine.loudness", t, AppErrorSeverity.WARNING, showBanner = true)
                 AppErrorReporter.reportNotice(
                     "ClipRenderEngine.loudnessFallback",
                     "Loudness measurement failed; using unnormalized audio for ${clip.title}"
@@ -394,7 +350,7 @@ class ClipRenderEngine(
                 onProgress = onProgress
             )
         } catch (firstError: Throwable) {
-            AppErrorReporter.report("ClipRenderEngine.primaryRender", firstError, AppErrorSeverity.WARNING, showBanner = false)
+            AppErrorReporter.report("ClipRenderEngine.primaryRender", firstError, AppErrorSeverity.WARNING, showBanner = true)
             val safeNotice = "Export switched to 720p Safe Mode after error: ${firstError.message ?: "render failed"}"
             AppErrorReporter.reportNotice("ClipRenderEngine.safeModeFallback", safeNotice)
             System.gc()
@@ -464,7 +420,16 @@ class ClipRenderEngine(
         if (finalCacheFile.exists()) finalCacheFile.delete()
         val lastEncodedFramePct = java.util.concurrent.atomic.AtomicInteger(0)
 
-        val (outW, outH) = SharpnessMeter.outputDimensions(settings.resolution, settings.aspect)
+        val (outW, outH) = if (settings.preserveSourceAspect) {
+            SharpnessMeter.outputDimensionsForSource(settings.resolution, sourceWidth, sourceHeight, settings.aspect)
+        } else {
+            SharpnessMeter.outputDimensions(settings.resolution, settings.aspect)
+        }
+        val effectiveAspect = if (settings.preserveSourceAspect) {
+            AspectRatio.fromDimensions(outW, outH)
+        } else {
+            settings.aspect
+        }
 
         val activeLayout = if (isSafeMode || useBasicFraming) Layout.Fill() else (clip.layoutOverride ?: settings.layout)
         val audioSettings = clip.audioOverride ?: settings.audioSettings
@@ -500,18 +465,13 @@ class ClipRenderEngine(
                 )
             )
         } else {
-            val speakerKeyframes = if (activeLayout is Layout.Canvas && activeLayout.followSpeaker) {
-                clip.speakerTrackCache?.keyframes.orEmpty()
-            } else {
-                emptyList()
-            }
-            Log.i(TAG, "Configuring render path '$renderPathLabel' using LayoutGlEffect (${outW}x${outH}, speakerKeyframes=${speakerKeyframes.size})")
+            Log.i(TAG, "Configuring render path '$renderPathLabel' using LayoutGlEffect (${outW}x${outH})")
             videoEffects.add(
                 LayoutGlEffect(
                     layout = activeLayout,
                     outputWidth = outW,
                     outputHeight = outH,
-                    aspect = settings.aspect,
+                    aspect = effectiveAspect,
                     scalerQuality = resolvedScaler,
                     sharpeningMode = settings.sharpeningMode,
                     sharpeningCustomPct = settings.sharpeningCustomPct,
@@ -524,7 +484,6 @@ class ClipRenderEngine(
                         configuredSrcH = h
                     },
                     diagnostics = diagnostics,
-                    speakerKeyframes = speakerKeyframes,
                     onFrameRenderedUs = { ptsUs ->
                         val frameMs = (ptsUs / 1000.0).coerceAtLeast(0.0)
                         val framePct = ((frameMs / durationMs.toDouble()) * 100.0).toInt().coerceIn(0, 99)
@@ -562,6 +521,7 @@ class ClipRenderEngine(
                 hookTitle = clip.hookTitle,
                 sourceUriString = sourceUriString,
                 clipStartMs = clip.startMs,
+                clipDurationMs = durationMs,
                 layout = activeLayout
             )
         } else {
@@ -705,12 +665,7 @@ class ClipRenderEngine(
                 ?: "System default"
             val actualFps = probedOutput.frameRate?.takeIf { it > 1f } ?: sourceFrameRate
 
-            val speakerFallback = if (activeLayout is Layout.Canvas && activeLayout.followSpeaker) {
-                clip.speakerTrackCache?.fallbackMessage
-            } else {
-                null
-            }
-            val combinedFallbackNotice = listOfNotNull(fallbackNotice, speakerFallback).joinToString(" • ").ifBlank { null }
+            val combinedFallbackNotice = fallbackNotice?.takeIf { it.isNotBlank() }
 
             val recordedSamples = (failedRenderDiagnostics ?: diagnostics.lastSamples(5)).takeLast(5)
             val details = ExportDetails(
@@ -763,6 +718,11 @@ class ClipRenderEngine(
                 exportDetails = details
             )
         } catch (t: Throwable) {
+            if (t !is CancellationException && t !is CollapsedPictureException) {
+                AppErrorReporter.report("ClipRenderEngine.renderSinglePass", t, AppErrorSeverity.ERROR, showBanner = true)
+            } else if (t is CollapsedPictureException) {
+                AppErrorReporter.report("ClipRenderEngine.renderSinglePass", t, t.message, AppErrorSeverity.WARNING, showBanner = true)
+            }
             if (tempPartFile.exists()) {
                 tempPartFile.delete()
             }
@@ -872,7 +832,7 @@ class ClipRenderEngine(
                                 onProgress(resolved)
                             }
                         } catch (t: Throwable) {
-                            AppErrorReporter.report("ClipRenderEngine.transformerGetProgress", t, AppErrorSeverity.WARNING, showBanner = false)
+                            AppErrorReporter.report("ClipRenderEngine.transformerGetProgress", t, AppErrorSeverity.WARNING, showBanner = true)
                         }
                         if (cont.isActive) {
                             mainHandler.postDelayed(this, 200L)
@@ -901,7 +861,7 @@ class ClipRenderEngine(
                 }
                 return existingUri
             } catch (e: Exception) {
-                AppErrorReporter.report("ClipRenderEngine.overwriteGalleryUri", e, AppErrorSeverity.WARNING, showBanner = false)
+                AppErrorReporter.report("ClipRenderEngine.overwriteGalleryUri", e, AppErrorSeverity.WARNING, showBanner = true)
             }
         }
 
@@ -936,7 +896,7 @@ class ClipRenderEngine(
             }
             itemUri
         } catch (e: Exception) {
-            AppErrorReporter.report("ClipRenderEngine.saveOrUpdateGallery", e, AppErrorSeverity.WARNING, showBanner = false)
+            AppErrorReporter.report("ClipRenderEngine.saveOrUpdateGallery", e, AppErrorSeverity.WARNING, showBanner = true)
             try {
                 context.contentResolver.delete(itemUri, null, null)
             } catch (delErr: Exception) {
@@ -970,7 +930,7 @@ class ClipRenderEngine(
                             try {
                                 fmt.getFloat(MediaFormat.KEY_FRAME_RATE)
                             } catch (e2: Exception) {
-                                AppErrorReporter.report("ClipRenderEngine.probeFrameRate", e2, AppErrorSeverity.WARNING, showBanner = false)
+                                AppErrorReporter.report("ClipRenderEngine.probeFrameRate", e2, AppErrorSeverity.WARNING, showBanner = true)
                                 null
                             }
                         }
@@ -980,7 +940,7 @@ class ClipRenderEngine(
             }
             ProbedOutputVideo(mimeType = foundMime, frameRate = foundFps)
         } catch (t: Throwable) {
-            AppErrorReporter.report("ClipRenderEngine.probeRenderedFile", t, AppErrorSeverity.WARNING, showBanner = false)
+            AppErrorReporter.report("ClipRenderEngine.probeRenderedFile", t, AppErrorSeverity.WARNING, showBanner = true)
             ProbedOutputVideo()
         } finally {
             try {

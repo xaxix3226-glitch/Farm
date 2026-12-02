@@ -27,6 +27,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -187,18 +188,18 @@ fun AspectRatioPreviewContainer(
     )
 
     BoxWithConstraints(
-        modifier = modifier,
+        modifier = modifier.clipToBounds(),
         contentAlignment = Alignment.Center
     ) {
         val containerAspect = if (maxHeight > 0.dp) maxWidth / maxHeight else 1f
         val fitModifier = if (animatedRatio >= containerAspect) {
             Modifier
                 .fillMaxWidth()
-                .aspectRatio(animatedRatio)
+                .aspectRatio(animatedRatio, matchHeightConstraintsFirst = false)
         } else {
             Modifier
                 .fillMaxHeight()
-                .aspectRatio(animatedRatio)
+                .aspectRatio(animatedRatio, matchHeightConstraintsFirst = true)
         }
 
         Box(

@@ -140,7 +140,7 @@ class ExportManager(private val context: Context) {
                 }
             }
         } catch (e: Exception) {
-            AppErrorReporter.report("ExportManager.is1440pEncoderSupported", e, AppErrorSeverity.WARNING, showBanner = false)
+            AppErrorReporter.report("ExportManager.is1440pEncoderSupported", e, AppErrorSeverity.WARNING, showBanner = true)
         }
         return false
     }

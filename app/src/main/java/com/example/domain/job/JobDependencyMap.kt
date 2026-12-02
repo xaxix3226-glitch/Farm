@@ -112,7 +112,7 @@ object SourceProbeHelper {
                 else -> File(uriString).exists()
             }
         } catch (t: Throwable) {
-            com.example.util.AppErrorReporter.report("SourceProbeHelper.isSourceReadable", t, com.example.util.AppErrorSeverity.WARNING, showBanner = false)
+            com.example.util.AppErrorReporter.report("SourceProbeHelper.isSourceReadable", t, com.example.util.AppErrorSeverity.WARNING, showBanner = true)
             false
         }
     }

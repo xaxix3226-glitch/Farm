@@ -29,7 +29,12 @@ data class WordTimelineState(
     val effectiveStartMs: Long,
     val effectiveEndMs: Long,
     val visibleCharCount: Int? = null,
-    val showTypewriterCursor: Boolean = false
+    val showTypewriterCursor: Boolean = false,
+    val wobbleDeg: Float = 0f,
+    val glowAlpha: Float = 0f,
+    val gradientAlpha: Float = 0f,
+    val karaokeFillFraction: Float = 0f,
+    val colorBlendFraction: Float = 1f
 )
 
 data class GroupTimelineState(
@@ -39,7 +44,9 @@ data class GroupTimelineState(
     val groupScale: Float,
     val groupTranslateY: Float,
     val groupWipeFraction: Float,
-    val wordStates: List<WordTimelineState>
+    val wordStates: List<WordTimelineState>,
+    val prevActiveWordIndex: Int = -1,
+    val slidingBoxProgress: Float = 1f
 )
 
 data class CaptionTimingViolation(
@@ -66,9 +73,15 @@ data class CaptionTimingCheckResult(
  */
 object CaptionTimeline {
 
-    private const val TYPED_KEY_POP_MS = 140L
+    private const val TYPED_KEY_POP_MS = 150L
     private const val POP_ACTIVE_SCALE = 1.15f
     private const val POP_EASE_BACK_MS = 120L
+    private const val MAX_TRANSITION_MS = 200L
+
+    private fun easeOutCubic(t: Float): Float {
+        val u = 1f - t.coerceIn(0f, 1f)
+        return 1f - u * u * u
+    }
 
     fun wordStatesAt(
         group: CaptionGroup,
@@ -89,14 +102,11 @@ object CaptionTimeline {
             )
         }
 
-        // Apply syncMs strictly once to group boundaries and raw words.
-        // If CaptionGrouper already shifted group.startMs/endMs by group.syncMs, only apply any delta.
         val wordSyncMs = overrides?.syncMs ?: group.syncMs
         val extraGroupSyncMs = wordSyncMs - group.syncMs
         val groupStart = (group.startMs + extraGroupSyncMs).coerceAtLeast(0L)
         val groupEnd = (group.endMs + extraGroupSyncMs).coerceAtLeast(groupStart)
 
-        // Compute monotonic spoken-order effective word start/end times inside this group
         val effectiveStarts = LongArray(group.words.size)
         val effectiveEnds = LongArray(group.words.size)
         for (k in group.words.indices) {
@@ -133,10 +143,6 @@ object CaptionTimeline {
             )
         }
 
-        // Active word rule:
-        // Last word whose effectiveStartMs <= timeMs.
-        // Before first word starts -> -1 (no word active).
-        // Gaps keep the previous word active. After last word ends -> last word stays active until group ends.
         var activeWordIndex = -1
         for (k in group.words.indices) {
             if (effectiveStarts[k] <= timeMs) {
@@ -145,6 +151,7 @@ object CaptionTimeline {
                 break
             }
         }
+        val prevActiveWordIndex = if (activeWordIndex > 0) activeWordIndex - 1 else -1
 
         val speedMultiplier = (overrides?.animationSpeed ?: AnimationSpeed.NORMAL).multiplier
         val isSingleWordMode = template.groupMode == CaptionGroupMode.SINGLE_WORD ||
@@ -159,14 +166,15 @@ object CaptionTimeline {
         val resolvedExitAnim = overrides?.exitAnimation ?: template.exitAnimation
         val resolvedActiveWordMode = overrides?.activeWordStyle ?: template.activeWord
 
-        // Level (a): Group container entry & exit animation
-        val groupEntryDurMs = (template.entryMs * speedMultiplier).toLong()
+        // Level (a): Group container entry & exit animation (always eased, <= 200ms at normal speed)
+        val groupEntryDurMs = (template.entryMs * speedMultiplier).toLong().coerceAtMost(MAX_TRANSITION_MS)
         val elapsedGroupMs = (timeMs - groupStart).coerceAtLeast(0L)
-        val groupEntryFrac = if (groupEntryDurMs > 0L) {
+        val rawEntryFrac = if (groupEntryDurMs > 0L) {
             (elapsedGroupMs.toFloat() / groupEntryDurMs.toFloat()).coerceIn(0f, 1f)
         } else {
             1f
         }
+        val groupEntryFrac = easeOutCubic(rawEntryFrac)
 
         var groupAlpha = 1.0f
         var groupScale = 1.0f
@@ -178,12 +186,11 @@ object CaptionTimeline {
                 groupAlpha = groupEntryFrac
             }
             GroupEntryAnimation.SOFT_POP -> {
-                val eased = 1f - (1f - groupEntryFrac) * (1f - groupEntryFrac)
-                groupScale = 0.90f + 0.10f * eased
+                groupScale = 0.90f + 0.10f * groupEntryFrac
                 groupAlpha = groupEntryFrac
             }
             GroupEntryAnimation.SLIDE_UP -> {
-                groupTranslateY = (1f - groupEntryFrac) * 0.024f
+                groupTranslateY = (1f - groupEntryFrac) * 0.020f
                 groupAlpha = groupEntryFrac
             }
             GroupEntryAnimation.BOUNCE -> {
@@ -197,30 +204,43 @@ object CaptionTimeline {
             GroupEntryAnimation.NONE -> Unit
         }
 
-        val exitDurMs = (template.exitMs * speedMultiplier).toLong()
+        val exitDurMs = (template.exitMs * speedMultiplier).toLong().coerceAtMost(MAX_TRANSITION_MS)
         if (exitDurMs > 0L && resolvedExitAnim == ExitAnimation.FADE) {
             val remainingMs = groupEnd - timeMs
             if (remainingMs in 0L..exitDurMs) {
-                groupAlpha *= (remainingMs.toFloat() / exitDurMs.toFloat()).coerceIn(0f, 1f)
+                val rawRem = (remainingMs.toFloat() / exitDurMs.toFloat()).coerceIn(0f, 1f)
+                groupAlpha *= easeOutCubic(rawRem)
             }
         }
         groupAlpha = groupAlpha.coerceIn(0f, 1f)
 
-        val isTypographic = template.id == "typographic"
-        val resolvedTypographicKeys: Set<Int> = if (isTypographic) {
+        // Sliding active-word pill interpolation (#3 Boxed Highlight)
+        val slidingBoxProgress = if (template.slidingActiveBoxMs > 0L && activeWordIndex >= 0 && prevActiveWordIndex >= 0) {
+            val slideDur = (template.slidingActiveBoxMs * speedMultiplier).toLong().coerceIn(1L, MAX_TRANSITION_MS)
+            val sinceActive = (timeMs - effectiveStarts[activeWordIndex]).coerceAtLeast(0L)
+            easeOutCubic((sinceActive.toFloat() / slideDur.toFloat()).coerceIn(0f, 1f))
+        } else {
+            1f
+        }
+
+        val isStackedKeyWord = template.stackedKeyWord || template.id == "stacked_key_word" || template.id == "typographic"
+        val resolvedKeyIndices: Set<Int> = if (isStackedKeyWord) {
             keyWordIndicesInGroup ?: resolveGroupLocalTypographicKeys(group)
         } else {
             emptySet()
         }
 
-        val wordEntryDurMs = (resolvedWordEntry.durationMs * speedMultiplier).toLong()
-        val popEaseBackDurMs = (POP_EASE_BACK_MS * speedMultiplier).toLong().coerceAtLeast(1L)
-        val isTypewriter = template.displayMode == DisplayMode.TYPEWRITER || template.id == "typewriter"
+        val defaultEntryDur = if (resolvedWordEntry == WordEntryAnimation.SLIDE_UP && template.wordSlideUpPx > 0f) {
+            140L
+        } else {
+            resolvedWordEntry.durationMs
+        }
+        val wordEntryDurMs = (defaultEntryDur * speedMultiplier).toLong().coerceAtMost(MAX_TRANSITION_MS)
+        val popEaseBackDurMs = (POP_EASE_BACK_MS * speedMultiplier).toLong().coerceIn(1L, MAX_TRANSITION_MS)
+        val isTypewriter = template.typewriterEffect || template.displayMode == DisplayMode.TYPEWRITER || template.id == "typewriter"
         val typewriterCursorOn = isTypewriter && ((timeMs / 450L) % 2L == 0L)
 
-        val isPairedFastSingleWord = isSingleWordMode && group.words.size > 1
-
-        // Level (b): Per-word reveal & entry state
+        // Level (b): Per-word reveal & active word state
         val states = ArrayList<WordTimelineState>(group.words.size)
         for (k in group.words.indices) {
             val w = group.words[k]
@@ -229,7 +249,6 @@ object CaptionTimeline {
             val isWordActive = (k == activeWordIndex)
 
             val visible = when {
-                isPairedFastSingleWord -> timeMs >= groupStart
                 isSingleWordMode -> isWordActive && timeMs >= wStart
                 resolvedReveal == WordRevealMode.WORD_BY_WORD -> timeMs >= wStart
                 else -> true
@@ -262,6 +281,7 @@ object CaptionTimeline {
             var wordProgress = 0f
             var visibleCharCount: Int? = null
             var showTypewriterCursor = false
+            var wordWobbleDeg = 0f
 
             // 1. Template per-word reveal animation (Typewriter or WORD_BY_WORD / SINGLE_WORD)
             if (isTypewriter) {
@@ -277,7 +297,8 @@ object CaptionTimeline {
                 val len = countGraphemes(w.text).coerceAtLeast(1)
                 visibleCharCount = kotlin.math.ceil(frac * len).toInt().coerceIn(1, len)
                 wordProgress = frac
-                showTypewriterCursor = isWordActive && typewriterCursorOn
+                val finishedTypingGroup = (k == group.words.lastIndex && timeMs >= typeEndMs)
+                showTypewriterCursor = isWordActive && !finishedTypingGroup && typewriterCursorOn
             } else if (resolvedReveal == WordRevealMode.WORD_BY_WORD) {
                 val elapsedWordMs = (timeMs - wStart).coerceAtLeast(0L)
                 wordProgress = if (wordEntryDurMs <= 0L) {
@@ -285,64 +306,159 @@ object CaptionTimeline {
                 } else {
                     (elapsedWordMs.toFloat() / wordEntryDurMs.toFloat()).coerceIn(0f, 1f)
                 }
+                val eased = easeOutCubic(wordProgress)
 
                 when (resolvedWordEntry) {
                     WordEntryAnimation.NONE -> Unit
                     WordEntryAnimation.FADE -> {
-                        wordAlpha *= wordProgress
+                        wordAlpha *= eased
                     }
                     WordEntryAnimation.POP -> {
-                        val popCurve = if (wordProgress < 0.7f) {
-                            0.80f + 0.26f * (wordProgress / 0.7f)
+                        val startScale = if (template.entryStartScale < 0.99f) template.entryStartScale else 0.80f
+                        val peakScale = if (template.entryBounce) 1.04f else 1.06f
+                        val popCurve = if (wordProgress < 0.65f) {
+                            val t = easeOutCubic(wordProgress / 0.65f)
+                            startScale + (peakScale - startScale) * t
                         } else {
-                            1.06f - 0.06f * ((wordProgress - 0.7f) / 0.3f)
+                            val t = easeOutCubic((wordProgress - 0.65f) / 0.35f)
+                            peakScale - (peakScale - 1.0f) * t
                         }
                         wordScale *= popCurve
-                        wordAlpha *= (wordProgress * 2.5f).coerceIn(0f, 1f)
+                        wordAlpha *= easeOutCubic((wordProgress * 2.5f).coerceIn(0f, 1f))
                     }
                     WordEntryAnimation.SLIDE_UP -> {
-                        val eased = 1f - (1f - wordProgress) * (1f - wordProgress)
-                        wordTranslateY += (1f - eased) * 0.022f
-                        wordAlpha *= wordProgress
+                        val slideOffsetNorm = if (template.wordSlideUpPx > 0f) {
+                            template.wordSlideUpPx / 1920f
+                        } else {
+                            0.008f
+                        }
+                        wordTranslateY += (1f - eased) * slideOffsetNorm
+                        wordAlpha *= eased
                     }
                     WordEntryAnimation.BOUNCE -> {
-                        wordTranslateY += -sin(wordProgress * PI.toFloat()) * 0.018f
-                        wordAlpha *= (wordProgress * 3f).coerceIn(0f, 1f)
+                        wordTranslateY += -sin(eased * PI.toFloat()) * 0.014f
+                        wordAlpha *= easeOutCubic((wordProgress * 3f).coerceIn(0f, 1f))
                     }
                     WordEntryAnimation.WIPE -> {
-                        wordWipe = wordProgress
+                        wordWipe = eased
                     }
                 }
             }
 
-            // 2. Active-word SCALE boost (pop template: 1.15x while active, eases back to 1.0x over 120ms when next word starts)
+            // 2. Active-word SCALE boost (Bold Outline 1.12x / Pop Scale 1.30x -> 1.25x -> 1.0x)
             if (resolvedActiveWordMode == ActiveWordMode.SCALE) {
+                val restScale = if (template.activePopScale > 1.01f) template.activePopScale else POP_ACTIVE_SCALE
+                val peakScale = maxOf(restScale, template.activeOvershootScale)
+                val popDur = (template.activePopMs * speedMultiplier).toLong().coerceIn(40L, MAX_TRANSITION_MS)
                 if (isWordActive) {
-                    wordScale *= POP_ACTIVE_SCALE
+                    val sinceActive = (timeMs - wStart).coerceAtLeast(0L)
+                    val pFrac = (sinceActive.toFloat() / popDur.toFloat()).coerceIn(0f, 1f)
+                    wordScale *= if (peakScale > restScale + 0.005f) {
+                        if (pFrac < 0.60f) {
+                            val t = easeOutCubic(pFrac / 0.60f)
+                            1.0f + (peakScale - 1.0f) * t
+                        } else {
+                            val t = easeOutCubic((pFrac - 0.60f) / 0.40f)
+                            peakScale - (peakScale - restScale) * t
+                        }
+                    } else {
+                        1.0f + (restScale - 1.0f) * easeOutCubic(pFrac)
+                    }
+                    wordProgress = maxOf(wordProgress, pFrac)
                 } else if (k < activeWordIndex && k < group.words.lastIndex) {
                     val nextStart = effectiveStarts[k + 1]
                     val sinceNext = timeMs - nextStart
                     if (sinceNext in 0L..popEaseBackDurMs) {
                         val backFrac = (sinceNext.toFloat() / popEaseBackDurMs.toFloat()).coerceIn(0f, 1f)
-                        val easedBack = 1f - (1f - backFrac) * (1f - backFrac)
-                        wordScale *= (POP_ACTIVE_SCALE - (POP_ACTIVE_SCALE - 1.0f) * easedBack)
+                        val easedBack = easeOutCubic(backFrac)
+                        wordScale *= (restScale - (restScale - 1.0f) * easedBack)
                     }
                 }
             }
 
-            // 3. Typographic template: key word pops 0.85x -> 1.0x over 140ms at ITS OWN start; connecting words stay static
-            if (isTypographic && k in resolvedTypographicKeys) {
-                val popDurMs = (TYPED_KEY_POP_MS * speedMultiplier).toLong().coerceAtLeast(1L)
+            // 3. Stacked Key Word: key word pops 0.80x -> 1.0x eased over 150ms at its own start; connecting words fade gently
+            if (isStackedKeyWord && k in resolvedKeyIndices) {
+                val popDurMs = (template.activePopMs.coerceIn(80L, MAX_TRANSITION_MS) * speedMultiplier).toLong().coerceAtLeast(1L)
                 val popProg = if (timeMs < wStart) {
                     0f
                 } else {
-                    ((timeMs - wStart).toFloat() / popDurMs.toFloat()).coerceIn(0f, 1f)
+                    easeOutCubic(((timeMs - wStart).toFloat() / popDurMs.toFloat()).coerceIn(0f, 1f))
                 }
-                wordScale *= (0.85f + 0.15f * popProg)
+                val startScale = template.entryStartScale.coerceIn(0.75f, 0.98f)
+                wordScale *= (startScale + (1.0f - startScale) * popProg)
                 wordProgress = maxOf(wordProgress, popProg)
             }
 
-            // 4. Explicit per-word WordStyle.entryAnimation & WordStyle.animationSpeed
+            // 4. Damped Wobble (#14 Retro Comic +/-3 deg on entry/activation)
+            if (template.wobbleDeg > 0f && template.wobbleMs > 0L && timeMs >= wStart) {
+                val wobbleDur = (template.wobbleMs * speedMultiplier).toLong().coerceIn(40L, MAX_TRANSITION_MS)
+                val elapsed = (timeMs - wStart).coerceAtLeast(0L)
+                if (elapsed <= wobbleDur) {
+                    val prog = (elapsed.toFloat() / wobbleDur.toFloat()).coerceIn(0f, 1f)
+                    wordWobbleDeg = sin(prog * 2f * PI.toFloat()) * (1f - prog) * template.wobbleDeg
+                    wordProgress = maxOf(wordProgress, prog)
+                }
+            }
+
+            // 5. Color crossfade / hard-cut / karaoke sweep / glow / gradient progress
+            val colorBlendFraction = if (isWordActive) {
+                when {
+                    template.hardCutMs > 0L -> {
+                        val cutDur = (template.hardCutMs * speedMultiplier).toLong().coerceIn(1L, MAX_TRANSITION_MS)
+                        if ((timeMs - wStart) >= 0L) easeOutCubic(((timeMs - wStart).toFloat() / cutDur.toFloat()).coerceIn(0f, 1f)) else 1f
+                    }
+                    template.wordFadeBetweenMs > 0L -> {
+                        val fadeDur = (template.wordFadeBetweenMs * speedMultiplier).toLong().coerceIn(1L, MAX_TRANSITION_MS)
+                        easeOutCubic(((timeMs - wStart).coerceAtLeast(0L).toFloat() / fadeDur.toFloat()).coerceIn(0f, 1f))
+                    }
+                    else -> {
+                        val quickFade = (85L * speedMultiplier).toLong().coerceAtLeast(1L)
+                        easeOutCubic(((timeMs - wStart).coerceAtLeast(0L).toFloat() / quickFade.toFloat()).coerceIn(0f, 1f))
+                    }
+                }
+            } else {
+                1f
+            }
+
+            val karaokeFillFraction = if (template.karaokeSweep) {
+                when {
+                    timeMs < wStart -> 0f
+                    isWordActive -> {
+                        val sweepEnd = if (k < group.words.lastIndex) {
+                            minOf(effectiveStarts[k + 1], maxOf(wEnd, wStart + 60L))
+                        } else {
+                            maxOf(wEnd, wStart + 80L)
+                        }
+                        val dur = (sweepEnd - wStart).coerceAtLeast(1L)
+                        ((timeMs - wStart).toFloat() / dur.toFloat()).coerceIn(0f, 1f)
+                    }
+                    k < activeWordIndex -> 1f
+                    else -> 0f
+                }
+            } else {
+                0f
+            }
+
+            val glowAlpha = if (!template.activeGlowOnly) {
+                1f
+            } else if (isWordActive) {
+                val glowFadeIn = (120L * speedMultiplier).toLong().coerceAtLeast(1L)
+                easeOutCubic(((timeMs - wStart).coerceAtLeast(0L).toFloat() / glowFadeIn.toFloat()).coerceIn(0f, 1f))
+            } else if (k < activeWordIndex && k < group.words.lastIndex) {
+                val sinceNext = (timeMs - effectiveStarts[k + 1]).coerceAtLeast(0L)
+                val glowFadeOut = (100L * speedMultiplier).toLong().coerceAtLeast(1L)
+                (1f - easeOutCubic((sinceNext.toFloat() / glowFadeOut.toFloat()).coerceIn(0f, 1f))).coerceIn(0f, 1f)
+            } else {
+                0f
+            }
+
+            val gradientAlpha = if (template.gradientTopColor != null && template.gradientBottomColor != null && isWordActive) {
+                colorBlendFraction
+            } else {
+                0f
+            }
+
+            // 6. Explicit per-word WordStyle.entryAnimation & WordStyle.animationSpeed
             val wsAnim = w.style?.entryAnimation ?: EntryAnimation.NONE
             if (wsAnim != EntryAnimation.NONE) {
                 val wsSpeedMult = (w.style?.animationSpeed ?: (overrides?.animationSpeed ?: AnimationSpeed.NORMAL)).multiplier
@@ -350,12 +466,12 @@ object CaptionTimeline {
                     EntryAnimation.FADE -> 140L
                     EntryAnimation.POP_IN -> 160L
                     EntryAnimation.SLIDE_UP -> 140L
-                    EntryAnimation.BOUNCE -> 200L
-                    EntryAnimation.SHAKE -> 220L
-                    EntryAnimation.ZOOM_IN -> 180L
+                    EntryAnimation.BOUNCE -> 180L
+                    EntryAnimation.SHAKE -> 180L
+                    EntryAnimation.ZOOM_IN -> 160L
                     EntryAnimation.NONE -> 0L
                 }
-                val wsDurMs = (baseDur * wsSpeedMult).toLong().coerceAtLeast(1L)
+                val wsDurMs = (baseDur * wsSpeedMult).toLong().coerceIn(1L, MAX_TRANSITION_MS)
                 val wsProg = if (timeMs < wStart) {
                     0f
                 } else {
@@ -363,30 +479,30 @@ object CaptionTimeline {
                 }
                 if (timeMs >= wStart) {
                     wordProgress = maxOf(wordProgress, wsProg)
+                    val easedWs = easeOutCubic(wsProg)
                     when (wsAnim) {
                         EntryAnimation.POP_IN -> {
                             wordScale *= if (resolvedReveal == WordRevealMode.WORD_BY_WORD) {
-                                1.0f + 0.14f * sin(wsProg * PI.toFloat())
+                                1.0f + 0.14f * sin(easedWs * PI.toFloat())
                             } else {
-                                1.0f + 0.22f * sin(wsProg * PI.toFloat())
+                                1.0f + 0.22f * sin(easedWs * PI.toFloat())
                             }
                         }
                         EntryAnimation.ZOOM_IN -> {
-                            wordScale *= (1.0f + 0.30f * sin(wsProg * PI.toFloat()))
+                            wordScale *= (1.0f + 0.25f * sin(easedWs * PI.toFloat()))
                         }
                         EntryAnimation.BOUNCE -> {
-                            wordTranslateY += -sin(wsProg * PI.toFloat()) * 0.018f
+                            wordTranslateY += -sin(easedWs * PI.toFloat()) * 0.016f
                         }
                         EntryAnimation.SHAKE -> {
-                            wordTranslateX += sin(wsProg * 4f * PI.toFloat()) * (1f - wsProg) * 0.014f
+                            wordTranslateX += sin(wsProg * 4f * PI.toFloat()) * (1f - wsProg) * 0.012f
                         }
                         EntryAnimation.FADE -> {
-                            wordAlpha *= wsProg
+                            wordAlpha *= easedWs
                         }
                         EntryAnimation.SLIDE_UP -> {
-                            val eased = 1f - (1f - wsProg) * (1f - wsProg)
-                            wordTranslateY += (1f - eased) * 0.022f
-                            wordAlpha *= (0.25f + 0.75f * wsProg)
+                            wordTranslateY += (1f - easedWs) * 0.016f
+                            wordAlpha *= (0.25f + 0.75f * easedWs)
                         }
                         EntryAnimation.NONE -> Unit
                     }
@@ -412,7 +528,12 @@ object CaptionTimeline {
                     effectiveStartMs = wStart,
                     effectiveEndMs = wEnd,
                     visibleCharCount = visibleCharCount,
-                    showTypewriterCursor = showTypewriterCursor
+                    showTypewriterCursor = showTypewriterCursor,
+                    wobbleDeg = wordWobbleDeg,
+                    glowAlpha = glowAlpha,
+                    gradientAlpha = gradientAlpha,
+                    karaokeFillFraction = karaokeFillFraction,
+                    colorBlendFraction = colorBlendFraction
                 )
             )
         }
@@ -424,7 +545,9 @@ object CaptionTimeline {
             groupScale = groupScale,
             groupTranslateY = groupTranslateY,
             groupWipeFraction = groupWipeFraction,
-            wordStates = states
+            wordStates = states,
+            prevActiveWordIndex = prevActiveWordIndex,
+            slidingBoxProgress = slidingBoxProgress
         )
     }
 
@@ -486,7 +609,7 @@ object CaptionTimingChecker {
         val effectiveMaxWords = if (template.groupMode == CaptionGroupMode.SINGLE_WORD) {
             1
         } else {
-            (overrides?.maxWordsPerGroup ?: wordsPerCaption ?: template.maxWords).coerceIn(1, 6)
+            (overrides?.maxWordsPerGroup ?: wordsPerCaption ?: template.maxWords).coerceIn(2, 4)
         }
         val effTemplate = if (effectiveMaxWords != template.maxWords) {
             template.copy(maxWords = effectiveMaxWords)
@@ -500,7 +623,8 @@ object CaptionTimingChecker {
             manualBreaks = manualBreaks,
             syncMs = effectiveSyncMs,
             is916 = is916,
-            wordsPerCaption = wordsPerCaption
+            wordsPerCaption = wordsPerCaption,
+            removePunctuation = overrides?.removePunctuation ?: (overrides?.showPunctuation?.let { !it } ?: true)
         )
 
         val violations = mutableListOf<CaptionTimingViolation>()
@@ -533,28 +657,40 @@ object CaptionTimingChecker {
         val isSingleWordMode = effTemplate.groupMode == CaptionGroupMode.SINGLE_WORD || effTemplate.maxWords == 1
         val resolvedReveal = if (isSingleWordMode) WordRevealMode.WORD_BY_WORD else (overrides?.wordReveal ?: effTemplate.wordReveal)
 
-        // Check group disjointness & SINGLE_WORD (1 word or 2-word fast-speech pair) grouping
+        // Check group disjointness + 40ms gap & SINGLE_WORD grouping
         for (gIdx in groups.indices) {
             val g = groups[gIdx]
-            if (isSingleWordMode && g.words.size !in 1..2) {
+            if (isSingleWordMode && g.words.size != 1) {
                 violations.add(
                     CaptionTimingViolation(
                         wordText = g.text,
                         timeMs = g.startMs,
                         rule = "Single-word group size",
-                        details = "Expected 1 or 2 words (fast-speech pair) in group, found ${g.words.size}"
+                        details = "Expected 1 word in group, found ${g.words.size}"
                     )
                 )
             }
-            if (gIdx > 0 && g.startMs <= groups[gIdx - 1].endMs) {
-                violations.add(
-                    CaptionTimingViolation(
-                        wordText = g.words.firstOrNull()?.text ?: g.text,
-                        timeMs = g.startMs,
-                        rule = "Group overlap",
-                        details = "Group starts at ${g.startMs}ms <= previous group end ${groups[gIdx - 1].endMs}ms"
+            if (gIdx > 0) {
+                val gapMs = g.startMs - groups[gIdx - 1].endMs
+                if (gapMs <= 0L) {
+                    violations.add(
+                        CaptionTimingViolation(
+                            wordText = g.words.firstOrNull()?.text ?: g.text,
+                            timeMs = g.startMs,
+                            rule = "Group overlap",
+                            details = "Group starts at ${g.startMs}ms <= previous group end ${groups[gIdx - 1].endMs}ms"
+                        )
                     )
-                )
+                } else if (gapMs < CaptionGrouper.MIN_GROUP_GAP_MS) {
+                    violations.add(
+                        CaptionTimingViolation(
+                            wordText = g.words.firstOrNull()?.text ?: g.text,
+                            timeMs = g.startMs,
+                            rule = "Group gap < 40ms",
+                            details = "Gap between groups is ${gapMs}ms (< ${CaptionGrouper.MIN_GROUP_GAP_MS}ms)"
+                        )
+                    )
+                }
             }
         }
 
@@ -643,7 +779,7 @@ object CaptionTimingChecker {
 
                 if (isSingleWordMode) {
                     val visCount = s1.wordStates.count { it.visible }
-                    val expectedVis = if (g.words.size > 1) g.words.size else 1
+                    val expectedVis = 1
                     if (s1.wordStates.isNotEmpty() && t >= s1.wordStates[0].effectiveStartMs && visCount != expectedVis) {
                         violations.add(
                             CaptionTimingViolation(

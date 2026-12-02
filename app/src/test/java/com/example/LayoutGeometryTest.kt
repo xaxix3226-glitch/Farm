@@ -354,4 +354,97 @@ class LayoutGeometryTest {
         assertEquals(40f, rotated.cornerRadiusDp, 0.01f)
         assertTrue(rotated.cornerRadiusPx > 0f)
     }
+
+    @Test
+    fun testCanvasLayout_nineSixteenInSixteenNine_reachesTopAndBottomAndMatchesExportRect() {
+        val cover = com.example.util.computeCanvasPlacement(
+            window = VideoWindow(scale = 99f),
+            srcW = 1080,
+            srcH = 1920,
+            dstW = 1920,
+            dstH = 1080
+        ).coverScale
+        assertEquals((1920f / (1080f * 1080f / 1920f)), cover, 0.01f)
+
+        val topPlacement = com.example.util.computeCanvasPlacement(
+            window = VideoWindow(scale = cover, panX = 0.5f, panY = 0f),
+            srcW = 1080,
+            srcH = 1920,
+            dstW = 1920,
+            dstH = 1080
+        )
+        assertEquals(0f, topPlacement.dstLeft, 0.5f)
+        assertEquals(1920f, topPlacement.dstRight, 0.5f)
+        assertEquals(0f, topPlacement.dstTop, 0.5f)
+        assertEquals(topPlacement.dstHeight, topPlacement.dstBottom, 0.5f)
+        assertEquals(0f, topPlacement.clampedCenterNormY, 0.001f)
+
+        val bottomPlacement = com.example.util.computeCanvasPlacement(
+            window = VideoWindow(scale = cover, panX = 0.5f, panY = 1f),
+            srcW = 1080,
+            srcH = 1920,
+            dstW = 1920,
+            dstH = 1080
+        )
+        assertEquals(1080f, bottomPlacement.dstBottom, 0.5f)
+        assertEquals(1080f - bottomPlacement.dstHeight, bottomPlacement.dstTop, 0.5f)
+        assertEquals(1f, bottomPlacement.clampedCenterNormY, 0.001f)
+
+        val midPlacement = com.example.util.computeCanvasPlacement(
+            window = VideoWindow(scale = cover, panX = 0.5f, panY = 0.25f),
+            srcW = 1080,
+            srcH = 1920,
+            dstW = 1920,
+            dstH = 1080
+        )
+        assertEquals(0.25f, midPlacement.clampedCenterNormY, 0.001f)
+
+        // Preview rect (computeCanvasPlacement) and export rect (layoutRects FOREGROUND) must match exactly
+        val exportCalc = layoutRects(
+            layout = Layout.Canvas(window = VideoWindow(scale = cover, panX = 0.5f, panY = 0.25f)),
+            srcW = 1080,
+            srcH = 1920,
+            dstW = 1920,
+            dstH = 1080,
+            aspect = AspectRatio.SIXTEEN_NINE
+        )
+        val fg = exportCalc.layers.first { it.type == LayerType.FOREGROUND }
+        assertEquals(midPlacement.dstLeft, fg.dstLeft, 0.01f)
+        assertEquals(midPlacement.dstTop, fg.dstTop, 0.01f)
+        assertEquals(midPlacement.dstRight, fg.dstRight, 0.01f)
+        assertEquals(midPlacement.dstBottom, fg.dstBottom, 0.01f)
+    }
+
+    @Test
+    fun testCanvasLayout_sixteenNineInNineSixteen_pansLeftToRight() {
+        val cover = com.example.util.computeCanvasPlacement(
+            window = VideoWindow(scale = 99f),
+            srcW = 1920,
+            srcH = 1080,
+            dstW = 1080,
+            dstH = 1920
+        ).coverScale
+
+        val leftEdge = com.example.util.computeCanvasPlacement(
+            window = VideoWindow(scale = cover, panX = 0f, panY = 0.5f),
+            srcW = 1920,
+            srcH = 1080,
+            dstW = 1080,
+            dstH = 1920
+        )
+        assertEquals(0f, leftEdge.dstLeft, 0.5f)
+        assertEquals(leftEdge.dstWidth, leftEdge.dstRight, 0.5f)
+        assertEquals(0f, leftEdge.clampedCenterNormX, 0.001f)
+
+        val rightEdge = com.example.util.computeCanvasPlacement(
+            window = VideoWindow(scale = cover, panX = 1f, panY = 0.5f),
+            srcW = 1920,
+            srcH = 1080,
+            dstW = 1080,
+            dstH = 1920
+        )
+        assertEquals(1080f, rightEdge.dstRight, 0.5f)
+        assertEquals(1080f - rightEdge.dstWidth, rightEdge.dstLeft, 0.5f)
+        assertEquals(1f, rightEdge.clampedCenterNormX, 0.001f)
+    }
 }

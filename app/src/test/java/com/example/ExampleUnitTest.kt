@@ -57,5 +57,36 @@ class ExampleUnitTest {
             assertTrue(w.endMs > w.startMs)
         }
     }
+
+    @Test
+    fun wordCleaner_zeroGapWords_neverGlueTogether() {
+        val tokens = listOf("So", "basically", "what", "I'm", "saying", "there", "is", "we", "need", "to", "fall")
+        val raw = tokens.mapIndexed { index, text ->
+            val start = index * 200L
+            Word(text = text, startMs = start, endMs = start + 200L)
+        }
+
+        val cleaned = WordCleaner.cleanWords(raw)
+
+        assertEquals(tokens, cleaned.map { it.text })
+        assertEquals(11, cleaned.size)
+    }
+
+    @Test
+    fun wordCleaner_onlyMergesApostropheContractionFragmentsAndPunctuation() {
+        val raw = listOf(
+            Word("I", 0L, 100L),
+            Word("'m", 100L, 200L),
+            Word("glad", 200L, 400L),
+            Word("it", 400L, 500L),
+            Word("’s", 500L, 600L),
+            Word("done", 600L, 800L),
+            Word(".", 800L, 850L)
+        )
+
+        val cleaned = WordCleaner.cleanWords(raw)
+
+        assertEquals(listOf("I'm", "glad", "it’s", "done."), cleaned.map { it.text })
+    }
 }
 

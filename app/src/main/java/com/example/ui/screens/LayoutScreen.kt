@@ -73,7 +73,6 @@ import com.example.domain.caption.BuiltInTemplates
 import com.example.domain.caption.CaptionRenderer
 import com.example.domain.layout.SharpnessMeter
 import com.example.domain.layout.SharpnessTipAction
-import com.example.domain.layout.SpeakerTracker
 import com.example.domain.model.Background
 import com.example.domain.model.VideoWindow
 import com.example.domain.model.toCanvasLayout
@@ -127,8 +126,6 @@ fun LayoutScreen(
     val currentPositionMs by viewModel.clipPlayer.currentPositionMs.collectAsState()
     val clipTranscriptionState by viewModel.clipTranscriptionState.collectAsState()
     val layoutGestureHudActive by viewModel.layoutGestureHudActive.collectAsState()
-    val isDetectingSpeaker by viewModel.isDetectingSpeaker.collectAsState()
-    val speakerTrackingNotice by viewModel.speakerTrackingNotice.collectAsState()
     val currentJob = job ?: return
 
     val settings = currentJob.settings
@@ -169,20 +166,6 @@ fun LayoutScreen(
             outW = outDims.first,
             outH = outDims.second
         )
-    }
-
-    val relTimeMs = remember(activeClip?.startMs, currentPositionMs) {
-        if (activeClip != null) (currentPositionMs - activeClip.startMs).coerceAtLeast(0L) else currentPositionMs
-    }
-    val speakerCache = activeClip?.speakerTrackCache
-    val speakerKeyframes = speakerCache?.keyframes.orEmpty()
-    val detectedFacesAtPlayhead = remember(speakerCache, relTimeMs) {
-        SpeakerTracker.facesAtTime(speakerCache, relTimeMs)?.faces.orEmpty()
-    }
-    val selectedAnchor = remember(activeClip?.selectedSpeakerAnchorX, activeClip?.selectedSpeakerAnchorY, speakerCache) {
-        val ax = activeClip?.selectedSpeakerAnchorX ?: speakerCache?.anchorX
-        val ay = activeClip?.selectedSpeakerAnchorY ?: speakerCache?.anchorY
-        if (ax != null && ay != null) ax to ay else null
     }
 
     var showSafeZones by remember { mutableStateOf(false) }
@@ -261,7 +244,7 @@ fun LayoutScreen(
                     throwable = e,
                     userMessage = "Photo Picker unavailable for background image, using file browser: ${e.localizedMessage}",
                     severity = AppErrorSeverity.WARNING,
-                    showBanner = false
+                    showBanner = true
                 )
                 imageDocumentLauncher.launch(arrayOf("image/*"))
             }
@@ -285,6 +268,8 @@ fun LayoutScreen(
             CaptionsStatusBanner(
                 state = clipTranscriptionState,
                 onRetry = { viewModel.retryCaptions() },
+                onOpenSettings = { viewModel.openSettings() },
+                onUseOnDevice = { viewModel.switchToOnDeviceTranscription() },
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 2.dp)
@@ -430,16 +415,11 @@ fun LayoutScreen(
                     captionPosX = resolvedPosX,
                     captionPosY = resolvedPosY,
                     onSampledLuminance = { sampledLuminance = it },
-                    clipRelativeTimeMs = relTimeMs,
-                    speakerKeyframes = speakerKeyframes,
-                    detectedFaces = detectedFacesAtPlayhead,
-                    selectedSpeakerId = activeClip?.selectedSpeakerId ?: speakerCache?.chosenTrackingId,
-                    selectedSpeakerAnchor = selectedAnchor,
-                    onSelectSpeakerFace = { face -> viewModel.selectSpeakerFace(face) },
                     modifier = Modifier.fillMaxSize()
                 ) {
-                    // Captions overlay
-                    if (settings.captionSettings.enabled && realWords.isNotEmpty() && !layoutGestureHudActive) {
+                    // Captions & Hook overlay
+                    val hasActiveHook = activeClip?.hookTitle?.enabled == true && activeClip.hookTitle.text.isNotBlank()
+                    if (((settings.captionSettings.enabled && realWords.isNotEmpty()) || hasActiveHook) && !layoutGestureHudActive) {
                         val template = remember(settings.captionSettings.templateId) {
                             BuiltInTemplates.getById(settings.captionSettings.templateId)
                         }
@@ -460,7 +440,8 @@ fun LayoutScreen(
                                 frameH = size.height.toInt(),
                                 overrides = activeOverrides,
                                 hookTitle = activeClip?.hookTitle,
-                                backgroundLuminance = if (resolvedAutoContrast) sampledLuminance else null
+                                backgroundLuminance = if (resolvedAutoContrast) sampledLuminance else null,
+                                clipDurationMs = activeClip?.let { (it.endMs - it.startMs).coerceAtLeast(100L) }
                             )
                         }
                     }
@@ -903,134 +884,7 @@ fun LayoutScreen(
                         }
                     }
 
-                    // 3. Follow Speaker toggle
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(Raised)
-                            .border(1.dp, DividerColor, RoundedCornerShape(12.dp))
-                            .clickable { viewModel.setFollowSpeaker(!canvasLayout.followSpeaker) }
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.CenterFocusStrong,
-                                contentDescription = null,
-                                tint = if (canvasLayout.followSpeaker) Accent else TextSecondary,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Column {
-                                val relTime = if (activeClip != null) (currentPositionMs - activeClip.startMs).coerceAtLeast(0L) else currentPositionMs
-                                val frameFacesCount = SpeakerTracker.facesAtTime(activeClip?.speakerTrackCache, relTime)?.faces?.size ?: 0
-                                Text(
-                                    text = "Follow speaker",
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = TextPrimary
-                                )
-                                Text(
-                                    text = when {
-                                        isDetectingSpeaker -> "Detecting faces across clip..."
-                                        canvasLayout.followSpeaker && frameFacesCount > 1 -> "$frameFacesCount faces detected · tap a face box to track"
-                                        else -> "Auto-center vertical frame on detected face"
-                                    },
-                                    fontSize = 11.sp,
-                                    color = TextSecondary
-                                )
-                            }
-                        }
-                        if (isDetectingSpeaker) {
-                            CircularProgressIndicator(
-                                color = Accent,
-                                strokeWidth = 2.dp,
-                                modifier = Modifier
-                                    .size(18.dp)
-                                    .padding(end = 6.dp)
-                            )
-                        }
-                        Switch(
-                            checked = canvasLayout.followSpeaker,
-                            onCheckedChange = { enabled -> viewModel.setFollowSpeaker(enabled) },
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = Ground,
-                                checkedTrackColor = Accent,
-                                uncheckedThumbColor = TextSecondary,
-                                uncheckedTrackColor = Surface
-                            ),
-                            modifier = Modifier.testTag("layout_follow_speaker_switch")
-                        )
-                    }
-
-                    val activeSpeakerNotice = speakerTrackingNotice
-                        ?: activeClip?.speakerTrackCache?.fallbackMessage?.takeIf { canvasLayout.followSpeaker }
-                    if (canvasLayout.followSpeaker && !activeSpeakerNotice.isNullOrBlank()) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(ErrorRed.copy(alpha = 0.12f))
-                                .border(1.dp, ErrorRed.copy(alpha = 0.4f), RoundedCornerShape(10.dp))
-                                .padding(horizontal = 12.dp, vertical = 8.dp)
-                                .testTag("layout_speaker_fallback_notice")
-                        ) {
-                            Text(
-                                text = activeSpeakerNotice,
-                                fontSize = 12.sp,
-                                color = TextPrimary
-                            )
-                        }
-                    }
-
-                    if (canvasLayout.followSpeaker && detectedFacesAtPlayhead.size > 1) {
-                        val chosenAtPlayhead = SpeakerTracker.chooseTargetFace(
-                            faces = detectedFacesAtPlayhead,
-                            preferredTrackingId = activeClip?.selectedSpeakerId ?: speakerCache?.chosenTrackingId,
-                            anchorX = selectedAnchor?.first,
-                            anchorY = selectedAnchor?.second
-                        )
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState())
-                                .testTag("layout_speaker_chips_row")
-                        ) {
-                            detectedFacesAtPlayhead.forEachIndexed { idx, face ->
-                                val selected = face == chosenAtPlayhead
-                                Box(
-                                    modifier = Modifier
-                                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(if (selected) Accent.copy(alpha = 0.16f) else Raised)
-                                        .border(
-                                            width = if (selected) 1.5.dp else 1.dp,
-                                            color = if (selected) Accent else DividerColor,
-                                            shape = RoundedCornerShape(10.dp)
-                                        )
-                                        .clickable { viewModel.selectSpeakerFace(face) }
-                                        .padding(horizontal = 12.dp, vertical = 10.dp)
-                                        .testTag("layout_speaker_chip_$idx"),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = "Speaker ${idx + 1}",
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = if (selected) Accent else TextPrimary
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    // 4. Corners slider (0..40 dp)
+                    // 3. Corners slider (0..40 dp)
                     DesignSystemSlider(
                         label = "Corners",
                         value = window.cornerRadiusDp.coerceIn(0f, 40f),

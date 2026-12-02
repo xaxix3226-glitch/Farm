@@ -270,13 +270,13 @@ class CaptionGenerationImprovementsTest {
             groups3.all { it.words.size >= 2 }
         )
 
-        // With wordsPerCaption = 1 on multi-word template, single-word groups ARE allowed
+        // Multi-word templates always keep 2-4 words per group even when wordsPerCaption=1
         val groups1 = CaptionGrouper.group(
             words = words,
             template = cleanTemplate,
             wordsPerCaption = 1
         )
-        assertTrue(groups1.all { it.words.size == 1 })
+        assertTrue(groups1.all { it.words.size in 2..4 })
 
         // SINGLE_WORD template ignores wordsPerCaption = 5 and still shows 1 word per group
         val singleTemplate = BuiltInTemplates.TEMPLATES.first { it.groupMode == CaptionGroupMode.SINGLE_WORD }
@@ -360,12 +360,10 @@ class CaptionGenerationImprovementsTest {
     }
 
     @Test
-    fun captionsScreen_showsLanguageLowConfidenceEmptySpeechManualAddAndFontWordsPerCaption() {
+    fun captionsScreen_shows3TabsManualAddAndHalfSheetFontPicker() {
         val vm = prepareMultiClipViewModel(emptyList())
         val emptyJob = vm.currentJob.value!!
         val emptyClip = emptyJob.clips.first().copy(
-            detectedLanguageCode = "es",
-            detectedLanguageConfidence = 0.42f,
             transcriptHash = JobDependencyMap.computeTranscriptHash(emptyJob.sourceUri, emptyJob.clips.first(), emptyJob.settings),
             sourceHash = JobDependencyMap.computeSourceHash(emptyJob.sourceUri, emptyJob.clips.first())
         )
@@ -379,39 +377,29 @@ class CaptionGenerationImprovementsTest {
         }
         composeTestRule.waitForIdle()
 
-        // Empty speech card + Add captions manually button
-        composeTestRule.onNodeWithTag("captions_no_speech_card").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithText("No speech detected in this clip").assertIsDisplayed()
+        // 3 tabs only: Templates, Font, Highlight (no Words per screen)
+        composeTestRule.onNodeWithTag("captions_tab_templates").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("captions_tab_font").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("captions_tab_highlight").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Words per screen", substring = true).assertDoesNotExist()
+        composeTestRule.onNodeWithText("Words per caption", substring = true).assertDoesNotExist()
+
+        // Add manual captions from Templates tab when clip has no words
         composeTestRule.onNodeWithTag("captions_add_manual_button").performClick()
         composeTestRule.waitForIdle()
-
         composeTestRule.onNodeWithTag("manual_caption_input").performTextInput("Hello from manual captions")
         composeTestRule.onNodeWithTag("manual_caption_save_button").performClick()
         composeTestRule.waitForIdle()
-
-        // Manual words created + Low confidence banner now visible with >0 words
         assertEquals(4, vm.currentJob.value!!.clips.first().words.size)
-        composeTestRule.onNodeWithTag("captions_low_confidence_language_banner").performScrollTo().assertIsDisplayed()
 
-        // Language selector opens & updates languageCode
-        composeTestRule.onNodeWithTag("captions_language_selector").performScrollTo().performClick()
-        composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithTag("language_option_ar").performScrollTo().performClick()
-        composeTestRule.waitForIdle()
-        assertEquals("ar", vm.currentJob.value!!.settings.captionSettings.languageCode)
-
-        // Censor toggle updates captionSettings
-        composeTestRule.onNodeWithTag("captions_censor_profanity_switch").performScrollTo().performClick()
-        composeTestRule.waitForIdle()
-        assertTrue(vm.currentJob.value!!.settings.captionSettings.censorProfanity)
-
-        // Font tab exposes Words per caption control
+        // Font tab opens half-sheet font picker
         composeTestRule.onNodeWithTag("captions_tab_font").performClick()
         composeTestRule.waitForIdle()
-        assertTrue(
-            composeTestRule.onAllNodesWithText("Words per caption", substring = false)
-                .fetchSemanticsNodes().isNotEmpty()
-        )
-        composeTestRule.onNodeWithTag("studio_words_per_caption_slider").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("studio_font_picker_button").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("font_picker_sheet").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("font_picker_done_button").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("font_picker_sheet").assertDoesNotExist()
     }
 }

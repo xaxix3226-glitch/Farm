@@ -77,8 +77,11 @@ class Prompt2RenderingAndDemoTest {
     @Test
     fun builtInTemplates_allIncludeReadabilityOutlineAndShadow() {
         BuiltInTemplates.TEMPLATES.forEach { tpl ->
-            assertTrue("Template ${tpl.id} must have outlineWidth >= 0.002f", tpl.outlineWidth >= 0.002f)
             assertTrue("Template ${tpl.id} must have shadow = true", tpl.shadow)
+            assertTrue(
+                "Template ${tpl.id} must provide readability via outline, shadow, or box",
+                tpl.outlineWidth >= 0.002f || tpl.shadowOpacity >= 0.60f || tpl.box != null
+            )
         }
         assertEquals(CaptionSafeZones.DEFAULT_SAFE_CAPTION_Y, CaptionSettings().positionY, 0.001f)
     }

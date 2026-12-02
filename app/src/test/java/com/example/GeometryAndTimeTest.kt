@@ -100,12 +100,23 @@ class GeometryAndTimeTest {
 
     @Test
     fun testBuiltInTemplatesCount() {
-        assertEquals(8, BuiltInTemplates.TEMPLATES.size)
-        assertNotNull(BuiltInTemplates.getById("typewriter"))
+        assertEquals(16, BuiltInTemplates.TEMPLATES.size)
         assertNotNull(BuiltInTemplates.getById("creator_clean"))
-        assertNotNull(BuiltInTemplates.getById("single_word_calm"))
-        assertNotNull(BuiltInTemplates.getById("single_word_bold"))
-        assertNotNull(BuiltInTemplates.getById("typographic"))
+        assertNotNull(BuiltInTemplates.getById("bold_outline"))
+        assertNotNull(BuiltInTemplates.getById("boxed_highlight"))
+        assertNotNull(BuiltInTemplates.getById("karaoke"))
+        assertNotNull(BuiltInTemplates.getById("pop_scale"))
+        assertNotNull(BuiltInTemplates.getById("neon_glow"))
+        assertNotNull(BuiltInTemplates.getById("gradient_fill"))
+        assertNotNull(BuiltInTemplates.getById("minimal_lowercase"))
+        assertNotNull(BuiltInTemplates.getById("impact_caps"))
+        assertNotNull(BuiltInTemplates.getById("stacked_key_word"))
+        assertNotNull(BuiltInTemplates.getById("typewriter"))
+        assertNotNull(BuiltInTemplates.getById("slide_up"))
+        assertNotNull(BuiltInTemplates.getById("sticker"))
+        assertNotNull(BuiltInTemplates.getById("retro_comic"))
+        assertNotNull(BuiltInTemplates.getById("editorial_italic"))
+        assertNotNull(BuiltInTemplates.getById("calm_single_word"))
     }
 
     @Test
@@ -124,9 +135,10 @@ class GeometryAndTimeTest {
         val oneWordGroups = CaptionGrouping.deriveGroups(words, DisplayMode.ONE_WORD)
         assertEquals(7, oneWordGroups.size)
 
-        // FEW_WORDS: split at punctuation or gap > 400ms (orphan "here." merged with sentence)
+        // FEW_WORDS (maxWords = 3): splits at punctuation or gap > 300ms while avoiding 1-word orphans
         val fewWordsGroups = CaptionGrouping.deriveGroups(words, DisplayMode.FEW_WORDS)
-        assertEquals(2, fewWordsGroups.size)
+        assertEquals(3, fewWordsGroups.size)
+        assertTrue(fewWordsGroups.all { it.words.size in 2..3 })
 
         val active = CaptionGrouping.findActiveGroup(fewWordsGroups, 400L)
         assertNotNull(active)

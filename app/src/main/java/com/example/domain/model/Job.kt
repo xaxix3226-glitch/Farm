@@ -106,17 +106,6 @@ sealed class FitBackground {
 }
 
 @Serializable
-enum class SpeakerSmoothness(
-    val label: String,
-    val deadZone: Float,
-    val smoothRadius: Int
-) {
-    LOW("Low", 0.012f, 2),
-    MEDIUM("Medium", 0.025f, 4),
-    HIGH("High", 0.045f, 8)
-}
-
-@Serializable
 sealed class Layout {
     @Serializable
     data class Canvas(
@@ -128,10 +117,7 @@ sealed class Layout {
             rotationDeg = 0,
             flipHorizontal = false
         ),
-        val background: Background = Background.None,
-        val followSpeaker: Boolean = false,
-        val speakerSmoothness: SpeakerSmoothness = SpeakerSmoothness.MEDIUM,
-        val showFaceBoxes: Boolean = true
+        val background: Background = Background.None
     ) : Layout()
 
     @Serializable
@@ -340,7 +326,10 @@ data class Word(
     val endMs: Long,
     val style: WordStyle? = null,
     val outsideClip: Boolean = false,
-    val censorOverride: Boolean? = null
+    val censorOverride: Boolean? = null,
+    val emoji: String? = null,
+    val isSuggestedHighlight: Boolean = false,
+    val isSuggestedEmoji: Boolean = false
 )
 
 @Serializable
@@ -365,43 +354,6 @@ data class TextCard(
     val style: TextCardStyle = TextCardStyle.RED,
     val enabled: Boolean = true,
     val auto: Boolean = true
-)
-
-@Serializable
-data class DetectedFaceBox(
-    val centerX: Float,
-    val centerY: Float,
-    val left: Float,
-    val top: Float,
-    val right: Float,
-    val bottom: Float,
-    val trackingId: Int? = null,
-    val area: Float = ((right - left).coerceAtLeast(0f) * (bottom - top).coerceAtLeast(0f))
-)
-
-@Serializable
-data class SpeakerTrackFrame(
-    val timeMs: Long,
-    val faces: List<DetectedFaceBox> = emptyList()
-)
-
-@Serializable
-data class SpeakerCropKeyframe(
-    val timeMs: Long,
-    val panX: Float,
-    val panY: Float
-)
-
-@Serializable
-data class SpeakerTrackCache(
-    val rawDetectionKey: String,
-    val sampledFrames: List<SpeakerTrackFrame> = emptyList(),
-    val keyframes: List<SpeakerCropKeyframe> = emptyList(),
-    val chosenTrackingId: Int? = null,
-    val anchorX: Float? = null,
-    val anchorY: Float? = null,
-    val hasFaces: Boolean = false,
-    val fallbackMessage: String? = null
 )
 
 @Serializable
@@ -432,10 +384,7 @@ data class Clip(
     val hasManualTranscriptEdits: Boolean = false,
     val detectedLanguageCode: String? = null,
     val detectedLanguageConfidence: Float? = null,
-    val speakerTrackCache: SpeakerTrackCache? = null,
-    val selectedSpeakerId: Int? = null,
-    val selectedSpeakerAnchorX: Float? = null,
-    val selectedSpeakerAnchorY: Float? = null
+    val geminiAnalysis: GeminiClipAnalysis = GeminiClipAnalysis()
 )
 
 @Serializable
@@ -460,24 +409,24 @@ data class Job(
     val captionStyleOverrides: CaptionStyleOverrides? = null,
     val userSavedTemplates: List<UserSavedTemplate> = emptyList(),
     val userSavedTemplatesJson: List<String> = emptyList(),
-    val recipes: List<Recipe> = emptyList()
+    val recipes: List<Recipe> = emptyList(),
+    val sourceFindClipsJobId: String? = null,
+    val sourceFindClipsMomentId: String? = null
 )
 
 fun computeClipSettingsHash(clip: Clip, settings: JobSettings): String {
     val wordSummary = clip.words.filter { !it.outsideClip }.joinToString(";") {
-        "${it.text}:${it.startMs}:${it.endMs}:${it.censorOverride}:${it.style?.textColor}:${it.style?.scale}:${it.style?.bold}:${it.style?.italic}:${it.style?.allCaps}:${it.style?.entryAnimation}:${it.style?.animationSpeed}:${it.style?.fontId}:${it.style?.isKey}"
+        "${it.text}:${it.startMs}:${it.endMs}:${it.censorOverride}:${it.emoji}:${it.style?.textColor}:${it.style?.scale}:${it.style?.bold}:${it.style?.italic}:${it.style?.allCaps}:${it.style?.entryAnimation}:${it.style?.animationSpeed}:${it.style?.fontId}:${it.style?.isKey}"
     }
     val cardsSummary = clip.textCards.joinToString(";") {
         "${it.id}:${it.startMs}:${it.durationMs}:${it.text}:${it.style}:${it.enabled}"
     }
     val breaksSummary = "${clip.manualBreaks.forcedBreaks.sorted().joinToString(",")}|${clip.manualBreaks.forcedJoins.sorted().joinToString(",")}"
-    val effectiveLayoutForHash = (clip.layoutOverride ?: settings.layout).let { l ->
-        if (l is Layout.Canvas) l.copy(showFaceBoxes = true) else l
-    }
-    val layoutSummary = "${effectiveLayoutForHash}:${clip.selectedSpeakerId}:${clip.selectedSpeakerAnchorX}:${clip.selectedSpeakerAnchorY}"
+    val layoutSummary = "${clip.layoutOverride ?: settings.layout}"
     val audioSummary = (clip.audioOverride ?: settings.audioSettings).resolvedSummary()
-    val hookSummary = "${clip.hookTitle.enabled}:${clip.hookTitle.text}:${clip.hookTitle.style}:${clip.hookTitle.durationMode}:${clip.hookTitle.positionY}"
-    val captionSummary = "${settings.captionSettings.enabled}:${settings.captionSettings.templateId}:${settings.captionSettings.fontIdOverride}:${settings.captionSettings.syncMs}:${settings.captionSettings.sizeScale}:${settings.captionSettings.positionX}:${settings.captionSettings.positionY}:${settings.captionSettings.censorProfanity}:${settings.captionSettings.wordsPerCaption}:${settings.captionSettings.languageCode}:${settings.captionSettings.showPunctuation}:${settings.captionSettings.autoContrast}:$breaksSummary:${clip.captionStyleOverrides ?: settings.captionStyleOverrides}"
+    val hook = clip.hookTitle
+    val hookSummary = "${hook.enabled}:${hook.text}:${hook.style}:${hook.durationMode}:${hook.durationSec}:${hook.positionX}:${hook.positionY}:${hook.positionPreset}:${hook.fontId}:${hook.textColor}:${hook.textGradientEndColor}:${hook.highlightColor}:${hook.sizeScale}:${hook.opacity}:${hook.boxEnabled}:${hook.boxColor}:${hook.boxGradientEndColor}:${hook.boxCornerRadiusDp}:${hook.entranceAnimation}:${hook.useCustomStyling}"
+    val captionSummary = "${settings.captionSettings.enabled}:${settings.captionSettings.emojisEnabled}:${settings.captionSettings.templateId}:${settings.captionSettings.activeVariantId}:${settings.captionSettings.fontIdOverride}:${settings.captionSettings.syncMs}:${settings.captionSettings.sizeScale}:${settings.captionSettings.positionX}:${settings.captionSettings.positionY}:${settings.captionSettings.censorProfanity}:${settings.captionSettings.wordsPerCaption}:${settings.captionSettings.languageCode}:${settings.captionSettings.showPunctuation}:${settings.captionSettings.removePunctuation}:${settings.captionSettings.autoContrast}:$breaksSummary:${clip.captionStyleOverrides ?: settings.captionStyleOverrides}:${settings.captionSettings.templateVariants[settings.captionSettings.templateId]}"
     val encodingSummary = "${settings.sharpeningMode}:${settings.sharpeningCustomPct}:${settings.encodingQuality}:${settings.useHevc}:${settings.performanceMode}:${settings.basicFramingSafe}"
     val base = "${clip.startMs}-${clip.endMs}-$layoutSummary-$captionSummary-$audioSummary-$hookSummary-$encodingSummary-${settings.aspect}-${settings.resolution}-${settings.textCardsEnabled}-${settings.textCardsPace}-$wordSummary-$cardsSummary"
     return base.hashCode().toString()
@@ -544,11 +493,21 @@ enum class WordEntryAnimation(val durationMs: Long) {
 }
 
 @Serializable
+enum class BackgroundMode(val label: String) {
+    NONE("None"),
+    BOX_FULL_LINE("Box"),
+    ROUNDED_BOX("Rounded"),
+    PER_WORD_BOX("Per-word")
+}
+
+@Serializable
 data class CaptionBox(
     val color: Long,
     val cornerRadius: Float = 0.012f,
     val paddingHorizontal: Float = 0.024f,
-    val paddingVertical: Float = 0.008f
+    val paddingVertical: Float = 0.008f,
+    val mode: BackgroundMode = BackgroundMode.ROUNDED_BOX,
+    val opacity: Float = 0.85f
 )
 
 @Serializable
@@ -563,6 +522,7 @@ data class ShadowOverride(
 @Serializable
 data class BoxOverride(
     val enabled: Boolean? = true,
+    val mode: BackgroundMode? = null,
     val color: Long? = 0xFF16181D,
     val opacity: Float? = 0.85f,
     val cornerRadius: Float? = 0.012f,
@@ -588,6 +548,10 @@ data class CaptionStyleOverrides(
     val outlineOpacity: Float? = null,
     val shadow: ShadowOverride? = null,
     val box: BoxOverride? = null,
+    val edgeSoftness: Float? = null, // 0..100 Gaussian blur on caption layer
+    val glowEnabled: Boolean? = null,
+    val glowColor: Long? = null,
+    val glowStrength: Float? = null, // 0..100
     val entryAnimation: GroupEntryAnimation? = null,
     val exitAnimation: ExitAnimation? = null,
     val wordReveal: WordRevealMode? = null,
@@ -598,7 +562,15 @@ data class CaptionStyleOverrides(
     val positionY: Float? = null,
     val syncMs: Long? = null,
     val showPunctuation: Boolean? = null,
+    val removePunctuation: Boolean? = null,
     val autoContrast: Boolean? = null
+)
+
+@Serializable
+data class TemplateVariantPair(
+    val activeVariant: String = "A",
+    val variantA: CaptionStyleOverrides = CaptionStyleOverrides(),
+    val variantB: CaptionStyleOverrides = CaptionStyleOverrides()
 )
 
 @Serializable
@@ -624,7 +596,7 @@ data class CaptionSettings(
     val syncMs: Long = 0L, // -300 .. +300 ms global sync
     val displayModeOverride: DisplayMode? = null, // Kept for schema migration
     val positionX: Float = 0.5f, // 0.0 .. 1.0 fraction
-    val positionY: Float = 0.70f, // 0.0 .. 1.0 fraction (above TikTok/Reels/Shorts bottom bar)
+    val positionY: Float = 0.62f, // 0.0 .. 1.0 fraction (default ~62% chest height inside safe area)
     val sizeScale: Float = 1.0f, // 0.7 .. 1.5
     val quality: String = "fast", // "fast", "accurate", "best"
     val mode: TranscriptionMode = TranscriptionMode.ONLINE_CLOUD,
@@ -634,8 +606,23 @@ data class CaptionSettings(
     val wordsPerCaption: Int = 3,
     val safeZonesEnabled: Boolean = false,
     val showPunctuation: Boolean? = null,
-    val autoContrast: Boolean = false
-)
+    val removePunctuation: Boolean? = null,
+    val autoContrast: Boolean = false,
+    val emojisEnabled: Boolean = true,
+    val activeVariantId: String = "A",
+    val templateVariants: Map<String, TemplateVariantPair> = emptyMap()
+) {
+    fun isRemovePunctuationEnabled(
+        overrides: CaptionStyleOverrides?,
+        templateDefaultShowPunct: Boolean = false
+    ): Boolean {
+        return overrides?.removePunctuation
+            ?: removePunctuation
+            ?: overrides?.showPunctuation?.let { !it }
+            ?: showPunctuation?.let { !it }
+            ?: !templateDefaultShowPunct
+    }
+}
 
 @Serializable
 data class CaptionTemplate(
@@ -644,15 +631,23 @@ data class CaptionTemplate(
     val fontRef: String,
     val fontSize: Float = 0.044f, // Relative to standard 9:16 reference height (frameW * 16/9)
     val allCaps: Boolean = false,
+    val lowercaseOnly: Boolean = false,
     val textColor: Long = 0xFFFFFFFF,
+    val inactiveTextOpacity: Float = 1.0f,
     val highlightColor: Long = 0xFF5BE49B,
     val outlineColor: Long = 0xFF000000,
     val outlineWidth: Float = 0.004f,
+    val outlineRatioOfFontSize: Float? = null, // When set (e.g. 0.14f), stroke = fontSize * ratio * 2
     val shadow: Boolean = true,
+    val shadowSoft: Boolean = true,
+    val shadowBlurRatio: Float = 0.005f,
+    val shadowDxRatio: Float = 0f,
+    val shadowDyRatio: Float = 0.003f,
+    val shadowOpacity: Float = 0.8f,
     val box: CaptionBox? = null,
     val activeWord: ActiveWordMode = ActiveWordMode.COLOR,
     val groupEntry: GroupEntryAnimation = GroupEntryAnimation.NONE,
-    val entryMs: Long = 180L,
+    val entryMs: Long = 140L,
     val exitMs: Long = 100L,
     val maxWords: Int = 4,
     val maxLines: Int = 2,
@@ -664,8 +659,36 @@ data class CaptionTemplate(
     val displayMode: DisplayMode = DisplayMode.FEW_WORDS, // Kept for schema migration
     val entryAnimation: EntryAnimation = EntryAnimation.NONE,
     val exitAnimation: ExitAnimation = ExitAnimation.NONE,
-    val animationMs: Long = 200L,
-    val verticalBounce: Boolean = false
+    val animationMs: Long = 160L,
+    val verticalBounce: Boolean = false,
+    // PDF data-driven effect & animation properties
+    val samplePhrase: String = "This actually works",
+    val keepSpokenColored: Boolean = false,
+    val karaokeSweep: Boolean = false,
+    val slidingActiveBoxMs: Long = 0L,
+    val gradientTopColor: Long? = null,
+    val gradientBottomColor: Long? = null,
+    val activePopScale: Float = 1.0f,
+    val activeOvershootScale: Float = 1.0f,
+    val activePopMs: Long = 120L,
+    val wobbleDeg: Float = 0f,
+    val wobbleMs: Long = 0L,
+    val wordFadeBetweenMs: Long = 0L,
+    val hardCutMs: Long = 0L,
+    val stackedKeyWord: Boolean = false,
+    val keyWordScaleFactor: Float = 2.0f,
+    val wordSlideUpPx: Float = 0f,
+    val entryStartScale: Float = 1.0f,
+    val entryBounce: Boolean = false,
+    val typewriterEffect: Boolean = false,
+    val tiltDeg: Float = 0f,
+    val defaultEdgeSoftness: Float = 0f,
+    val defaultGlowEnabled: Boolean = false,
+    val defaultGlowColor: Long? = null,
+    val defaultGlowStrength: Float = 0f,
+    val activeGlowOnly: Boolean = false,
+    val variantA: CaptionStyleOverrides = CaptionStyleOverrides(),
+    val variantB: CaptionStyleOverrides = CaptionStyleOverrides()
 )
 
 @Serializable
@@ -691,7 +714,8 @@ data class JobSettings(
     val encodingQuality: EncodingQualityPreset = EncodingQualityPreset.HIGH,
     val useHevc: Boolean = false,
     val performanceMode: PerformanceMode = PerformanceMode.AUTO,
-    val basicFramingSafe: Boolean = false
+    val basicFramingSafe: Boolean = false,
+    val preserveSourceAspect: Boolean = false
 )
 
 enum class WizardStep(val id: String, val title: String) {
@@ -699,6 +723,7 @@ enum class WizardStep(val id: String, val title: String) {
     CUT("cut", "Cut"),
     CAPTIONS("captions", "Captions"),
     LAYOUT("layout", "Layout"),
+    HOOK("hook", "Hook"),
     EXPORT("export", "Export");
 }
 
@@ -707,5 +732,6 @@ val wizardSteps = listOf(
     WizardStep.CUT,
     WizardStep.CAPTIONS,
     WizardStep.LAYOUT,
+    WizardStep.HOOK,
     WizardStep.EXPORT
 )

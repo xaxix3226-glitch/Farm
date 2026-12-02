@@ -13,7 +13,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 object CaptionSafeZones {
 
     const val DEFAULT_SAFE_CAPTION_X: Float = 0.50f
-    const val DEFAULT_SAFE_CAPTION_Y: Float = 0.70f
+    const val DEFAULT_SAFE_CAPTION_Y: Float = 0.62f
 
     const val SAFE_MIN_X: Float = 0.05f
     const val SAFE_MAX_X: Float = 0.80f

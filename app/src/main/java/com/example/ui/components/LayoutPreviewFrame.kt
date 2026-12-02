@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -61,12 +62,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.defaultMinSize
 import com.example.data.repository.ThumbnailRepository
 import com.example.domain.caption.CaptionSafeZones
-import com.example.domain.layout.SpeakerTracker
 import com.example.domain.model.AspectRatio
 import com.example.domain.model.Background
-import com.example.domain.model.DetectedFaceBox
 import com.example.domain.model.Layout
-import com.example.domain.model.SpeakerCropKeyframe
 import com.example.domain.model.VideoWindow
 import com.example.domain.model.toCanvasLayout
 import com.example.export.CaptionBitmapOverlay
@@ -121,12 +119,6 @@ fun LayoutPreviewFrame(
     captionPosX: Float = 0.5f,
     captionPosY: Float = CaptionSafeZones.DEFAULT_SAFE_CAPTION_Y,
     onSampledLuminance: ((Float) -> Unit)? = null,
-    clipRelativeTimeMs: Long = currentPositionMs,
-    speakerKeyframes: List<SpeakerCropKeyframe> = emptyList(),
-    detectedFaces: List<DetectedFaceBox> = emptyList(),
-    selectedSpeakerId: Int? = null,
-    selectedSpeakerAnchor: Pair<Float, Float>? = null,
-    onSelectSpeakerFace: ((DetectedFaceBox) -> Unit)? = null,
     overlayContent: @Composable BoxScope.() -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -135,20 +127,7 @@ fun LayoutPreviewFrame(
 
     val canvasLayout = remember(layout) { layout.toCanvasLayout() }
     val activeBg = canvasLayout.background
-    val baseWindow = canvasLayout.window
-    val activeWindow = remember(canvasLayout.followSpeaker, speakerKeyframes, clipRelativeTimeMs, baseWindow) {
-        if (canvasLayout.followSpeaker && speakerKeyframes.isNotEmpty()) {
-            val (px, py) = SpeakerTracker.interpolatePanAtTime(
-                keyframes = speakerKeyframes,
-                timeMs = clipRelativeTimeMs,
-                defaultPanX = baseWindow.panX,
-                defaultPanY = baseWindow.panY
-            )
-            baseWindow.copy(panX = px, panY = py)
-        } else {
-            baseWindow
-        }
-    }
+    val activeWindow = canvasLayout.window
 
     var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
     var imageBackgroundBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
@@ -182,7 +161,7 @@ fun LayoutPreviewFrame(
                         throwable = e,
                         userMessage = "Could not load background image: ${e.localizedMessage}",
                         severity = AppErrorSeverity.WARNING,
-                        showBanner = false
+                        showBanner = true
                     )
                     null
                 }
@@ -204,7 +183,8 @@ fun LayoutPreviewFrame(
                 if (tv != null && tv.isAvailable) {
                     val raw = try {
                         tv.getBitmap(96, 96)
-                    } catch (_: Throwable) {
+                    } catch (t: Throwable) {
+                        AppErrorReporter.report("LayoutPreviewFrame.captureLuminance", t, AppErrorSeverity.WARNING, showBanner = true)
                         null
                     }
                     if (raw != null) {
@@ -236,7 +216,7 @@ fun LayoutPreviewFrame(
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (e: Exception) {
-                    AppErrorReporter.report("LayoutPreviewFrame.thumbSeed", e, AppErrorSeverity.WARNING, showBanner = false)
+                    AppErrorReporter.report("LayoutPreviewFrame.thumbSeed", e, AppErrorSeverity.WARNING, showBanner = true)
                     null
                 }
             }
@@ -253,7 +233,7 @@ fun LayoutPreviewFrame(
             val raw: Bitmap? = try {
                 tv.getBitmap(192, 192)
             } catch (e: Exception) {
-                AppErrorReporter.report("LayoutPreviewFrame.textureCapture", e, AppErrorSeverity.WARNING, showBanner = false)
+                AppErrorReporter.report("LayoutPreviewFrame.textureCapture", e, AppErrorSeverity.WARNING, showBanner = true)
                 null
             }
             if (raw != null) {
@@ -284,7 +264,8 @@ fun LayoutPreviewFrame(
             if (tv != null && tv.isAvailable) {
                 val raw = try {
                     tv.getBitmap(192, 192)
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    AppErrorReporter.report("LayoutPreviewFrame.textureCapture", e, AppErrorSeverity.WARNING, showBanner = true)
                     null
                 }
                 if (raw != null) {
@@ -425,12 +406,14 @@ fun LayoutPreviewFrame(
                         y = placement.dstTop.roundToInt()
                     )
                 }
-                .size(vidWDp, vidHDp)
+                .wrapContentSize(unbounded = true, align = Alignment.TopStart)
+                .requiredSize(vidWDp, vidHDp)
                 .clip(RoundedCornerShape(visualCornerDp))
                 .graphicsLayer {
                     scaleX = if (placement.flipHorizontal) -1f else 1f
                     alpha = videoAlpha
-                },
+                }
+                .testTag("layout_preview_foreground_box"),
             contentAlignment = Alignment.Center
         ) {
             Box(
@@ -557,8 +540,20 @@ fun LayoutPreviewFrame(
                                         curPlace.clampedScale
                                     }
 
-                                    rawPanX = (rawPanX + panChange.x / frameW.toFloat()).coerceIn(0f, 1f)
-                                    rawPanY = (rawPanY + panChange.y / frameH.toFloat()).coerceIn(0f, 1f)
+                                    val overflowX = curPlace.dstWidth - frameW.toFloat()
+                                    val overflowY = curPlace.dstHeight - frameH.toFloat()
+                                    val panDeltaX = if (overflowX > 0.01f) {
+                                        -panChange.x / overflowX
+                                    } else {
+                                        panChange.x / frameW.toFloat()
+                                    }
+                                    val panDeltaY = if (overflowY > 0.01f) {
+                                        -panChange.y / overflowY
+                                    } else {
+                                        panChange.y / frameH.toFloat()
+                                    }
+                                    rawPanX = (rawPanX + panDeltaX).coerceIn(0f, 1f)
+                                    rawPanY = (rawPanY + panDeltaY).coerceIn(0f, 1f)
 
                                     val candidatePlace = computeCanvasPlacement(
                                         window = curWin.copy(
@@ -708,88 +703,6 @@ fun LayoutPreviewFrame(
                     tint = Accent,
                     modifier = Modifier.size(32.dp)
                 )
-            }
-        }
-
-        // 5b. DETECTED FACE BOUNDING BOX OVERLAYS WHEN FOLLOW SPEAKER IS ON
-        if (canvasLayout.followSpeaker && detectedFaces.isNotEmpty() && !showRuleOfThirdsGrid) {
-            val chosenFace = remember(detectedFaces, selectedSpeakerId, selectedSpeakerAnchor) {
-                SpeakerTracker.chooseTargetFace(
-                    faces = detectedFaces,
-                    preferredTrackingId = selectedSpeakerId,
-                    anchorX = selectedSpeakerAnchor?.first,
-                    anchorY = selectedSpeakerAnchor?.second
-                )
-            }
-            val rot = normalizeQuarterRotation(placement.rotationDeg)
-            fun mapSourcePoint(sx: Float, sy: Float): Pair<Float, Float> {
-                val (rx, ry) = when (rot) {
-                    90 -> (1f - sy) to sx
-                    180 -> (1f - sx) to (1f - sy)
-                    270 -> sy to (1f - sx)
-                    else -> sx to sy
-                }
-                val dx = (if (placement.flipHorizontal) 1f - rx else rx).coerceIn(0f, 1f)
-                val dy = ry.coerceIn(0f, 1f)
-                return (placement.dstLeft + dx * placement.dstWidth) to (placement.dstTop + dy * placement.dstHeight)
-            }
-
-            val indexedFaces = detectedFaces.mapIndexed { idx, f -> idx to f }
-                .filter { (_, face) ->
-                    val (x1, y1) = mapSourcePoint(face.left, face.top)
-                    val (x2, y2) = mapSourcePoint(face.right, face.bottom)
-                    val rawLeft = minOf(x1, x2)
-                    val rawTop = minOf(y1, y2)
-                    val rawRight = maxOf(x1, x2)
-                    val rawBottom = maxOf(y1, y2)
-                    rawRight > 0f && rawLeft < frameW.toFloat() && rawBottom > 0f && rawTop < frameH.toFloat()
-                }
-                // Render selected face first so unselected face targets sit on top if boxes touch
-                .sortedBy { (_, face) -> if (face == chosenFace) 0 else 1 }
-
-            indexedFaces.forEach { (index, face) ->
-                val (x1, y1) = mapSourcePoint(face.left, face.top)
-                val (x2, y2) = mapSourcePoint(face.right, face.bottom)
-                val boxLeft = minOf(x1, x2).coerceIn(0f, frameW.toFloat())
-                val boxTop = minOf(y1, y2).coerceIn(0f, frameH.toFloat())
-                val boxRight = maxOf(x1, x2).coerceIn(boxLeft, frameW.toFloat())
-                val boxBottom = maxOf(y1, y2).coerceIn(boxTop, frameH.toFloat())
-                val boxWidthPx = (boxRight - boxLeft).coerceAtLeast(16f)
-                val boxHeightPx = (boxBottom - boxTop).coerceAtLeast(16f)
-                val isSelected = chosenFace == face
-
-                val boxWidthDp = with(density) { boxWidthPx.toDp() }.coerceAtLeast(48.dp)
-                val boxHeightDp = with(density) { boxHeightPx.toDp() }.coerceAtLeast(48.dp)
-                val borderColor = if (isSelected) Accent else Color.White.copy(alpha = 0.78f)
-                val fillColor = if (isSelected) Accent.copy(alpha = 0.12f) else Color.White.copy(alpha = 0.05f)
-
-                Box(
-                    modifier = Modifier
-                        .offset {
-                            IntOffset(boxLeft.roundToInt(), boxTop.roundToInt())
-                        }
-                        .size(boxWidthDp, boxHeightDp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(fillColor)
-                        .then(
-                            if (onSelectSpeakerFace != null) {
-                                Modifier.clickable { onSelectSpeakerFace(face) }
-                            } else Modifier
-                        )
-                        .semantics {
-                            contentDescription =
-                                if (isSelected) "Following speaker ${index + 1}" else "Tap to follow speaker ${index + 1}"
-                        }
-                        .testTag("layout_face_box_$index")
-                ) {
-                    Canvas(modifier = Modifier.fillMaxSize()) {
-                        drawRoundRect(
-                            color = borderColor,
-                            cornerRadius = androidx.compose.ui.geometry.CornerRadius(6.dp.toPx(), 6.dp.toPx()),
-                            style = Stroke(width = if (isSelected) 2.5.dp.toPx() else 1.5.dp.toPx())
-                        )
-                    }
-                }
             }
         }
 

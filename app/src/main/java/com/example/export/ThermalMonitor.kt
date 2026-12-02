@@ -24,7 +24,16 @@ object ThermalMonitor {
         thermalStatusOverride?.let { return it }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return 0
         val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return 0
-        return runCatching { pm.currentThermalStatus }.getOrDefault(0)
+        return runCatching { pm.currentThermalStatus }
+            .onFailure { t ->
+                com.example.util.AppErrorReporter.report(
+                    source = "ThermalMonitor",
+                    throwable = t,
+                    severity = com.example.util.AppErrorSeverity.WARNING,
+                    showBanner = true
+                )
+            }
+            .getOrDefault(0)
     }
 
     fun isOverheating(context: Context): Boolean {

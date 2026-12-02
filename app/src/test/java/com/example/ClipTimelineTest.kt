@@ -241,10 +241,10 @@ class ClipTimelineTest {
         assertTrue(viewModel.canContinueFromClip.value)
         assertEquals(3_600_000L, viewModel.clipContinueLengthMs.value)
 
-        // Split at 10:00 -> 2 segments -> Continue disabled
+        // Split at 10:00 -> 2 segments -> Continue stays enabled (Cut step always lets user continue)
         viewModel.splitClipAtPlayhead(600_000L)
         assertEquals(2, viewModel.clipSegments.value.size)
-        assertFalse(viewModel.canContinueFromClip.value)
+        assertTrue(viewModel.canContinueFromClip.value)
         assertTrue(viewModel.canUndoClipTimeline.value)
 
         // Split again at 10:45 -> 3 segments
@@ -265,10 +265,10 @@ class ClipTimelineTest {
         assertEquals(600_000L, activeClip.startMs)
         assertEquals(645_000L, activeClip.endMs)
 
-        // Undo restores the deleted right segment and disables Continue again
+        // Undo restores the deleted right segment -> Continue remains enabled
         viewModel.undoClipTimelineEdit()
         assertEquals(2, viewModel.clipSegments.value.size)
-        assertFalse(viewModel.canContinueFromClip.value)
+        assertTrue(viewModel.canContinueFromClip.value)
 
         // Delete again so 1 valid segment remains, then move to Captions step -> timeline caches released
         viewModel.selectClipSegment("seg_2")
@@ -302,31 +302,32 @@ class ClipTimelineTest {
         }
         composeTestRule.waitForIdle()
 
-        // New layout elements visible without scrolling (3 buttons only: Split, Play/Pause, Trim outside)
+        // Cut step layout elements (Split, Delete, Clean audio, Play/Pause, no typed start/end pills)
         composeTestRule.onNodeWithTag("clip_preview_container").assertIsDisplayed()
         composeTestRule.onNodeWithTag("clip_length_badge").assertIsDisplayed()
         composeTestRule.onNodeWithTag("clip_play_pause_button").assertIsDisplayed()
         composeTestRule.onNodeWithTag("clip_playback_time_text").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("clip_start_time_button").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("clip_end_time_button").assertIsDisplayed()
         composeTestRule.onNodeWithTag("clip_timeline").assertIsDisplayed()
         composeTestRule.onNodeWithTag("clip_split_button").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("clip_trim_outside_button").assertIsDisplayed().assertIsNotEnabled()
-        composeTestRule.onNodeWithTag("cut_mode_switch").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("clip_delete_button").assertIsDisplayed().assertIsNotEnabled()
+        composeTestRule.onNodeWithTag("clip_clean_audio_button").assertIsDisplayed()
 
-        // Removed legacy controls must not exist anywhere in the tree
+        // Removed legacy controls & typed start/end pills must not exist
+        composeTestRule.onNodeWithTag("clip_start_time_button").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("clip_end_time_button").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("cut_mode_switch").assertDoesNotExist()
         composeTestRule.onNodeWithText("-30s").assertDoesNotExist()
         composeTestRule.onNodeWithText("Check edges (preview In then Out)").assertDoesNotExist()
         composeTestRule.onNodeWithText("New Clip").assertDoesNotExist()
         composeTestRule.onNodeWithText("Audio scrub").assertDoesNotExist()
         composeTestRule.onNodeWithText("Play start").assertDoesNotExist()
-        composeTestRule.onNodeWithText("Delete").assertDoesNotExist()
+        composeTestRule.onNodeWithText("Trim outside").assertDoesNotExist()
 
         // Continue starts enabled with Clip 2:00 badge
         composeTestRule.onNodeWithTag("wizard_continue_button").assertIsEnabled()
         composeTestRule.onNodeWithText("Clip 2:00").assertIsDisplayed()
 
-        // Seek playhead to 30s and Split -> Continue disables & Trim outside enables
+        // Seek playhead to 30s and Split -> Continue stays enabled & Delete enables
         composeTestRule.runOnUiThread {
             viewModel.clipPlayer.seekTo(30_000L)
         }
@@ -334,26 +335,23 @@ class ClipTimelineTest {
         composeTestRule.onNodeWithTag("clip_split_button").performClick()
         composeTestRule.waitForIdle()
 
-        composeTestRule.onNodeWithTag("wizard_continue_button").assertIsNotEnabled()
-        composeTestRule.onNodeWithTag("clip_trim_outside_button").assertIsEnabled()
+        composeTestRule.onNodeWithTag("wizard_continue_button").assertIsEnabled()
+        composeTestRule.onNodeWithTag("clip_delete_button").assertIsEnabled()
 
-        // Trim outside keeps selected right segment [0:30..2:00] -> Continue re-enables with Clip 1:30
-        composeTestRule.onNodeWithTag("clip_trim_outside_button").performClick()
+        // Delete removes selected right segment [0:30..2:00], leaving [0:00..0:30] -> Clip 0:30
+        composeTestRule.onNodeWithTag("clip_delete_button").performClick()
         composeTestRule.waitForIdle()
 
         composeTestRule.onNodeWithTag("wizard_continue_button").assertIsEnabled()
-        composeTestRule.onNodeWithText("Clip 1:30").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Clip 0:30").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("clip_delete_button").assertIsEnabled()
 
-        // Tap Start time to type 1:00 via NumberPadDialog
-        composeTestRule.onNodeWithTag("clip_start_time_button").performClick()
+        // Undo restores the 2 split segments -> Continue still stays enabled
+        composeTestRule.runOnUiThread {
+            viewModel.undoClipTimelineEdit()
+        }
         composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithTag("num_pad_key_C").performClick()
-        composeTestRule.onNodeWithTag("num_pad_key_1").performClick()
-        composeTestRule.onNodeWithTag("num_pad_key_0").performClick()
-        composeTestRule.onNodeWithTag("num_pad_key_0").performClick()
-        composeTestRule.onNodeWithTag("num_pad_confirm").performClick()
-        composeTestRule.waitForIdle()
-
-        composeTestRule.onNodeWithText("Clip 1:00").assertIsDisplayed()
+        assertEquals(2, viewModel.clipSegments.value.size)
+        composeTestRule.onNodeWithTag("wizard_continue_button").assertIsEnabled()
     }
 }

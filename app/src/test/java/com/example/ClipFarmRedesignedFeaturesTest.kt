@@ -14,7 +14,6 @@ import androidx.work.Configuration
 import androidx.work.WorkManager
 import com.example.data.model.DeviceVideo
 import com.example.domain.ClipAudioRange
-import com.example.domain.layout.SpeakerTracker
 import com.example.domain.model.Clip
 import com.example.domain.model.Job
 import com.example.domain.model.VideoWindow
@@ -216,45 +215,6 @@ class ClipFarmRedesignedFeaturesTest {
     }
 
     @Test
-    fun speakerTracker_preparesEvenRgb565AndCentersSpeakerWindowInPortraitFrame() {
-        val oddArgb = Bitmap.createBitmap(101, 60, Bitmap.Config.ARGB_8888)
-        val prepared = SpeakerTracker.prepareEvenRgb565Bitmap(oddArgb)
-        assertEquals(Bitmap.Config.RGB_565, prepared.config)
-        assertEquals(100, prepared.width)
-        assertEquals(60, prepared.height)
-        assertSame(prepared, SpeakerTracker.prepareEvenRgb565Bitmap(prepared))
-        oddArgb.recycle()
-        prepared.recycle()
-
-        val centeredLeftSpeaker = SpeakerTracker.computeSpeakerCenteredWindow(
-            window = VideoWindow(scale = 1.0f, panX = 0.5f, panY = 0.5f),
-            sourceFaceX = 0.2f,
-            sourceFaceY = 0.3f,
-            srcW = 1920,
-            srcH = 1080,
-            dstW = 1080,
-            dstH = 1920
-        )
-        assertTrue("Expected zoom to coverScale > 1.03, got ${centeredLeftSpeaker.scale}", centeredLeftSpeaker.scale > 1.03f)
-        assertTrue("Expected panX > 0.5 to center left speaker, got ${centeredLeftSpeaker.panX}", centeredLeftSpeaker.panX > 0.5f)
-        assertTrue(centeredLeftSpeaker.panX in 0f..1f)
-        assertTrue(centeredLeftSpeaker.panY in 0f..1f)
-
-        val rotatedFlipped = SpeakerTracker.computeSpeakerCenteredWindow(
-            window = VideoWindow(scale = 1.0f, rotationDeg = 90, flipHorizontal = true),
-            sourceFaceX = 0.8f,
-            sourceFaceY = 0.25f,
-            srcW = 1920,
-            srcH = 1080,
-            dstW = 1080,
-            dstH = 1920
-        )
-        assertTrue(rotatedFlipped.panX in 0f..1f)
-        assertTrue(rotatedFlipped.panY in 0f..1f)
-        assertTrue(rotatedFlipped.scale >= 1.0f)
-    }
-
-    @Test
     fun cloudTranscriptionProvider_validatesKeyOfflineStateWavAndChunkJson() {
         val monitor = NetworkMonitor(app)
 
@@ -366,26 +326,26 @@ class ClipFarmRedesignedFeaturesTest {
         }
         composeTestRule.waitForIdle()
 
-        // Font tab -> Extra weight (800) updates style overrides
+        // Font tab -> Bold button updates style overrides fontWeight to 800
         composeTestRule.onNodeWithTag("captions_tab_font").performClick()
         composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithTag("font_weight_800")
+        composeTestRule.onNodeWithTag("captions_bold_button")
             .performScrollTo()
             .performClick()
         composeTestRule.waitForIdle()
         assertEquals(800, viewModel.currentJob.value?.settings?.captionStyleOverrides?.fontWeight)
 
-        // Highlight tab -> 🔥 emoji chip stamps emoji onto active word
+        // Highlight tab -> single tap toggles word highlight on active word
         composeTestRule.onNodeWithTag("captions_tab_highlight").performClick()
         composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithTag("highlight_emoji_chip_0")
+        composeTestRule.onNodeWithTag("highlight_word_chip_0")
             .performScrollTo()
             .performClick()
         composeTestRule.waitForIdle()
         val updatedWords = viewModel.currentJob.value!!.clips.first().words
         assertTrue(
-            "Expected emoji stamped on a word, got ${updatedWords.map { it.text }}",
-            updatedWords.any { it.text.contains("🔥") }
+            "Expected word 0 highlighted after single tap",
+            updatedWords.first().style?.isKey == true
         )
     }
 }

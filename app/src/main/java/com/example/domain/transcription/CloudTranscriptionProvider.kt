@@ -4,9 +4,12 @@ import android.content.Context
 import android.util.Base64
 import com.example.BuildConfig
 import com.example.domain.TranscriptionDiagnostics
+import com.example.domain.caption.ApiKeyTestResult
 import com.example.domain.model.Word
+import com.example.util.ApiKeyErrorFormatter
 import com.example.util.AppErrorReporter
 import com.example.util.NetworkMonitor
+import com.example.util.SecureApiKeyStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -20,10 +23,12 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.SocketTimeoutException
-import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.coroutineContext
 import kotlin.math.roundToInt
+
+class MissingTranscriptionKeyException(message: String) : IllegalStateException(message)
+class InvalidTranscriptionKeyException(message: String) : IllegalStateException(message)
 
 private const val SAMPLE_RATE = 16000
 private const val CLOUD_CHUNK_DURATION_MS = 30_000L // ~30s chunks for streaming progress & low memory (~960 KB WAV per chunk)
@@ -39,13 +44,52 @@ private const val GEMINI_GENERATE_ENDPOINT = "https://generativelanguage.googlea
 class CloudTranscriptionProvider(
     private val context: Context,
     private val networkMonitor: NetworkMonitor,
-    private val apiKeyProvider: () -> String = { BuildConfig.GEMINI_API_KEY },
+    private val apiKeyProvider: () -> String = {
+        SecureApiKeyStore(context).getTranscriptionApiKey()
+            .ifBlank { BuildConfig.GEMINI_API_KEY }
+    },
     private val httpClient: OkHttpClient = defaultHttpClient(),
     private val endpointBaseUrl: String = GEMINI_GENERATE_ENDPOINT
 ) : TranscriptionProvider {
 
     var lastDiagnostics: TranscriptionDiagnostics? = null
         private set
+
+    suspend fun testApiKey(apiKey: String): ApiKeyTestResult = withContext(Dispatchers.IO) {
+        val cleanKey = ApiKeyErrorFormatter.normalizePastedApiKey(apiKey)
+        if (cleanKey.isEmpty() || cleanKey == "GEMINI_API_KEY_DEFAULT_VALUE") {
+            return@withContext ApiKeyTestResult.Failure("API key is empty.")
+        }
+        if (!networkMonitor.isOnline()) {
+            return@withContext ApiKeyTestResult.Failure("No internet connection")
+        }
+        val payload = JSONObject()
+            .put(
+                "contents",
+                JSONArray().put(
+                    JSONObject().put(
+                        "parts",
+                        JSONArray().put(JSONObject().put("text", "Reply with OK"))
+                    )
+                )
+            )
+            .put(
+                "generationConfig",
+                JSONObject()
+                    .put("maxOutputTokens", 8)
+                    .put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+            )
+
+        return@withContext try {
+            executeGeminiRequest(cleanKey, payload)
+            ApiKeyTestResult.Success
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            val rawMsg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "Key verification failed."
+            ApiKeyTestResult.Failure(ApiKeyErrorFormatter.redactApiKeys(rawMsg, cleanKey))
+        }
+    }
 
     override suspend fun transcribe(
         clipAudioRange: ClipAudioRange,
@@ -141,6 +185,8 @@ class CloudTranscriptionProvider(
                 peakMemoryMb = 0L,
                 wordCount = 0
             )
+            AppErrorReporter.resolve("CloudTranscription")
+            AppErrorReporter.resolve("AudioExtractor")
             return@withContext TranscriptionResult(words = emptyList())
         }
 
@@ -321,11 +367,62 @@ class CloudTranscriptionProvider(
             languageConfidence = detectedConf
         )
 
+        AppErrorReporter.resolve("CloudTranscription")
+        AppErrorReporter.resolve("AudioExtractor")
         TranscriptionResult(
             words = finalWords,
             detectedLanguageCode = detectedLang,
             languageConfidence = detectedConf
         )
+    }
+
+    /**
+     * Transcribes a single 16 kHz mono PCM window (typically ~30s) online via Gemini without
+     * requiring the entire video's audio in RAM at once. Timestamps returned are relative to the
+     * start of [pcm16kMono] (0..windowDurationMs).
+     */
+    suspend fun transcribePcmWindow(
+        pcm16kMono: FloatArray,
+        allowMobileData: Boolean = true,
+        languageCode: String = TranscriptionLanguages.AUTO_DETECT_CODE
+    ): List<Word> = withContext(Dispatchers.IO) {
+        if (pcm16kMono.isEmpty() || isSilentPcm(pcm16kMono)) {
+            return@withContext emptyList()
+        }
+        val apiKey = requireConfiguredApiKey()
+        val blockReason = networkMonitor.checkOnlineAllowed(
+            allowMobileData = allowMobileData,
+            actionLabel = "online transcription"
+        )
+        if (blockReason != null) {
+            throw IllegalStateException(blockReason)
+        }
+
+        val windowDurationMs = ((pcm16kMono.size.toLong() * 1000L) / SAMPLE_RATE).coerceAtLeast(100L)
+        val requestedLang = TranscriptionLanguages.normalizeCode(languageCode)
+        val wavBytes = encodePcm16kMonoToWav(pcm16kMono)
+        val langClause = if (requestedLang != TranscriptionLanguages.AUTO_DETECT_CODE) {
+            val langName = TranscriptionLanguages.displayNameFor(requestedLang)
+            "\nThe spoken language is $langName ($requestedLang). Transcribe in $langName using its native script."
+        } else {
+            "\nAuto-detect the spoken language, preserve its native script, and report ISO code in `languageCode` and your confidence (0.0-1.0) in `confidence`."
+        }
+        val promptText = """
+            Transcribe all spoken words in this audio segment (duration ${windowDurationMs}ms).
+            Return accurate word-level timestamps (`startMs` and `endMs` relative to the start of this segment, within 0..$windowDurationMs).
+            If there is no speech (only silence or music/noise), return an empty `words` array and do not invent filler like "thanks for watching".$langClause
+        """.trimIndent()
+
+        val requestJson = buildGeminiAudioRequestJson(
+            wavBytes = wavBytes,
+            promptText = promptText,
+            responseSchema = buildTranscriptResponseSchema()
+        )
+        val responseText = executeGeminiRequest(apiKey, requestJson)
+        val parsed = parseChunkResponseJson(responseText, windowDurationMs)
+        val speechOnly = AudioTimingRefiner.filterWordsInSilence(parsed.words, pcm16kMono, SAMPLE_RATE)
+        val nonHallucinated = AudioTimingRefiner.filterHallucinations(speechOnly)
+        WordCleaner.cleanWords(nonHallucinated)
     }
 
     /**
@@ -369,34 +466,37 @@ class CloudTranscriptionProvider(
             if (dictated.isBlank()) {
                 throw IllegalStateException("No speech detected in microphone recording.")
             }
+            AppErrorReporter.resolve("CloudTranscription")
             dictated
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             if (e is IllegalStateException) throw e
-            AppErrorReporter.report("CloudTranscription", e, "Failed to read online microphone response.", showBanner = false)
+            AppErrorReporter.report("CloudTranscription", e, "Failed to read online microphone response.", showBanner = true)
             throw IllegalStateException("Failed to read online microphone response.", e)
         }
     }
 
     private fun requireConfiguredApiKey(): String {
-        val key = apiKeyProvider().trim()
+        val key = ApiKeyErrorFormatter.normalizePastedApiKey(apiKeyProvider())
         if (key.isEmpty() || key == "GEMINI_API_KEY_DEFAULT_VALUE") {
-            val msg = "Gemini API key is not configured. Add GEMINI_API_KEY in the AI Studio Secrets panel, or switch to On-device transcription."
-            AppErrorReporter.report("CloudTranscription", IllegalStateException(msg), msg, showBanner = false)
-            throw IllegalStateException(msg)
+            val msg = "Gemini API key is not configured. Add your Transcription API key in Settings, or switch to On-device transcription."
+            AppErrorReporter.report("CloudTranscription", IllegalStateException(msg), msg, showBanner = true)
+            throw MissingTranscriptionKeyException(msg)
         }
+        AppErrorReporter.resolve("CloudTranscription")
         return key
     }
 
     private suspend fun executeGeminiRequest(apiKey: String, payloadJson: JSONObject): String {
         coroutineContext.ensureActive()
-        val encodedKey = URLEncoder.encode(apiKey, "UTF-8")
-        val separator = if (endpointBaseUrl.contains('?')) '&' else '?'
-        val url = "$endpointBaseUrl${separator}key=$encodedKey"
+        if (!networkMonitor.isOnline()) {
+            throw IllegalStateException("No internet connection")
+        }
         val body = payloadJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
         val request = Request.Builder()
-            .url(url)
+            .url(endpointBaseUrl)
+            .addHeader("x-goog-api-key", apiKey)
             .post(body)
             .build()
 
@@ -405,16 +505,19 @@ class CloudTranscriptionProvider(
             call.execute().use { response ->
                 val rawBody = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
-                    val serverMsg = extractGeminiErrorMessage(rawBody)
-                    val friendly = when (response.code) {
-                        400 -> "Transcription request rejected (HTTP 400): ${serverMsg ?: "invalid request"}"
-                        401, 403 -> "Gemini API key was rejected (HTTP ${response.code}). Verify GEMINI_API_KEY in the Secrets panel."
-                        429 -> "Gemini API rate limit reached (HTTP 429). Wait a moment and retry."
-                        in 500..599 -> "Gemini server error (HTTP ${response.code}). Retry in a moment."
-                        else -> "Online transcription failed (HTTP ${response.code}): ${serverMsg ?: response.message}"
+                    val friendly = ApiKeyErrorFormatter.formatGeminiHttpError(
+                        code = response.code,
+                        httpMessage = response.message,
+                        rawBody = rawBody,
+                        retryAfterHeader = response.header("Retry-After"),
+                        sensitiveKeys = arrayOf(apiKey)
+                    )
+                    val ex = if (response.code == 400 || response.code == 401 || response.code == 403) {
+                        InvalidTranscriptionKeyException(friendly)
+                    } else {
+                        IllegalStateException(friendly)
                     }
-                    val ex = IllegalStateException(friendly)
-                    AppErrorReporter.report("CloudTranscription", ex, friendly, showBanner = false)
+                    AppErrorReporter.report("CloudTranscription", ex, friendly, showBanner = true)
                     throw ex
                 }
                 extractCandidateText(rawBody)
@@ -423,19 +526,36 @@ class CloudTranscriptionProvider(
             call.cancel()
             throw ce
         } catch (ste: SocketTimeoutException) {
-            val wrapped = IllegalStateException("Online transcription timed out after 60 seconds. Check your connection and retry.", ste)
-            AppErrorReporter.report("CloudTranscription", wrapped, wrapped.message, showBanner = false)
+            val msg = ApiKeyErrorFormatter.redactApiKeys(
+                ste.localizedMessage?.takeIf { it.isNotBlank() }
+                    ?: "Online transcription timed out. Check your connection and retry.",
+                apiKey
+            )
+            val wrapped = IllegalStateException(msg, ste)
+            AppErrorReporter.report("CloudTranscription", wrapped, msg, showBanner = true)
             throw wrapped
         } catch (ioe: IOException) {
-            val msg = "Network error during online transcription: ${ioe.localizedMessage ?: "connection failed"}"
+            if (!networkMonitor.isOnline()) {
+                val offlineEx = IllegalStateException("No internet connection", ioe)
+                AppErrorReporter.report("CloudTranscription", offlineEx, "No internet connection", showBanner = true)
+                throw offlineEx
+            }
+            val detail = ApiKeyErrorFormatter.redactApiKeys(
+                ioe.localizedMessage?.takeIf { it.isNotBlank() } ?: "connection failed",
+                apiKey
+            )
+            val msg = "Network error during online transcription: $detail"
             val wrapped = IllegalStateException(msg, ioe)
-            AppErrorReporter.report("CloudTranscription", wrapped, msg, showBanner = false)
+            AppErrorReporter.report("CloudTranscription", wrapped, msg, showBanner = true)
             throw wrapped
         } catch (ise: IllegalStateException) {
             throw ise
         } catch (e: Exception) {
-            val msg = e.localizedMessage ?: "Online transcription failed."
-            AppErrorReporter.report("CloudTranscription", e, msg, showBanner = false)
+            val msg = ApiKeyErrorFormatter.redactApiKeys(
+                e.localizedMessage?.takeIf { it.isNotBlank() } ?: "Online transcription failed.",
+                apiKey
+            )
+            AppErrorReporter.report("CloudTranscription", e, msg, showBanner = true)
             throw IllegalStateException(msg, e)
         }
     }
@@ -457,15 +577,6 @@ class CloudTranscriptionProvider(
             .firstOrNull()
             ?: throw IllegalStateException("Cloud transcription returned an empty response.")
         return text
-    }
-
-    private fun extractGeminiErrorMessage(rawBody: String): String? {
-        if (rawBody.isBlank()) return null
-        return try {
-            JSONObject(rawBody).optJSONObject("error")?.optString("message")?.takeIf { it.isNotBlank() }
-        } catch (_: Exception) {
-            null
-        }
     }
 
     internal fun buildGeminiAudioRequestJson(

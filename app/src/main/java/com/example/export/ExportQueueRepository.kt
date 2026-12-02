@@ -102,7 +102,7 @@ class ExportQueueRepository(private val context: Context) {
                     return
                 }
                 if (legacyQueueFile.exists()) {
-                    val raw = runCatching { legacyQueueFile.readText() }.getOrNull().orEmpty()
+                    val raw = legacyQueueFile.readText()
                     if (raw.isNotBlank()) {
                         val migrated = json.decodeFromString<List<ExportQueueItem>>(raw)
                         val maxOrder = migrated.maxOfOrNull { it.orderIndex } ?: 0L
@@ -113,7 +113,14 @@ class ExportQueueRepository(private val context: Context) {
                     } else {
                         sharedItemsFlow.value = emptyList()
                     }
-                    runCatching { legacyQueueFile.delete() }
+                    runCatching { legacyQueueFile.delete() }.onFailure { t ->
+                        AppErrorReporter.report(
+                            source = "ExportQueueRepository.deleteLegacyQueue",
+                            throwable = t,
+                            severity = AppErrorSeverity.WARNING,
+                            showBanner = false
+                        )
+                    }
                 } else {
                     sharedItemsFlow.value = emptyList()
                 }
@@ -131,7 +138,18 @@ class ExportQueueRepository(private val context: Context) {
 
     fun reloadFromDatabase() {
         synchronized(sharedLock) {
-            val dbItems = runCatching { dao().getAllSync().map { it.toDomain() } }.getOrDefault(emptyList())
+            val dbItems = try {
+                dao().getAllSync().map { it.toDomain() }
+            } catch (e: Exception) {
+                AppErrorReporter.report(
+                    source = "ExportQueueRepository.reload",
+                    throwable = e,
+                    userMessage = "Failed reloading export queue: ${e.localizedMessage}",
+                    severity = AppErrorSeverity.WARNING,
+                    showBanner = true
+                )
+                emptyList()
+            }
             val maxOrder = dbItems.maxOfOrNull { it.orderIndex } ?: 0L
             if (maxOrder >= orderCounter.get()) {
                 orderCounter.set(maxOrder + 1L)
@@ -188,7 +206,7 @@ class ExportQueueRepository(private val context: Context) {
                 throwable = e,
                 userMessage = "Failed saving export queue: ${e.localizedMessage}",
                 severity = AppErrorSeverity.WARNING,
-                showBanner = false
+                showBanner = true
             )
         }
     }
@@ -440,7 +458,7 @@ class ExportQueueRepository(private val context: Context) {
                 throwable = t,
                 userMessage = "Could not reschedule remaining queued exports: ${t.localizedMessage}",
                 severity = AppErrorSeverity.WARNING,
-                showBanner = false
+                showBanner = true
             )
         }
     }
@@ -751,6 +769,14 @@ class ExportQueueRepository(private val context: Context) {
         if (shouldCancelWorkerJobId != null) {
             runCatching {
                 WorkManager.getInstance(appContext).cancelAllWorkByTag(jobWorkTag(shouldCancelWorkerJobId!!))
+            }.onFailure { t ->
+                AppErrorReporter.report(
+                    source = "ExportQueueRepository.cancelWork",
+                    throwable = t,
+                    userMessage = "Could not cancel background export worker: ${t.localizedMessage}",
+                    severity = AppErrorSeverity.WARNING,
+                    showBanner = true
+                )
             }
             // If cancelling the running head of the APPEND chain cancelled downstream queued nodes,
             // ensure remaining non-deferred queued jobs are still scheduled in the unique chain.

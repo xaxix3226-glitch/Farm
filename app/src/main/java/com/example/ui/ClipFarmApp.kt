@@ -3,14 +3,24 @@ package com.example.ui
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -19,8 +29,13 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -33,7 +48,12 @@ import com.example.ui.components.WizardNavBottomBar
 import com.example.ui.components.WizardStepBar
 import com.example.ui.screens.CaptionsScreen
 import com.example.ui.screens.ClipScreen
+import com.example.ui.screens.FindClipsMomentPreviewScreen
+import com.example.ui.screens.FindClipsResultsScreen
+import com.example.ui.screens.FindClipsStartScreen
+import com.example.ui.screens.FindClipsWorkingScreen
 import com.example.ui.screens.HomeScreen
+import com.example.ui.screens.HookScreen
 import com.example.ui.screens.ImportScreen
 import com.example.ui.screens.LayoutScreen
 import com.example.ui.screens.MyExportsScreen
@@ -41,13 +61,21 @@ import com.example.ui.screens.OutputScreen
 import com.example.ui.screens.QueueScreen
 import com.example.ui.screens.SelfTestScreen
 import com.example.ui.screens.SettingsDiagnosticsScreen
+import com.example.ui.screens.SettingsScreen
+import com.example.ui.theme.Accent
 import com.example.ui.theme.AppMotion
+import com.example.ui.theme.ErrorRed
 import com.example.ui.theme.Ground
+import com.example.ui.theme.OnAccent
+import com.example.ui.theme.Surface
+import com.example.ui.theme.TextPrimary
+import com.example.ui.theme.TextSecondary
 import com.example.util.TimeUtil
 
 @Composable
 fun ClipFarmApp(
-    viewModel: MainViewModel = viewModel()
+    viewModel: MainViewModel = viewModel(),
+    openFindClipsSignal: Int = 0
 ) {
     val context = LocalContext.current
     val navController = rememberNavController()
@@ -59,6 +87,11 @@ fun ClipFarmApp(
     val isQueueOpen by viewModel.isQueueOpen.collectAsState()
     val isMyExportsOpen by viewModel.isMyExportsOpen.collectAsState()
     val isSettingsDiagnosticsOpen by viewModel.isSettingsDiagnosticsOpen.collectAsState()
+    val isSettingsOpen by viewModel.isSettingsOpen.collectAsState()
+    val isFindClipsStartOpen by viewModel.isFindClipsStartOpen.collectAsState()
+    val isFindClipsWorkingOpen by viewModel.isFindClipsWorkingOpen.collectAsState()
+    val isFindClipsResultsOpen by viewModel.isFindClipsResultsOpen.collectAsState()
+    val isFindClipsMomentPreviewOpen by viewModel.isFindClipsMomentPreviewOpen.collectAsState()
     val layoutGestureHudActive by viewModel.layoutGestureHudActive.collectAsState()
     val exportState by viewModel.exportState.collectAsState()
     val selectedImportVideo by viewModel.selectedImportVideo.collectAsState()
@@ -67,6 +100,12 @@ fun ClipFarmApp(
     val snackbarHostState = remember { SnackbarHostState() }
     val animationsEnabled = AppMotion.rememberAnimationsEnabled()
     var lastExportToastKey by remember { mutableStateOf("IDLE") }
+
+    LaunchedEffect(openFindClipsSignal) {
+        if (openFindClipsSignal > 0) {
+            viewModel.openFindClipsWorkingFromNotification()
+        }
+    }
 
     LaunchedEffect(parityMessage) {
         parityMessage?.let { msg ->
@@ -120,9 +159,17 @@ fun ClipFarmApp(
             .fillMaxSize()
             .background(Ground)
     ) {
-        ErrorBannerHost()
+        ErrorBannerHost(
+            modifier = Modifier
+                .fillMaxWidth()
+                .zIndex(20f)
+        )
 
-        Box(modifier = Modifier.weight(1f)) {
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+        ) {
             when {
                 isSelfTestOpen -> {
                     BackHandler { viewModel.closeSelfTest() }
@@ -144,6 +191,31 @@ fun ClipFarmApp(
                     SettingsDiagnosticsScreen(viewModel = viewModel)
                 }
 
+                isSettingsOpen -> {
+                    BackHandler { viewModel.closeSettings() }
+                    SettingsScreen(viewModel = viewModel)
+                }
+
+                isFindClipsMomentPreviewOpen -> {
+                    BackHandler { viewModel.closeFindClipsMomentPreview() }
+                    FindClipsMomentPreviewScreen(viewModel = viewModel)
+                }
+
+                isFindClipsResultsOpen -> {
+                    BackHandler { viewModel.closeFindClipsResultsToHome() }
+                    FindClipsResultsScreen(viewModel = viewModel)
+                }
+
+                isFindClipsWorkingOpen -> {
+                    BackHandler { viewModel.backFromFindClipsWorkingToStart() }
+                    FindClipsWorkingScreen(viewModel = viewModel)
+                }
+
+                isFindClipsStartOpen -> {
+                    BackHandler { viewModel.closeFindClipsStartToHome() }
+                    FindClipsStartScreen(viewModel = viewModel)
+                }
+
                 isHomeOpen -> {
                     HomeScreen(viewModel = viewModel)
                 }
@@ -154,6 +226,10 @@ fun ClipFarmApp(
 
                     var lastStepNumber by remember { mutableIntStateOf(stepNumber) }
                     val isForward = stepNumber >= lastStepNumber
+
+                    LaunchedEffect(navController) {
+                        navController.enableOnBackPressed(false)
+                    }
 
                     LaunchedEffect(currentStep) {
                         lastStepNumber = stepNumber
@@ -170,13 +246,21 @@ fun ClipFarmApp(
                         }
                     }
 
-                    BackHandler {
-                        if (currentStep == WizardStep.LAYOUT && layoutGestureHudActive) {
-                            viewModel.setLayoutGestureHudActive(false)
-                        } else if (currentStep == WizardStep.IMPORT) {
-                            viewModel.autosaveAndReturnHome()
+                    var showLeaveProjectDialog by remember { mutableStateOf(false) }
+                    var showConfirmDiscardDialog by remember { mutableStateOf(false) }
+
+                    LaunchedEffect(job?.id) {
+                        if (job == null) {
+                            showLeaveProjectDialog = false
+                            showConfirmDiscardDialog = false
+                        }
+                    }
+
+                    val requestLeaveWizard = {
+                        if (job != null) {
+                            showLeaveProjectDialog = true
                         } else {
-                            viewModel.prevStep()
+                            viewModel.autosaveAndReturnHome()
                         }
                     }
 
@@ -185,6 +269,7 @@ fun ClipFarmApp(
                         WizardStep.CUT -> job?.clips?.isNotEmpty() == true && canContinueFromClip
                         WizardStep.CAPTIONS -> true
                         WizardStep.LAYOUT -> true
+                        WizardStep.HOOK -> true
                         WizardStep.EXPORT -> true
                     }
 
@@ -203,12 +288,12 @@ fun ClipFarmApp(
                                     if (currentStep == WizardStep.LAYOUT && layoutGestureHudActive) {
                                         viewModel.setLayoutGestureHudActive(false)
                                     } else if (currentStep == WizardStep.IMPORT) {
-                                        viewModel.autosaveAndReturnHome()
+                                        requestLeaveWizard()
                                     } else {
                                         viewModel.prevStep()
                                     }
                                 },
-                                onClose = { viewModel.autosaveAndReturnHome() },
+                                onClose = requestLeaveWizard,
                                 onTitleClick = { viewModel.openSelfTest() },
                                 onTitleLongClick = if (currentStep == WizardStep.EXPORT) {
                                     { viewModel.saveSharpnessTestFrame() }
@@ -270,11 +355,141 @@ fun ClipFarmApp(
                                 composable(WizardStep.LAYOUT.id) {
                                     LayoutScreen(viewModel = viewModel)
                                 }
+                                composable(WizardStep.HOOK.id) {
+                                    HookScreen(viewModel = viewModel)
+                                }
                                 composable(WizardStep.EXPORT.id) {
                                     OutputScreen(viewModel = viewModel)
                                 }
                             }
+
+                            BackHandler {
+                                if (currentStep == WizardStep.LAYOUT && layoutGestureHudActive) {
+                                    viewModel.setLayoutGestureHudActive(false)
+                                } else if (currentStep == WizardStep.IMPORT) {
+                                    requestLeaveWizard()
+                                } else {
+                                    viewModel.prevStep()
+                                }
+                            }
                         }
+                    }
+
+                    val activeOpenJob = job
+                    if (showLeaveProjectDialog && activeOpenJob != null) {
+                        AlertDialog(
+                            onDismissRequest = { showLeaveProjectDialog = false },
+                            containerColor = Surface,
+                            title = {
+                                Text(
+                                    text = "Leave this project?",
+                                    color = TextPrimary,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            },
+                            text = {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Button(
+                                        onClick = {
+                                            showLeaveProjectDialog = false
+                                            viewModel.autosaveAndReturnHome()
+                                        },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = Accent,
+                                            contentColor = OnAccent
+                                        ),
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(48.dp)
+                                            .testTag("leave_project_save_button")
+                                    ) {
+                                        Text("Save & go home", fontWeight = FontWeight.Bold)
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            showLeaveProjectDialog = false
+                                            showConfirmDiscardDialog = true
+                                        },
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(48.dp)
+                                            .testTag("leave_project_discard_button")
+                                    ) {
+                                        Text(
+                                            text = "Discard",
+                                            color = ErrorRed,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                    TextButton(
+                                        onClick = { showLeaveProjectDialog = false },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(48.dp)
+                                            .testTag("leave_project_keep_button")
+                                    ) {
+                                        Text("Keep editing", color = TextPrimary)
+                                    }
+                                }
+                            },
+                            confirmButton = {},
+                            modifier = Modifier.testTag("leave_project_dialog")
+                        )
+                    }
+
+                    if (showConfirmDiscardDialog && activeOpenJob != null) {
+                        AlertDialog(
+                            onDismissRequest = { showConfirmDiscardDialog = false },
+                            containerColor = Surface,
+                            title = {
+                                Text(
+                                    text = "Discard project?",
+                                    color = TextPrimary,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            },
+                            text = {
+                                Text(
+                                    text = "This deletes all your edits",
+                                    color = TextSecondary
+                                )
+                            },
+                            confirmButton = {
+                                Button(
+                                    onClick = {
+                                        showConfirmDiscardDialog = false
+                                        viewModel.deleteProject(activeOpenJob.id, alsoDeleteExports = false)
+                                        viewModel.autosaveAndReturnHome()
+                                    },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = ErrorRed,
+                                        contentColor = TextPrimary
+                                    ),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("confirm_discard_button")
+                                ) {
+                                    Text("Discard", fontWeight = FontWeight.Bold)
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(
+                                    onClick = { showConfirmDiscardDialog = false },
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("cancel_discard_button")
+                                ) {
+                                    Text("Keep editing", color = TextPrimary)
+                                }
+                            },
+                            modifier = Modifier.testTag("confirm_discard_dialog")
+                        )
                     }
                 }
             }
