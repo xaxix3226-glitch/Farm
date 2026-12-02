@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SignalCellularAlt
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Wifi
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -148,6 +149,7 @@ fun CaptionsScreen(
 
     var selectedTabIndex by remember { mutableIntStateOf(0) }
     var showFontSheet by remember { mutableStateOf(false) }
+    var isFullscreenPreview by remember { mutableStateOf(false) }
     var showTranscriptionSheet by remember { mutableStateOf(false) }
     val transcriptionSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var showManualCaptionDialog by remember { mutableStateOf(false) }
@@ -388,7 +390,7 @@ fun CaptionsScreen(
                                 .fillMaxSize()
                                 .pointerInput(Unit) {
                                     detectTapGestures(
-                                        onTap = { viewModel.clipPlayer.togglePlayPause() },
+                                        onTap = { isFullscreenPreview = true },
                                         onDoubleTap = {
                                             applyCaptionDragPosition(
                                                 CaptionSafeZones.DEFAULT_SAFE_CAPTION_X,
@@ -811,6 +813,100 @@ fun CaptionsScreen(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .zIndex(10f)
+                )
+            }
+        }
+    }
+
+    if (isFullscreenPreview) {
+        androidx.activity.compose.BackHandler { isFullscreenPreview = false }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .zIndex(100f)
+                .background(Color.Black)
+                .testTag("captions_fullscreen_preview")
+        ) {
+            LayoutPreviewFrame(
+                exoPlayer = viewModel.clipPlayer.exoPlayer,
+                sourceUri = currentJob.sourceUri,
+                thumbnailRepository = viewModel.thumbnailRepository,
+                layout = activeLayout,
+                sourceWidth = currentJob.sourceWidth,
+                sourceHeight = currentJob.sourceHeight,
+                aspect = currentJob.settings.aspect,
+                isPlaying = isPlaying,
+                currentPositionMs = currentPositionMs,
+                onTogglePlayPause = { viewModel.clipPlayer.togglePlayPause() },
+                showSafeZones = true,
+                safeZoneWarning = false,
+                sampleAutoContrastLuminance = resolvedAutoContrast,
+                captionPosX = resolvedPosX,
+                captionPosY = resolvedPosY,
+                onSampledLuminance = { sampledLuminance = it },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(Unit) {
+                        detectTapGestures(
+                            onTap = { viewModel.clipPlayer.togglePlayPause() }
+                        )
+                    }
+                    .pointerInput(settings.enabled) {
+                        if (!settings.enabled) return@pointerInput
+                        detectTransformGestures(panZoomLock = false) { _, pan, zoom, _ ->
+                            if (pan != Offset.Zero) {
+                                val w = previewSize.width.coerceAtLeast(1).toFloat()
+                                val h = previewSize.height.coerceAtLeast(1).toFloat()
+                                val (clampedX, clampedY) = CaptionSafeZones.clampCaptionPosition(
+                                    latestPosX + pan.x / w,
+                                    latestPosY + pan.y / h
+                                )
+                                applyCaptionDragPosition(clampedX, clampedY)
+                            }
+                            if (abs(zoom - 1f) > 0.002f) {
+                                applyCaptionScale(latestSizeScale * zoom)
+                            }
+                        }
+                    }
+            ) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val hasActiveHook = activeClip.hookTitle.enabled && activeClip.hookTitle.text.isNotBlank()
+                    if ((settings.enabled && hasPreviewWords) || hasActiveHook) {
+                        CaptionRenderer.drawCaptions(
+                            context = context,
+                            canvas = drawContext.canvas.nativeCanvas,
+                            words = previewWords,
+                            template = activeTemplate,
+                            settings = settings,
+                            timeMs = previewTimeMs,
+                            frameW = size.width.toInt(),
+                            frameH = size.height.toInt(),
+                            manualBreaks = activeClip.manualBreaks,
+                            overrides = activeOverrides,
+                            hookTitle = activeClip.hookTitle,
+                            backgroundLuminance = if (resolvedAutoContrast) sampledLuminance else null,
+                            clipDurationMs = (activeClip.endMs - activeClip.startMs).coerceAtLeast(100L)
+                        )
+                    }
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(20.dp)
+                    .size(48.dp)
+                    .clip(androidx.compose.foundation.shape.CircleShape)
+                    .background(Ground.copy(alpha = 0.8f))
+                    .clickable { isFullscreenPreview = false }
+                    .testTag("captions_fullscreen_close_button"),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = "Exit fullscreen",
+                    tint = TextPrimary,
+                    modifier = Modifier.size(24.dp)
                 )
             }
         }

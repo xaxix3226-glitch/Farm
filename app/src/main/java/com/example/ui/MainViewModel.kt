@@ -1773,7 +1773,17 @@ class MainViewModel internal constructor(
     }
 
     fun toggleCleanAudio() {
-        updateJobAudioSettings { it.copy(cleanAudio = !it.cleanAudio) }
+        val current = currentJob.value?.settings?.audioSettings?.cleanAudio == true
+        setCleanAudioMode(if (current) "Off" else "Light")
+    }
+
+    fun setCleanAudioMode(mode: String) {
+        updateJobAudioSettings {
+            it.copy(
+                cleanAudioMode = mode,
+                cleanAudio = mode != "Off"
+            )
+        }
     }
 
     private fun pushClipTimelineUndo() {

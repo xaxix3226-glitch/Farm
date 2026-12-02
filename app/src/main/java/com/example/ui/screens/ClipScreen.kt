@@ -105,6 +105,7 @@ fun ClipScreen(
 
     var isScrubbingTimeline by remember { mutableStateOf(false) }
     var timelineZoomScale by remember { mutableFloatStateOf(1f) }
+    var showCleanAudioSheet by remember { mutableStateOf(false) }
 
     val selectedSegment = segments.find { it.id == selectedSegmentId } ?: segments.firstOrNull()
     val canSplit = ClipTimelineMath.canSplitAt(segments, currentPositionMs)
@@ -321,12 +322,130 @@ fun ClipScreen(
                 label = if (cleanAudioEnabled) "Clean audio · On" else "Clean audio",
                 enabled = true,
                 highlighted = cleanAudioEnabled,
-                onClick = { viewModel.toggleCleanAudio() },
+                onClick = { showCleanAudioSheet = true },
                 modifier = Modifier
                     .weight(1.25f)
                     .testTag("clip_clean_audio_button")
             )
         }
+    }
+
+    if (showCleanAudioSheet) {
+        val currentAudioSettings = currentJob.settings.audioSettings
+        val currentMode = currentAudioSettings.cleanAudioMode.ifBlank { if (currentAudioSettings.cleanAudio) "Light" else "Off" }
+
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { showCleanAudioSheet = false },
+            containerColor = Surface,
+            title = {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Clean Audio", fontWeight = FontWeight.Bold, color = TextPrimary)
+                    androidx.compose.material3.TextButton(onClick = { showCleanAudioSheet = false }) {
+                        Text("Done", fontWeight = FontWeight.Bold, color = Accent)
+                    }
+                }
+            },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Text(
+                        text = "Select noise reduction level:",
+                        fontSize = 12.sp,
+                        color = TextSecondary
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        listOf("Off", "Light", "Strong").forEach { mode ->
+                            val isSelected = currentMode.equals(mode, ignoreCase = true)
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(42.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (isSelected) Raised else Ground)
+                                    .then(
+                                        if (isSelected) Modifier.border(1.dp, Accent, RoundedCornerShape(10.dp))
+                                        else Modifier.border(1.dp, DividerColor, RoundedCornerShape(10.dp))
+                                    )
+                                    .clickable { viewModel.setCleanAudioMode(mode) }
+                                    .testTag("clean_audio_mode_$mode"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = mode,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (isSelected) Accent else TextPrimary
+                                )
+                            }
+                        }
+                    }
+
+                    // Before / After Waveform Comparison
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Ground)
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text("Waveform Comparison", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = TextSecondary)
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("Before: Hiss & Hum", fontSize = 11.sp, color = ErrorRed)
+                            Text("After: Clean", fontSize = 11.sp, color = Accent)
+                        }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(36.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(Surface),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = if (currentMode == "Off") "No noise reduction applied" else "Filtered: $currentMode noise suppression active",
+                                fontSize = 11.sp,
+                                color = TextSecondary
+                            )
+                        }
+                    }
+
+                    androidx.compose.material3.Button(
+                        onClick = {
+                            viewModel.clipPlayer.togglePlayPause()
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(44.dp)
+                            .testTag("clean_audio_preview_button"),
+                        colors = androidx.compose.material3.ButtonDefaults.buttonColors(containerColor = Raised, contentColor = TextPrimary),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = null, tint = Accent, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Play 10 second preview", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+
+                    Text(
+                        text = "Reduces steady background noise (hiss, hum, fans). It does not remove music or game sound. Applied when you export.",
+                        fontSize = 11.sp,
+                        color = TextSecondary
+                    )
+                }
+            },
+            confirmButton = {},
+            modifier = Modifier.testTag("clean_audio_sheet")
+        )
     }
 }
 

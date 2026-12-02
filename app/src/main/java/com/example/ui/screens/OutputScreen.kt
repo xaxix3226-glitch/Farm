@@ -335,6 +335,55 @@ fun OutputScreen(
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            // EXPORT SUMMARY LIST CARD (Jump-back rows)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Surface)
+                    .border(1.dp, DividerColor, RoundedCornerShape(16.dp))
+                    .padding(12.dp)
+                    .testTag("output_summary_card"),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "EXPORT SUMMARY",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TextSecondary,
+                    letterSpacing = 1.sp
+                )
+
+                val cutLabel = if (activeClip != null) "${com.example.util.TimeUtil.formatMs(activeClip.startMs)} - ${com.example.util.TimeUtil.formatMs(activeClip.endMs)}" else "Full video"
+                val captionsLabel = if (settings.captionSettings.enabled) captionTemplate.name else "Disabled"
+                val layoutLabel = "${settings.aspect.label} | ${activeLayout.javaClass.simpleName.replace("Canvas", "Fill").replace("Fit", "Blur")}"
+                val cleanAudioLabel = settings.audioSettings.cleanAudioMode.ifBlank { if (settings.audioSettings.cleanAudio) "Light" else "Off" }
+
+                ExportSummaryRow(
+                    label = "Cut",
+                    value = cutLabel,
+                    onClick = { viewModel.goToStep(com.example.domain.model.WizardStep.CUT) },
+                    testTag = "summary_row_cut"
+                )
+                ExportSummaryRow(
+                    label = "Captions",
+                    value = captionsLabel,
+                    onClick = { viewModel.goToStep(com.example.domain.model.WizardStep.CAPTIONS) },
+                    testTag = "summary_row_captions"
+                )
+                ExportSummaryRow(
+                    label = "Layout",
+                    value = layoutLabel,
+                    onClick = { viewModel.goToStep(com.example.domain.model.WizardStep.LAYOUT) },
+                    testTag = "summary_row_layout"
+                )
+                ExportSummaryRow(
+                    label = "Clean audio",
+                    value = cleanAudioLabel,
+                    onClick = { viewModel.goToStep(com.example.domain.model.WizardStep.CUT) },
+                    testTag = "summary_row_clean_audio"
+                )
+            }
             if (sourceMinDim in 1 until 720 && settings.aspect.height > settings.aspect.width) {
                 Row(
                     modifier = Modifier
@@ -1216,5 +1265,32 @@ private fun OutputTogglePill(
             color = if (checked) Accent else TextPrimary,
             maxLines = 1
         )
+    }
+}
+
+@Composable
+private fun ExportSummaryRow(
+    label: String,
+    value: String,
+    onClick: () -> Unit,
+    testTag: String
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(42.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(Raised)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp)
+            .testTag(testTag),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(text = label, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = TextSecondary)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(text = value, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
+            Icon(imageVector = Icons.Default.PlayArrow, contentDescription = null, tint = TextSecondary, modifier = Modifier.size(14.dp))
+        }
     }
 }

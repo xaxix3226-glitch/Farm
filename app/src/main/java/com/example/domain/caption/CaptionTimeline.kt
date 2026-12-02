@@ -112,8 +112,12 @@ object CaptionTimeline {
         for (k in group.words.indices) {
             val w = group.words[k]
             val shiftedStart = (w.startMs + wordSyncMs).coerceAtLeast(groupStart)
-            effectiveStarts[k] = if (k == 0) shiftedStart else maxOf(shiftedStart, effectiveStarts[k - 1])
-            effectiveEnds[k] = maxOf(w.endMs + wordSyncMs, effectiveStarts[k])
+            effectiveStarts[k] = if (k == 0) {
+                shiftedStart
+            } else {
+                maxOf(shiftedStart, effectiveStarts[k - 1] + 130L)
+            }
+            effectiveEnds[k] = maxOf(w.endMs + wordSyncMs, effectiveStarts[k] + 150L)
         }
 
         // Hard Rule: Nothing animates or is visible outside its group's [startMs, endMs] window

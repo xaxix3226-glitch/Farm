@@ -15,10 +15,11 @@ data class AudioSettings(
     val fadeOutSec: Float = 0f, // 0f .. 1f
     val videoFadeInBlack: Boolean = false, // 0.3s fade in from black (video + audio)
     val videoFadeOutBlack: Boolean = false, // 0.3s fade out to black (video + audio)
-    val cleanAudio: Boolean = false // OFF by default; high-pass + adaptive background noise suppression
+    val cleanAudio: Boolean = false, // OFF by default; high-pass + adaptive background noise suppression
+    val cleanAudioMode: String = "Off" // "Off", "Light", "Strong"
 ) {
     fun resolvedSummary(): String =
-        "$normalizeLoudness:$volumePct:$muted:$fadeInSec:$fadeOutSec:$videoFadeInBlack:$videoFadeOutBlack:$cleanAudio"
+        "$normalizeLoudness:$volumePct:$muted:$fadeInSec:$fadeOutSec:$videoFadeInBlack:$videoFadeOutBlack:$cleanAudio:$cleanAudioMode"
 }
 
 @Serializable
