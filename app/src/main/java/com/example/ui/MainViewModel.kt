@@ -32,10 +32,12 @@ import com.example.domain.findclips.FindClipsTranscriptionOption
 import com.example.domain.findclips.FindClipsWorker
 import com.example.domain.caption.ApiKeyTestResult
 import com.example.domain.caption.BuiltInTemplates
+import com.example.domain.caption.CaptionCustomizationPresets
 import com.example.domain.caption.CaptionSafeZones
 import com.example.domain.caption.CaptionTimingCheckResult
 import com.example.domain.caption.CaptionTimingChecker
 import com.example.domain.caption.GeminiAnalysisMerger
+import com.example.domain.caption.TemplateColorKind
 import com.example.domain.caption.GeminiAnalysisOutcome
 import com.example.domain.caption.GeminiAnalysisWorker
 import com.example.domain.caption.GeminiClipAnalysisResult
@@ -47,12 +49,16 @@ import com.example.domain.model.AspectRatio
 import com.example.domain.model.AudioSettings
 import com.example.domain.model.Background
 import com.example.domain.model.BackgroundMode
+import com.example.domain.model.BoxOverride
 import com.example.domain.model.CaptionSettings
 import com.example.domain.model.CaptionStyleOverrides
+import com.example.domain.model.CaptionTemplate
 import com.example.domain.model.Clip
 import com.example.domain.model.GeminiAnalysisStatus
 import com.example.domain.model.GeminiClipAnalysis
+import com.example.domain.model.HighlightTransitionMode
 import com.example.domain.model.HookTitle
+import com.example.domain.model.ShadowOverride
 import com.example.domain.model.DisplayMode
 import com.example.domain.model.Job
 import com.example.domain.model.JobSettings
@@ -97,6 +103,7 @@ import com.example.domain.transcription.InvalidTranscriptionKeyException
 import com.example.domain.transcription.MissingTranscriptionKeyException
 import com.example.util.ApiKeyErrorFormatter
 import com.example.util.ApiKeyStatus
+import com.example.util.BrandColorStore
 import com.example.util.CaptionTestFrameSaver
 import com.example.util.NetworkMonitor
 import com.example.util.NetworkStatus
@@ -258,6 +265,14 @@ class MainViewModel internal constructor(
     private val _pendingRegenerateConfirmationClipId = MutableStateFlow<String?>(null)
     val pendingRegenerateConfirmationClipId: StateFlow<String?> = _pendingRegenerateConfirmationClipId.asStateFlow()
 
+    val brandColors: StateFlow<List<Long>> = BrandColorStore.brandColors
+
+    private val _captionCustomNotice = MutableStateFlow<String?>(null)
+    val captionCustomNotice: StateFlow<String?> = _captionCustomNotice.asStateFlow()
+
+    private val _applyAllConfirmCount = MutableStateFlow<Int?>(null)
+    val applyAllConfirmCount: StateFlow<Int?> = _applyAllConfirmCount.asStateFlow()
+
     private val transcriptUndoByClip = HashMap<String, ArrayDeque<TranscriptEditSnapshot>>()
     private val transcriptRedoByClip = HashMap<String, ArrayDeque<TranscriptEditSnapshot>>()
     private val _canUndoTranscript = MutableStateFlow(false)
@@ -309,7 +324,8 @@ class MainViewModel internal constructor(
     private data class ClipTimelineSnapshot(
         val segments: List<TimelineSegment>,
         val selectedSegmentId: String?,
-        val playheadMs: Long
+        val playheadMs: Long,
+        val timelineDomain: Pair<Long, Long>? = null
     )
 
     private val _clipSegments = MutableStateFlow<List<TimelineSegment>>(emptyList())
@@ -317,6 +333,9 @@ class MainViewModel internal constructor(
 
     private val _selectedClipSegmentId = MutableStateFlow<String?>(null)
     val selectedClipSegmentId: StateFlow<String?> = _selectedClipSegmentId.asStateFlow()
+
+    private val _clipTimelineDomain = MutableStateFlow<Pair<Long, Long>?>(null)
+    val clipTimelineDomain: StateFlow<Pair<Long, Long>?> = _clipTimelineDomain.asStateFlow()
 
     private val _canUndoClipTimeline = MutableStateFlow(false)
     val canUndoClipTimeline: StateFlow<Boolean> = _canUndoClipTimeline.asStateFlow()
@@ -479,6 +498,7 @@ class MainViewModel internal constructor(
     init {
         AppErrorReporter.init(application)
         FontRepository.registerOptionalWeights(application)
+        BrandColorStore.reload(application)
 
         runCatching { exportQueueRepository.markUnfinishedInterruptedOnStartup() }
 
@@ -1313,7 +1333,7 @@ class MainViewModel internal constructor(
         }
 
         val activeClip = job.clips.find { it.id == job.activeClipId } ?: job.clips.firstOrNull()
-        val template = BuiltInTemplates.getById(job.settings.captionSettings.templateId)
+        val template = resolvedTemplate(job, activeClip)
         if (activeClip == null) {
             val emptyRes = CaptionTimingCheckResult(
                 clipTitle = "(no clip)",
@@ -1750,6 +1770,7 @@ class MainViewModel internal constructor(
 
         clipTimelineLoadedKey = key
         clipTimelineUndoStack.clear()
+        _clipTimelineDomain.value = null
         clipTimelineNextSegSeq = 1
         val initial = ClipTimelineMath.initialSegments(activeClip.startMs, activeClip.endMs, totalDur)
         _clipSegments.value = initial
@@ -1794,7 +1815,8 @@ class MainViewModel internal constructor(
             ClipTimelineSnapshot(
                 segments = _clipSegments.value,
                 selectedSegmentId = _selectedClipSegmentId.value,
-                playheadMs = clipPlayer.currentPositionMs.value
+                playheadMs = clipPlayer.currentPositionMs.value,
+                timelineDomain = _clipTimelineDomain.value
             )
         )
         _canUndoClipTimeline.value = clipTimelineUndoStack.isNotEmpty()
@@ -1829,6 +1851,14 @@ class MainViewModel internal constructor(
         if (updated.size == 1) {
             val only = updated.first()
             updateActiveClipBounds(only.startMs, only.endMs)
+            _clipTimelineDomain.value = only.startMs to only.endMs
+        }
+        val nextSeg = updated.find { it.id == nextSelectedId } ?: updated.firstOrNull()
+        if (nextSeg != null) {
+            val curPos = clipPlayer.currentPositionMs.value
+            if (curPos !in nextSeg.startMs..nextSeg.endMs) {
+                clipPlayer.seekTo(nextSeg.startMs)
+            }
         }
     }
 
@@ -1923,6 +1953,7 @@ class MainViewModel internal constructor(
         _canUndoClipTimeline.value = clipTimelineUndoStack.isNotEmpty()
         _clipSegments.value = prev.segments
         _selectedClipSegmentId.value = prev.selectedSegmentId
+        _clipTimelineDomain.value = prev.timelineDomain
         updateClipContinueState(prev.segments)
         if (prev.segments.size == 1) {
             val only = prev.segments.first()
@@ -1937,6 +1968,10 @@ class MainViewModel internal constructor(
         lastWaveformSourceKey = null
         _waveformState.value = WaveformUiState.Idle
         thumbnailRepository.clearTimelineCache()
+    }
+
+    fun flushPersistenceSync() {
+        jobRepository.flushPendingSaveSync()
     }
 
     fun renameClip(clipId: String, newTitle: String) {
@@ -1989,45 +2024,120 @@ class MainViewModel internal constructor(
         }
     }
 
+    private fun resolvedTemplateId(job: Job, clip: Clip? = null): String {
+        val targetClip = clip ?: (job.clips.find { it.id == job.activeClipId } ?: job.clips.firstOrNull())
+        return targetClip?.captionStyleOverrides?.templateId ?: job.settings.captionSettings.templateId
+    }
+
+    private fun resolvedTemplate(job: Job, clip: Clip? = null): CaptionTemplate {
+        return BuiltInTemplates.getById(resolvedTemplateId(job, clip))
+    }
+
     fun setCaptionTemplate(templateId: String) {
         val job = currentJob.value ?: return
-        val template = BuiltInTemplates.getById(templateId)
-        val canonicalId = template.id
+        val newTemplate = BuiltInTemplates.getById(templateId)
+        val canonicalId = newTemplate.id
         val variantPair = job.settings.captionSettings.templateVariants[canonicalId]
         val activeVariant = variantPair?.activeVariant ?: "A"
-        val variantDefaults = if (activeVariant.equals("B", ignoreCase = true)) {
-            variantPair?.variantB ?: template.variantB
-        } else {
-            variantPair?.variantA ?: template.variantA
+        val activeClip = job.clips.find { it.id == job.activeClipId } ?: job.clips.firstOrNull()
+        val applyAll = job.studioApplyToAllClips || activeClip == null
+        var anyMotionRemoved = false
+
+        fun preserveOverridesForNewTemplate(
+            o: CaptionStyleOverrides,
+            clipTemplateId: String?
+        ): CaptionStyleOverrides {
+            // Rule 20: If a Style (Aa tile) was active, tapping a Template resets the 5 Style-owned props.
+            val afterStyleReset = if (!o.stylePresetId.isNullOrBlank()) {
+                o.copy(
+                    stylePresetId = null,
+                    textColor = null,
+                    textGradientTop = null,
+                    textGradientBottom = null,
+                    outlineColor = null,
+                    outlineWidth = null,
+                    outlineOpacity = null,
+                    outlineOnly = null,
+                    shadow = null,
+                    glowEnabled = null,
+                    glowColor = null,
+                    glowStrength = null,
+                    glowLinkedToText = null,
+                    box = null,
+                    bubbleId = null
+                )
+            } else o
+
+            val motionAllowed = CaptionCustomizationPresets.isMotionEffectAllowed(newTemplate, afterStyleReset.motionEffectId)
+            if (!motionAllowed && afterStyleReset.motionEffectId != null) {
+                anyMotionRemoved = true
+            }
+
+            // Rule 19 + Check #62: Preserve Secondary/highlight properties across 1-colour templates so a round-trip restores them.
+            // Curve -> 0 (null) if disallowed; motion effect cleared if disallowed; template animation overrides reset.
+            return afterStyleReset.copy(
+                templateId = clipTemplateId,
+                curveAmount = if (CaptionCustomizationPresets.isCurveAllowed(newTemplate)) afterStyleReset.curveAmount else null,
+                motionEffectId = if (motionAllowed) afterStyleReset.motionEffectId else null,
+                entryAnimation = null,
+                exitAnimation = null,
+                wordReveal = null,
+                wordEntry = null,
+                animationSpeed = null
+            )
         }
 
-        val updatedSettings = job.settings.copy(
-            captionSettings = job.settings.captionSettings.copy(
-                templateId = canonicalId,
-                activeVariantId = activeVariant,
-                fontIdOverride = null
-            ),
-            captionStyleOverrides = applyVariantOverrides(
-                clearTemplateStylingOverrides(job.settings.captionStyleOverrides),
-                variantDefaults
+        val updatedJob = if (applyAll) {
+            val updatedSettingsOverrides = preserveOverridesForNewTemplate(job.settings.captionStyleOverrides, null)
+            val updatedJobOverrides = job.captionStyleOverrides?.let { preserveOverridesForNewTemplate(it, null) }
+            val updatedSettings = job.settings.copy(
+                captionSettings = job.settings.captionSettings.copy(
+                    templateId = canonicalId,
+                    activeVariantId = activeVariant
+                ),
+                captionStyleOverrides = updatedSettingsOverrides
             )
-        )
-        val updatedClips = job.clips.map { clip ->
-            clip.copy(
-                captionStyleOverrides = clip.captionStyleOverrides?.let {
-                    applyVariantOverrides(clearTemplateStylingOverrides(it), variantDefaults)
-                }
-            )
-        }
-        jobRepository.updateJob(
+            val updatedClips = job.clips.map { clip ->
+                clip.copy(
+                    captionStyleOverrides = clip.captionStyleOverrides?.let { preserveOverridesForNewTemplate(it, null) },
+                    renderedSettingsHash = null
+                )
+            }
             job.copy(
                 settings = updatedSettings,
-                captionStyleOverrides = job.captionStyleOverrides?.let {
-                    applyVariantOverrides(clearTemplateStylingOverrides(it), variantDefaults)
-                },
+                captionStyleOverrides = updatedJobOverrides,
                 clips = updatedClips
             )
-        )
+        } else {
+            val targetClip = activeClip!!
+            val updatedClips = job.clips.map { clip ->
+                if (clip.id == targetClip.id) {
+                    val base = clip.captionStyleOverrides ?: job.captionStyleOverrides ?: job.settings.captionStyleOverrides
+                    clip.copy(
+                        captionStyleOverrides = preserveOverridesForNewTemplate(base, canonicalId),
+                        renderedSettingsHash = null
+                    )
+                } else {
+                    clip
+                }
+            }
+            job.copy(clips = updatedClips)
+        }
+
+        jobRepository.updateJob(updatedJob)
+
+        val resolvedActiveClip = updatedJob.clips.find { it.id == updatedJob.activeClipId } ?: updatedJob.clips.firstOrNull()
+        val effectiveAfter = resolvedActiveClip?.captionStyleOverrides ?: updatedJob.captionStyleOverrides ?: updatedJob.settings.captionStyleOverrides
+        val hasCustom = effectiveAfter.copy(templateId = null) != CaptionStyleOverrides() ||
+            (applyAll && (
+                updatedJob.settings.captionSettings.fontIdOverride != null ||
+                    kotlin.math.abs(updatedJob.settings.captionSettings.sizeScale - 1.0f) > 0.01f
+                ))
+        _captionCustomNotice.value = when {
+            anyMotionRemoved -> "Effect removed for this style"
+            hasCustom -> "Customisations kept · Reset"
+            else -> null
+        }
     }
 
     fun setTemplateVariant(templateId: String, variantId: String) {
@@ -2036,7 +2146,7 @@ class MainViewModel internal constructor(
         val canonicalId = template.id
         val targetVariant = if (variantId.equals("B", ignoreCase = true)) "B" else "A"
         val existingVariants = job.settings.captionSettings.templateVariants
-        val currentCanonicalId = BuiltInTemplates.getById(job.settings.captionSettings.templateId).id
+        val currentCanonicalId = resolvedTemplate(job).id
         val existingPair = existingVariants[canonicalId] ?: TemplateVariantPair(
             activeVariant = "A",
             variantA = template.variantA,
@@ -2193,54 +2303,471 @@ class MainViewModel internal constructor(
     }
 
     fun setCaptionSizeScale(scale: Float) {
-        updateCaptionSettings { it.copy(sizeScale = scale.coerceIn(0.7f, 1.5f)) }
+        val clamped = scale.coerceIn(0.5f, 2.0f)
+        if (currentJob.value?.studioApplyToAllClips == true) {
+            updateCaptionSettings { it.copy(sizeScale = clamped) }
+        }
+        updateStudioOverrides { it.copy(sizeScale = clamped) }
     }
 
     fun setCaptionFont(fontId: String?) {
-        updateCaptionSettings { it.copy(fontIdOverride = fontId) }
+        if (currentJob.value?.studioApplyToAllClips == true) {
+            updateCaptionSettings { it.copy(fontIdOverride = fontId) }
+        }
         updateStudioOverrides { it.copy(fontId = fontId) }
     }
 
     fun setCaptionTextColor(colorArgb: Long?) {
-        updateStudioOverrides { it.copy(textColor = colorArgb) }
+        if (colorArgb == null) {
+            updateStudioOverrides { it.copy(textColor = null, textGradientTop = null, textGradientBottom = null) }
+        } else {
+            updatePrimaryColor(colorArgb)
+        }
     }
 
     fun setCaptionTextOpacity(opacity: Float) {
         updateStudioOverrides { it.copy(textOpacity = opacity.coerceIn(0.2f, 1.0f)) }
     }
 
+    fun setCaptionWordSpacing(spacing: Float) {
+        updateStudioOverrides { it.copy(wordSpacing = spacing.coerceIn(-0.10f, 0.60f)) }
+    }
+
+    fun setCaptionLetterSpacing(spacingEm: Float) {
+        updateStudioOverrides { it.copy(letterSpacing = spacingEm.coerceIn(-0.05f, 0.30f)) }
+    }
+
+    fun setCaptionLineSpacing(spacing: Float) {
+        updateStudioOverrides { it.copy(lineSpacing = spacing.coerceIn(1.0f, 2.0f)) }
+    }
+
     fun setCaptionTextCase(textCase: String) {
-        updateStudioOverrides { it.copy(textCase = textCase) }
+        updateStudioOverrides { it.copy(textCase = if (textCase == "TEMPLATE") null else textCase) }
     }
 
     fun setCaptionBold(bold: Boolean) {
-        updateStudioOverrides { it.copy(fontWeight = if (bold) 800 else 500) }
+        val job = currentJob.value ?: return
+        val activeClip = job.clips.find { it.id == job.activeClipId } ?: job.clips.firstOrNull()
+        val template = resolvedTemplate(job, activeClip)
+        val effective = activeClip?.captionStyleOverrides ?: job.captionStyleOverrides ?: job.settings.captionStyleOverrides
+        val currentFontId = effective.fontId ?: job.settings.captionSettings.fontIdOverride ?: template.fontRef
+        val baseWeight = FontRepository.getDefaultWeight(currentFontId)
+        if (bold) {
+            val heavier = FontRepository.nextHeavierWeight(getApplication(), currentFontId, baseWeight) ?: return
+            updateStudioOverrides { it.copy(fontWeight = heavier.coerceAtMost(900)) }
+        } else {
+            updateStudioOverrides { it.copy(fontWeight = null) }
+        }
+    }
+
+    fun setCaptionItalic(italic: Boolean?) {
+        updateStudioOverrides { it.copy(italic = italic) }
+    }
+
+    fun setCaptionCurveAmount(curve: Float) {
+        val job = currentJob.value ?: return
+        val template = resolvedTemplate(job)
+        val clamped = if (CaptionCustomizationPresets.isCurveAllowed(template)) curve.coerceIn(-100f, 100f) else 0f
+        updateStudioOverrides { it.copy(curveAmount = clamped) }
     }
 
     fun setCaptionShadowEnabled(enabled: Boolean) {
         updateStudioOverrides {
             val nextShadow = if (enabled) {
-                (it.shadow ?: com.example.domain.model.ShadowOverride()).copy(
+                (it.shadow ?: ShadowOverride()).copy(
                     opacity = 0.8f,
                     blur = 0.005f,
                     dx = 0f,
                     dy = 0.003f
                 )
             } else {
-                com.example.domain.model.ShadowOverride(
+                ShadowOverride(
                     opacity = 0f,
                     blur = 0f,
                     dx = 0f,
                     dy = 0f
                 )
             }
-            it.copy(shadow = nextShadow)
+            it.copy(
+                shadow = nextShadow,
+                lookEffectEdited = if (it.lookEffectId != null) true else it.lookEffectEdited
+            )
+        }
+    }
+
+    fun setCaptionShadowOverride(
+        color: Long? = null,
+        opacity: Float? = null,
+        blurWidthFraction: Float? = null,
+        dxWidthFraction: Float? = null,
+        dyWidthFraction: Float? = null
+    ) {
+        updateStudioOverrides {
+            val prev = it.shadow ?: ShadowOverride()
+            it.copy(
+                shadow = prev.copy(
+                    color = color ?: prev.color,
+                    opacity = opacity?.coerceIn(0f, 1f) ?: prev.opacity,
+                    blur = blurWidthFraction?.coerceIn(0f, 0.03f) ?: prev.blur,
+                    dx = dxWidthFraction?.coerceIn(-0.03f, 0.03f) ?: prev.dx,
+                    dy = dyWidthFraction?.coerceIn(-0.03f, 0.03f) ?: prev.dy
+                ),
+                lookEffectEdited = if (it.lookEffectId != null) true else it.lookEffectEdited
+            )
+        }
+    }
+
+    fun setCaptionStrokeOverride(color: Long? = null, widthFraction: Float? = null) {
+        updateStudioOverrides {
+            it.copy(
+                outlineColor = color ?: it.outlineColor,
+                outlineWidth = widthFraction?.coerceIn(0f, 0.03f) ?: it.outlineWidth,
+                lookEffectEdited = if (it.lookEffectId != null) true else it.lookEffectEdited
+            )
         }
     }
 
     fun setCaptionHighlightColor(colorArgb: Long) {
-        updateStudioOverrides {
-            it.copy(highlightColor = colorArgb, emphasisColor = colorArgb)
+        updateSecondaryColor(colorArgb)
+    }
+
+    fun setHighlightTransition(mode: HighlightTransitionMode) {
+        updateStudioOverrides { it.copy(highlightTransition = mode) }
+    }
+
+    fun updatePrimaryColor(colorArgb: Long) {
+        val job = currentJob.value ?: return
+        val template = resolvedTemplate(job)
+        val slotMeta = CaptionCustomizationPresets.getColorSlotMeta(template)
+        updateStudioOverrides { o ->
+            val lookEffect = CaptionCustomizationPresets.getLookEffect(o.lookEffectId)
+            val glowLinked = o.glowLinkedToText ?: (slotMeta.defaultLinked && slotMeta.kind == TemplateColorKind.STATIC_GLOW || lookEffect?.glowLinkedToPrimary == true)
+            val underlineLinked = o.underlineLinkedToText ?: (slotMeta.defaultLinked && slotMeta.kind == TemplateColorKind.MOVING_UNDERLINE)
+            if (slotMeta.kind == TemplateColorKind.STATIC_GRADIENT) {
+                val keepBottom = o.textGradientBottom
+                o.copy(
+                    textColor = colorArgb,
+                    textGradientTop = if (keepBottom != null) colorArgb else null,
+                    textGradientBottom = keepBottom
+                )
+            } else {
+                o.copy(
+                    textColor = colorArgb,
+                    textGradientTop = null,
+                    textGradientBottom = null,
+                    glowColor = if (glowLinked) null else o.glowColor,
+                    highlightColor = if (underlineLinked) colorArgb else o.highlightColor,
+                    emphasisColor = if (underlineLinked) colorArgb else o.emphasisColor
+                )
+            }
+        }
+    }
+
+    fun updatePrimaryGradient(topColor: Long, bottomColor: Long) {
+        updateStudioOverrides { o ->
+            o.copy(
+                textColor = topColor,
+                textGradientTop = topColor,
+                textGradientBottom = bottomColor
+            )
+        }
+    }
+
+    fun updateSecondaryColor(colorArgb: Long) {
+        val job = currentJob.value ?: return
+        val template = resolvedTemplate(job)
+        val slotMeta = CaptionCustomizationPresets.getColorSlotMeta(template)
+        updateStudioOverrides { o ->
+            when (slotMeta.kind) {
+                TemplateColorKind.STATIC_GLOW -> o.copy(
+                    glowColor = colorArgb,
+                    glowEnabled = true,
+                    glowLinkedToText = false
+                )
+                TemplateColorKind.STATIC_GRADIENT -> o.copy(
+                    textGradientTop = o.textGradientTop ?: template.gradientTopColor ?: template.textColor,
+                    textGradientBottom = colorArgb
+                )
+                TemplateColorKind.STATIC_HALO -> o.copy(
+                    haloColor = colorArgb
+                )
+                TemplateColorKind.MOVING_UNDERLINE -> o.copy(
+                    highlightColor = colorArgb,
+                    emphasisColor = colorArgb,
+                    underlineLinkedToText = false
+                )
+                else -> o.copy(
+                    highlightColor = colorArgb,
+                    emphasisColor = colorArgb
+                )
+            }
+        }
+    }
+
+    fun resetPrimaryColorToTemplate() {
+        val job = currentJob.value ?: return
+        val template = resolvedTemplate(job)
+        val slotMeta = CaptionCustomizationPresets.getColorSlotMeta(template)
+        updateStudioOverrides { o ->
+            if (slotMeta.kind == TemplateColorKind.STATIC_GRADIENT) {
+                o.copy(textColor = null, textGradientTop = null)
+            } else {
+                o.copy(textColor = null, textGradientTop = null, textGradientBottom = null)
+            }
+        }
+    }
+
+    fun resetSecondaryColorToTemplate() {
+        val job = currentJob.value ?: return
+        val template = resolvedTemplate(job)
+        val slotMeta = CaptionCustomizationPresets.getColorSlotMeta(template)
+        updateStudioOverrides { o ->
+            when (slotMeta.kind) {
+                TemplateColorKind.STATIC_GLOW -> o.copy(glowColor = null, glowLinkedToText = true)
+                TemplateColorKind.STATIC_GRADIENT -> o.copy(textGradientBottom = null)
+                TemplateColorKind.STATIC_HALO -> o.copy(haloColor = null)
+                TemplateColorKind.MOVING_UNDERLINE -> o.copy(highlightColor = null, emphasisColor = null, underlineLinkedToText = true)
+                else -> o.copy(highlightColor = null, emphasisColor = null)
+            }
+        }
+    }
+
+    fun swapPrimarySecondary() {
+        val job = currentJob.value ?: return
+        val template = resolvedTemplate(job)
+        val slotMeta = CaptionCustomizationPresets.getColorSlotMeta(template)
+        if (!slotMeta.showSecondaryAndSwap) return
+        val (defPrimary, defSecondary) = CaptionCustomizationPresets.templateSlotColors(template)
+        updateStudioOverrides { o ->
+            val curPrimary = when (slotMeta.kind) {
+                TemplateColorKind.STATIC_GRADIENT -> o.textGradientTop ?: o.textColor ?: defPrimary
+                else -> o.textColor ?: CaptionCustomizationPresets.getStylePreset(o.stylePresetId)?.textColor ?: defPrimary
+            }
+            val curSecondary = when (slotMeta.kind) {
+                TemplateColorKind.STATIC_GLOW -> o.glowColor ?: template.defaultGlowColor ?: curPrimary
+                TemplateColorKind.STATIC_GRADIENT -> o.textGradientBottom ?: defSecondary ?: 0xFFB9BCC2L
+                TemplateColorKind.STATIC_HALO -> o.haloColor ?: 0xFFFFFFFFL
+                else -> o.highlightColor ?: defSecondary ?: template.highlightColor
+            }
+            when (slotMeta.kind) {
+                TemplateColorKind.STATIC_GLOW -> o.copy(
+                    textColor = curSecondary,
+                    textGradientTop = null,
+                    textGradientBottom = null,
+                    glowColor = curPrimary,
+                    glowEnabled = true,
+                    glowLinkedToText = false
+                )
+                TemplateColorKind.STATIC_GRADIENT -> o.copy(
+                    textColor = curSecondary,
+                    textGradientTop = curSecondary,
+                    textGradientBottom = curPrimary
+                )
+                TemplateColorKind.STATIC_HALO -> o.copy(
+                    textColor = curSecondary,
+                    textGradientTop = null,
+                    textGradientBottom = null,
+                    haloColor = curPrimary
+                )
+                TemplateColorKind.MOVING_UNDERLINE -> o.copy(
+                    textColor = curSecondary,
+                    textGradientTop = null,
+                    textGradientBottom = null,
+                    highlightColor = curPrimary,
+                    emphasisColor = curPrimary,
+                    underlineLinkedToText = false
+                )
+                else -> o.copy(
+                    textColor = curSecondary,
+                    textGradientTop = null,
+                    textGradientBottom = null,
+                    highlightColor = curPrimary,
+                    emphasisColor = curPrimary
+                )
+            }
+        }
+    }
+
+    fun applyColorPair(primaryColor: Long, secondaryColor: Long) {
+        val job = currentJob.value ?: return
+        val template = resolvedTemplate(job)
+        val slotMeta = CaptionCustomizationPresets.getColorSlotMeta(template)
+        updateStudioOverrides { o ->
+            when (slotMeta.kind) {
+                TemplateColorKind.STATIC_GLOW -> o.copy(
+                    textColor = primaryColor,
+                    textGradientTop = null,
+                    textGradientBottom = null,
+                    glowColor = secondaryColor,
+                    glowEnabled = true,
+                    glowLinkedToText = false
+                )
+                TemplateColorKind.STATIC_GRADIENT -> o.copy(
+                    textColor = primaryColor,
+                    textGradientTop = primaryColor,
+                    textGradientBottom = secondaryColor
+                )
+                TemplateColorKind.STATIC_HALO -> o.copy(
+                    textColor = primaryColor,
+                    textGradientTop = null,
+                    textGradientBottom = null,
+                    haloColor = secondaryColor
+                )
+                TemplateColorKind.MOVING_UNDERLINE -> o.copy(
+                    textColor = primaryColor,
+                    textGradientTop = null,
+                    textGradientBottom = null,
+                    highlightColor = secondaryColor,
+                    emphasisColor = secondaryColor,
+                    underlineLinkedToText = false
+                )
+                else -> o.copy(
+                    textColor = primaryColor,
+                    textGradientTop = null,
+                    textGradientBottom = null,
+                    highlightColor = secondaryColor,
+                    emphasisColor = secondaryColor
+                )
+            }
+        }
+    }
+
+    fun relinkSecondaryToPrimary() {
+        val job = currentJob.value ?: return
+        val template = resolvedTemplate(job)
+        val slotMeta = CaptionCustomizationPresets.getColorSlotMeta(template)
+        updateStudioOverrides { o ->
+            val pColor = o.textColor ?: template.textColor
+            when {
+                slotMeta.kind == TemplateColorKind.STATIC_GLOW || o.lookEffectId in setOf("soft_glow", "neon_teal") ->
+                    o.copy(glowLinkedToText = true, glowColor = null)
+                slotMeta.kind == TemplateColorKind.MOVING_UNDERLINE ->
+                    o.copy(underlineLinkedToText = true, highlightColor = pColor, emphasisColor = pColor)
+                else -> o
+            }
+        }
+    }
+
+    fun addBrandColor(argb: Long): Boolean {
+        return BrandColorStore.addColor(getApplication(), argb)
+    }
+
+    fun removeBrandColor(argb: Long) {
+        BrandColorStore.removeColor(getApplication(), argb)
+    }
+
+    fun dismissCaptionCustomNotice() {
+        _captionCustomNotice.value = null
+    }
+
+    fun dismissApplyAllConfirm() {
+        _applyAllConfirmCount.value = null
+    }
+
+    fun confirmApplyAllToAllClips() {
+        _applyAllConfirmCount.value = null
+        applyStudioApplyToAllImmediate(true)
+    }
+
+    fun applyStylePreset(stylePresetId: String) {
+        // Look Rule 4 + Customization Rule 20: clears Look effect and replaces Style's 5 props.
+        updateStudioOverrides { o ->
+            o.copy(
+                stylePresetId = stylePresetId,
+                lookEffectId = null,
+                lookEffectStrength = null,
+                lookEffectEdited = false,
+                bubbleId = null,
+                textColor = null,
+                textGradientTop = null,
+                textGradientBottom = null,
+                outlineColor = null,
+                outlineWidth = null,
+                outlineOnly = null,
+                shadow = null,
+                glowEnabled = null,
+                glowColor = null,
+                glowStrength = null,
+                glowLinkedToText = null,
+                box = null
+            )
+        }
+    }
+
+    fun selectLookEffect(lookEffectId: String?) {
+        val job = currentJob.value ?: return
+        val activeClip = job.clips.find { it.id == job.activeClipId } ?: job.clips.firstOrNull()
+        val effective = activeClip?.captionStyleOverrides ?: job.captionStyleOverrides ?: job.settings.captionStyleOverrides
+        if (lookEffectId != null && CaptionCustomizationPresets.isLookMotionConflict(lookEffectId, effective.motionEffectId)) {
+            _captionCustomNotice.value = "Not available together"
+            return
+        }
+        val cleanId = lookEffectId?.takeIf { it.isNotBlank() && it != "none" }
+        updateStudioOverrides { o ->
+            // Look Rule 4 & 5: Look replaces stroke, glow, shadow only (keeps Style textColor & background).
+            // Tapping same tile again or selecting None resets its layer edits to defaults.
+            o.copy(
+                lookEffectId = cleanId,
+                lookEffectStrength = if (cleanId == null) null else (if (o.lookEffectId == cleanId) 100f else (o.lookEffectStrength ?: 100f)),
+                lookEffectEdited = false,
+                outlineColor = null,
+                outlineWidth = null,
+                outlineOnly = null,
+                shadow = null,
+                glowEnabled = null,
+                glowColor = null,
+                glowStrength = null,
+                glowLinkedToText = null
+            )
+        }
+    }
+
+    fun setLookEffectStrength(strength: Float) {
+        updateStudioOverrides { it.copy(lookEffectStrength = strength.coerceIn(0f, 100f)) }
+    }
+
+    fun setMotionEffect(motionEffectId: String?) {
+        val job = currentJob.value ?: return
+        val activeClip = job.clips.find { it.id == job.activeClipId } ?: job.clips.firstOrNull()
+        val template = resolvedTemplate(job, activeClip)
+        val effective = activeClip?.captionStyleOverrides ?: job.captionStyleOverrides ?: job.settings.captionStyleOverrides
+        val cleanMotion = motionEffectId?.takeIf { it.isNotBlank() && it != "none" }
+        if (cleanMotion != null && !CaptionCustomizationPresets.isMotionEffectAllowed(template, cleanMotion)) {
+            _captionCustomNotice.value = "Not available for this style"
+            return
+        }
+        if (cleanMotion != null && CaptionCustomizationPresets.isLookMotionConflict(effective.lookEffectId, cleanMotion)) {
+            _captionCustomNotice.value = "Not available together"
+            return
+        }
+        updateStudioOverrides { it.copy(motionEffectId = cleanMotion) }
+    }
+
+    fun setMotionIntensity(intensity: Float) {
+        updateStudioOverrides { it.copy(motionIntensity = intensity.coerceIn(0f, 100f)) }
+    }
+
+    fun selectBubblePreset(bubbleId: String) {
+        val bubble = CaptionCustomizationPresets.getBubblePreset(bubbleId) ?: return
+        updateStudioOverrides { o ->
+            if (bubble.mode == BackgroundMode.NONE) {
+                o.copy(
+                    bubbleId = null,
+                    box = BoxOverride(enabled = false, mode = BackgroundMode.NONE)
+                )
+            } else {
+                o.copy(
+                    bubbleId = bubble.id,
+                    box = BoxOverride(
+                        enabled = true,
+                        mode = bubble.mode,
+                        color = bubble.color,
+                        opacity = bubble.opacity,
+                        cornerRadius = bubble.cornerRadiusRatio,
+                        padding = 0.02f
+                    )
+                )
+            }
         }
     }
 
@@ -2258,19 +2785,30 @@ class MainViewModel internal constructor(
 
     fun setCaptionPosition(x: Float, y: Float) {
         val (clampedX, clampedY) = CaptionSafeZones.clampCaptionPosition(x, y)
-        updateCaptionSettings {
-            it.copy(
-                positionX = clampedX,
-                positionY = clampedY
-            )
+        if (currentJob.value?.studioApplyToAllClips == true) {
+            updateCaptionSettings {
+                it.copy(
+                    positionX = clampedX,
+                    positionY = clampedY
+                )
+            }
         }
+        updateStudioOverrides { it.copy(positionX = clampedX, positionY = clampedY) }
     }
 
     fun resetCaptionPosition() {
-        setCaptionPosition(
-            CaptionSafeZones.DEFAULT_SAFE_CAPTION_X,
-            CaptionSafeZones.DEFAULT_SAFE_CAPTION_Y
-        )
+        val job = currentJob.value
+        val template = job?.let { resolvedTemplate(it) }
+        val defaultY = template?.defaultPositionY ?: CaptionSafeZones.DEFAULT_SAFE_CAPTION_Y
+        if (job?.studioApplyToAllClips == true) {
+            updateCaptionSettings {
+                it.copy(
+                    positionX = CaptionSafeZones.DEFAULT_SAFE_CAPTION_X,
+                    positionY = defaultY
+                )
+            }
+        }
+        updateStudioOverrides { it.copy(positionX = null, positionY = null) }
     }
 
     fun setSafeZonesEnabled(enabled: Boolean) {
@@ -3232,6 +3770,26 @@ class MainViewModel internal constructor(
         }
     }
 
+    fun updateWord(clipId: String, wordIndex: Int, updatedWord: Word) {
+        if (updatedWord.text.isBlank()) return
+        mutateClipWordsWithUndo(clipId) { words ->
+            words.mapIndexed { idx, w ->
+                if (idx == wordIndex) updatedWord else w
+            }
+        }
+    }
+
+    fun replaceAllWordOccurrences(clipId: String, targetWord: String, replacementText: String) {
+        val cleanTarget = targetWord.trim()
+        val cleanRepl = replacementText.trim()
+        if (cleanTarget.isBlank() || cleanRepl.isBlank()) return
+        mutateClipWordsWithUndo(clipId) { words ->
+            words.map { w ->
+                if (w.text.trim().equals(cleanTarget, ignoreCase = true)) w.copy(text = cleanRepl) else w
+            }
+        }
+    }
+
     fun deleteWord(clipId: String, wordIndex: Int) {
         mutateClipWordsWithUndo(clipId) { words ->
             words.filterIndexed { idx, _ -> idx != wordIndex }
@@ -3290,6 +3848,17 @@ class MainViewModel internal constructor(
         }
         mutateClipWordsWithUndo(clipId, markManual = true) { words ->
             (words + generated).sortedBy { it.startMs }
+        }
+    }
+
+    /** Rule 21: Edits caption words as a sentence, preserving word timings if same count or proportional (min 120ms). */
+    fun editClipWordsAsSentence(clipId: String, rawSentence: String) {
+        if (rawSentence.trim().isBlank()) return
+        mutateClipWordsWithUndo(clipId, markManual = true) { words ->
+            val visible = words.filter { !it.outsideClip }
+            val outside = words.filter { it.outsideClip }
+            val rebuilt = CaptionCustomizationPresets.redistributeEditedWords(visible, rawSentence)
+            (outside + rebuilt).sortedBy { it.startMs }
         }
     }
 
@@ -3857,7 +4426,7 @@ class MainViewModel internal constructor(
                 _paritySavedMessage.value = "No caption words to save"
                 return@launch
             }
-            val template = BuiltInTemplates.getById(job.settings.captionSettings.templateId)
+            val template = resolvedTemplate(job, activeClip)
 
             val uri = CaptionTestFrameSaver.saveTestFrame(
                 context = getApplication(),
@@ -4083,7 +4652,7 @@ class MainViewModel internal constructor(
             resolution = job.settings.resolution,
             captionsEnabled = job.settings.captionSettings.enabled,
             captionQuality = job.settings.captionSettings.quality,
-            captionTemplateId = job.settings.captionSettings.templateId,
+            captionTemplateId = resolvedTemplateId(job, clip),
             textCardsEnabled = job.settings.textCardsEnabled,
             textCardsPace = job.settings.textCardsPace,
             audioSettings = job.settings.audioSettings,
@@ -4185,13 +4754,40 @@ class MainViewModel internal constructor(
 
     fun toggleStudioApplyToAll(enabled: Boolean) {
         val job = currentJob.value ?: return
+        if (enabled && job.clips.size > 1) {
+            val activeClip = job.clips.find { it.id == job.activeClipId } ?: job.clips.firstOrNull()
+            val baseTemplateId = BuiltInTemplates.getById(job.settings.captionSettings.templateId).id
+            fun effectiveFor(clip: Clip): CaptionStyleOverrides {
+                val raw = clip.captionStyleOverrides ?: job.captionStyleOverrides ?: job.settings.captionStyleOverrides
+                return raw.copy(templateId = BuiltInTemplates.getById(raw.templateId ?: baseTemplateId).id)
+            }
+            val activeEffective = activeClip?.let(::effectiveFor)
+                ?: (job.captionStyleOverrides ?: job.settings.captionStyleOverrides).copy(templateId = baseTemplateId)
+            val hasDiffering = job.clips.any { clip ->
+                clip.id != activeClip?.id && effectiveFor(clip) != activeEffective
+            }
+            if (hasDiffering) {
+                _applyAllConfirmCount.value = job.clips.size
+                return
+            }
+        }
+        applyStudioApplyToAllImmediate(enabled)
+    }
+
+    private fun applyStudioApplyToAllImmediate(enabled: Boolean) {
+        val job = currentJob.value ?: return
         val activeClip = job.clips.find { it.id == job.activeClipId } ?: job.clips.firstOrNull()
         val effective = activeClip?.captionStyleOverrides ?: job.captionStyleOverrides ?: job.settings.captionStyleOverrides
+        val resolvedEffTemplateId = BuiltInTemplates.getById(effective.templateId ?: job.settings.captionSettings.templateId).id
+        val normalizedEffective = effective.copy(templateId = null)
         val updated = if (enabled) {
             job.copy(
                 studioApplyToAllClips = true,
-                captionStyleOverrides = effective,
-                settings = job.settings.copy(captionStyleOverrides = effective),
+                captionStyleOverrides = normalizedEffective,
+                settings = job.settings.copy(
+                    captionSettings = job.settings.captionSettings.copy(templateId = resolvedEffTemplateId),
+                    captionStyleOverrides = normalizedEffective
+                ),
                 clips = job.clips.map { it.copy(captionStyleOverrides = null) }
             )
         } else {
@@ -4203,25 +4799,99 @@ class MainViewModel internal constructor(
                 }
             )
         }
-        jobRepository.updateJob(updated)
-        viewModelScope.launch { jobRepository.saveImmediately(updated) }
+        jobRepository.updateJobAndPersistImmediately(updated)
+    }
+
+    private fun applyOverrideDelta(
+        target: CaptionStyleOverrides,
+        before: CaptionStyleOverrides,
+        after: CaptionStyleOverrides
+    ): CaptionStyleOverrides {
+        var res = target
+        if (after.templateId != before.templateId) res = res.copy(templateId = after.templateId)
+        if (after.fontId != before.fontId) res = res.copy(fontId = after.fontId)
+        if (after.fontWeight != before.fontWeight) res = res.copy(fontWeight = after.fontWeight)
+        if (after.italic != before.italic) res = res.copy(italic = after.italic)
+        if (after.sizeScale != before.sizeScale) res = res.copy(sizeScale = after.sizeScale)
+        if (after.textCase != before.textCase) res = res.copy(textCase = after.textCase)
+        if (after.letterSpacing != before.letterSpacing) res = res.copy(letterSpacing = after.letterSpacing)
+        if (after.wordSpacing != before.wordSpacing) res = res.copy(wordSpacing = after.wordSpacing)
+        if (after.lineSpacing != before.lineSpacing) res = res.copy(lineSpacing = after.lineSpacing)
+        if (after.curveAmount != before.curveAmount) res = res.copy(curveAmount = after.curveAmount)
+        if (after.textColor != before.textColor) res = res.copy(textColor = after.textColor)
+        if (after.textGradientTop != before.textGradientTop) res = res.copy(textGradientTop = after.textGradientTop)
+        if (after.textGradientBottom != before.textGradientBottom) res = res.copy(textGradientBottom = after.textGradientBottom)
+        if (after.textOpacity != before.textOpacity) res = res.copy(textOpacity = after.textOpacity)
+        if (after.highlightColor != before.highlightColor) res = res.copy(highlightColor = after.highlightColor)
+        if (after.highlightGradientTop != before.highlightGradientTop) res = res.copy(highlightGradientTop = after.highlightGradientTop)
+        if (after.highlightGradientBottom != before.highlightGradientBottom) res = res.copy(highlightGradientBottom = after.highlightGradientBottom)
+        if (after.highlightTransition != before.highlightTransition) res = res.copy(highlightTransition = after.highlightTransition)
+        if (after.activeWordStyle != before.activeWordStyle) res = res.copy(activeWordStyle = after.activeWordStyle)
+        if (after.emphasisColor != before.emphasisColor) res = res.copy(emphasisColor = after.emphasisColor)
+        if (after.outlineColor != before.outlineColor) res = res.copy(outlineColor = after.outlineColor)
+        if (after.outlineWidth != before.outlineWidth) res = res.copy(outlineWidth = after.outlineWidth)
+        if (after.outlineOpacity != before.outlineOpacity) res = res.copy(outlineOpacity = after.outlineOpacity)
+        if (after.outlineOnly != before.outlineOnly) res = res.copy(outlineOnly = after.outlineOnly)
+        if (after.shadow != before.shadow) res = res.copy(shadow = after.shadow)
+        if (after.box != before.box) res = res.copy(box = after.box)
+        if (after.bubbleId != before.bubbleId) res = res.copy(bubbleId = after.bubbleId)
+        if (after.edgeSoftness != before.edgeSoftness) res = res.copy(edgeSoftness = after.edgeSoftness)
+        if (after.glowEnabled != before.glowEnabled) res = res.copy(glowEnabled = after.glowEnabled)
+        if (after.glowColor != before.glowColor) res = res.copy(glowColor = after.glowColor)
+        if (after.glowStrength != before.glowStrength) res = res.copy(glowStrength = after.glowStrength)
+        if (after.glowLinkedToText != before.glowLinkedToText) res = res.copy(glowLinkedToText = after.glowLinkedToText)
+        if (after.underlineLinkedToText != before.underlineLinkedToText) res = res.copy(underlineLinkedToText = after.underlineLinkedToText)
+        if (after.haloColor != before.haloColor) res = res.copy(haloColor = after.haloColor)
+        if (after.stylePresetId != before.stylePresetId) res = res.copy(stylePresetId = after.stylePresetId)
+        if (after.lookEffectId != before.lookEffectId) res = res.copy(lookEffectId = after.lookEffectId)
+        if (after.lookEffectStrength != before.lookEffectStrength) res = res.copy(lookEffectStrength = after.lookEffectStrength)
+        if (after.lookEffectEdited != before.lookEffectEdited) res = res.copy(lookEffectEdited = after.lookEffectEdited)
+        if (after.motionEffectId != before.motionEffectId) res = res.copy(motionEffectId = after.motionEffectId)
+        if (after.motionIntensity != before.motionIntensity) res = res.copy(motionIntensity = after.motionIntensity)
+        if (after.entryAnimation != before.entryAnimation) res = res.copy(entryAnimation = after.entryAnimation)
+        if (after.exitAnimation != before.exitAnimation) res = res.copy(exitAnimation = after.exitAnimation)
+        if (after.wordReveal != before.wordReveal) res = res.copy(wordReveal = after.wordReveal)
+        if (after.wordEntry != before.wordEntry) res = res.copy(wordEntry = after.wordEntry)
+        if (after.animationSpeed != before.animationSpeed) res = res.copy(animationSpeed = after.animationSpeed)
+        if (after.maxWordsPerGroup != before.maxWordsPerGroup) res = res.copy(maxWordsPerGroup = after.maxWordsPerGroup)
+        if (after.positionX != before.positionX) res = res.copy(positionX = after.positionX)
+        if (after.positionY != before.positionY) res = res.copy(positionY = after.positionY)
+        if (after.syncMs != before.syncMs) res = res.copy(syncMs = after.syncMs)
+        if (after.showPunctuation != before.showPunctuation) res = res.copy(showPunctuation = after.showPunctuation)
+        if (after.removePunctuation != before.removePunctuation) res = res.copy(removePunctuation = after.removePunctuation)
+        if (after.autoContrast != before.autoContrast) res = res.copy(autoContrast = after.autoContrast)
+        return res
     }
 
     fun updateStudioOverrides(transform: (CaptionStyleOverrides) -> CaptionStyleOverrides) {
         val job = currentJob.value ?: return
         val activeClip = job.clips.find { it.id == job.activeClipId } ?: job.clips.firstOrNull()
-        val currentOverrides = if (job.studioApplyToAllClips) {
-            job.captionStyleOverrides ?: job.settings.captionStyleOverrides
-        } else {
-            activeClip?.captionStyleOverrides ?: job.captionStyleOverrides ?: job.settings.captionStyleOverrides
-        }
+        val currentOverrides = activeClip?.captionStyleOverrides
+            ?: job.captionStyleOverrides
+            ?: job.settings.captionStyleOverrides
         val newOverrides = transform(currentOverrides)
 
         val updatedJob = if (job.studioApplyToAllClips || activeClip == null) {
+            val updatedTop = applyOverrideDelta(
+                job.captionStyleOverrides ?: job.settings.captionStyleOverrides,
+                currentOverrides,
+                newOverrides
+            )
+            val updatedSettingsOv = applyOverrideDelta(
+                job.settings.captionStyleOverrides,
+                currentOverrides,
+                newOverrides
+            )
+            val updatedClips = job.clips.map { clip ->
+                val patchedOv = clip.captionStyleOverrides?.let {
+                    applyOverrideDelta(it, currentOverrides, newOverrides)
+                }
+                clip.copy(captionStyleOverrides = patchedOv)
+            }
             job.copy(
-                captionStyleOverrides = newOverrides,
-                settings = job.settings.copy(captionStyleOverrides = newOverrides),
-                clips = job.clips.map { if (it.captionStyleOverrides != null) it.copy(captionStyleOverrides = null) else it }
+                captionStyleOverrides = updatedTop,
+                settings = job.settings.copy(captionStyleOverrides = updatedSettingsOv),
+                clips = updatedClips
             )
         } else {
             val updatedClips = job.clips.map {
@@ -4234,12 +4904,28 @@ class MainViewModel internal constructor(
 
     fun setBackgroundMode(mode: BackgroundMode) {
         updateStudioOverrides { o ->
-            val prevBox = o.box ?: com.example.domain.model.BoxOverride()
+            val prevBox = o.box ?: BoxOverride()
             if (mode == BackgroundMode.NONE) {
-                o.copy(box = prevBox.copy(enabled = false, mode = BackgroundMode.NONE))
+                o.copy(bubbleId = null, box = prevBox.copy(enabled = false, mode = BackgroundMode.NONE))
             } else {
-                o.copy(box = prevBox.copy(enabled = true, mode = mode))
+                o.copy(bubbleId = null, box = prevBox.copy(enabled = true, mode = mode))
             }
+        }
+    }
+
+    fun setBackgroundColorAndOpacity(color: Long? = null, opacity: Float? = null, mode: BackgroundMode? = null) {
+        updateStudioOverrides { o ->
+            val prevBox = o.box ?: BoxOverride()
+            val resolvedMode = mode ?: prevBox.mode ?: BackgroundMode.ROUNDED_BOX
+            o.copy(
+                bubbleId = null,
+                box = prevBox.copy(
+                    enabled = resolvedMode != BackgroundMode.NONE,
+                    mode = resolvedMode,
+                    color = color ?: prevBox.color,
+                    opacity = opacity?.coerceIn(0f, 1f) ?: prevBox.opacity
+                )
+            )
         }
     }
 
@@ -4248,28 +4934,52 @@ class MainViewModel internal constructor(
     }
 
     fun setGlowEnabled(enabled: Boolean) {
-        updateStudioOverrides { it.copy(glowEnabled = enabled) }
+        updateStudioOverrides {
+            it.copy(
+                glowEnabled = enabled,
+                lookEffectEdited = if (it.lookEffectId != null) true else it.lookEffectEdited
+            )
+        }
     }
 
     fun setGlowColor(color: Long) {
-        updateStudioOverrides { it.copy(glowColor = color, glowEnabled = true) }
+        updateStudioOverrides {
+            it.copy(
+                glowColor = color,
+                glowEnabled = true,
+                glowLinkedToText = false,
+                lookEffectEdited = if (it.lookEffectId != null) true else it.lookEffectEdited
+            )
+        }
+    }
+
+    fun setGlowLinkedToText(linked: Boolean) {
+        updateStudioOverrides {
+            it.copy(
+                glowLinkedToText = linked,
+                glowColor = if (linked) null else it.glowColor,
+                glowEnabled = if (linked) true else it.glowEnabled
+            )
+        }
     }
 
     fun setGlowStrength(strength: Float) {
         updateStudioOverrides {
             it.copy(
                 glowStrength = strength.coerceIn(0f, 100f),
-                glowEnabled = strength > 0f
+                glowEnabled = strength > 0f,
+                lookEffectEdited = if (it.lookEffectId != null) true else it.lookEffectEdited
             )
         }
     }
 
     fun resetStudioToTemplate() {
         val job = currentJob.value ?: return
-        val template = BuiltInTemplates.getById(job.settings.captionSettings.templateId)
+        val activeClip = job.clips.find { it.id == job.activeClipId } ?: job.clips.firstOrNull()
+        val template = resolvedTemplate(job, activeClip)
         val activeVariant = job.settings.captionSettings.activeVariantId
         val defaultVariantOverrides = BuiltInTemplates.variantDefaults(template, activeVariant)
-        val activeClip = job.clips.find { it.id == job.activeClipId } ?: job.clips.firstOrNull()
+        _captionCustomNotice.value = null
         val updatedJob = if (job.studioApplyToAllClips || activeClip == null) {
             val resetPair = (job.settings.captionSettings.templateVariants[template.id] ?: TemplateVariantPair(
                 activeVariant = activeVariant,
@@ -4284,18 +4994,29 @@ class MainViewModel internal constructor(
                 settings = job.settings.copy(
                     captionSettings = job.settings.captionSettings.copy(
                         fontIdOverride = null,
+                        sizeScale = 1.0f,
+                        positionX = CaptionSafeZones.DEFAULT_SAFE_CAPTION_X,
+                        positionY = template.defaultPositionY ?: CaptionSafeZones.DEFAULT_SAFE_CAPTION_Y,
                         templateVariants = job.settings.captionSettings.templateVariants + (template.id to resetPair)
                     ),
                     captionStyleOverrides = defaultVariantOverrides
-                )
+                ),
+                clips = job.clips.map { it.copy(captionStyleOverrides = null) }
             )
         } else {
+            val keptTemplateId = activeClip.captionStyleOverrides?.templateId
             val updatedClips = job.clips.map {
-                if (it.id == activeClip.id) it.copy(captionStyleOverrides = defaultVariantOverrides) else it
+                if (it.id == activeClip.id) {
+                    it.copy(captionStyleOverrides = defaultVariantOverrides.copy(templateId = keptTemplateId))
+                } else it
             }
             job.copy(clips = updatedClips)
         }
         jobRepository.updateJobAndPersistImmediately(updatedJob)
+    }
+
+    fun resetAllCaptionOverrides() {
+        resetStudioToTemplate()
     }
 
     fun resolvedUserSavedTemplates(job: Job? = currentJob.value): List<UserSavedTemplate> {
@@ -4313,9 +5034,10 @@ class MainViewModel internal constructor(
         val activeOverrides = activeClip?.captionStyleOverrides
             ?: job.captionStyleOverrides
             ?: job.settings.captionStyleOverrides
-        val template = BuiltInTemplates.getById(job.settings.captionSettings.templateId)
+        val template = resolvedTemplate(job, activeClip)
         val trimmedName = name.trim().ifBlank { "My ${template.name}" }
         val mergedOverrides = activeOverrides.copy(
+            templateId = null,
             fontId = activeOverrides.fontId ?: job.settings.captionSettings.fontIdOverride,
             sizeScale = activeOverrides.sizeScale ?: job.settings.captionSettings.sizeScale
         )
@@ -4342,26 +5064,33 @@ class MainViewModel internal constructor(
         val baseTemplate = BuiltInTemplates.getById(preset.baseTemplateId)
         val activeClip = job.clips.find { it.id == job.activeClipId } ?: job.clips.firstOrNull()
         val applyAll = job.studioApplyToAllClips || activeClip == null
-        val updatedSettings = job.settings.copy(
-            captionSettings = job.settings.captionSettings.copy(
-                templateId = baseTemplate.id,
-                fontIdOverride = preset.overrides.fontId
-            ),
-            captionStyleOverrides = if (applyAll) preset.overrides else job.settings.captionStyleOverrides
-        )
+        val updatedSettings = if (applyAll) {
+            job.settings.copy(
+                captionSettings = job.settings.captionSettings.copy(
+                    templateId = baseTemplate.id,
+                    fontIdOverride = preset.overrides.fontId
+                ),
+                captionStyleOverrides = preset.overrides.copy(templateId = null)
+            )
+        } else {
+            job.settings
+        }
         val updatedClips = if (applyAll) {
             job.clips.map { it.copy(captionStyleOverrides = null, renderedSettingsHash = null) }
         } else {
             job.clips.map { clip ->
                 if (clip.id == activeClip?.id) {
-                    clip.copy(captionStyleOverrides = preset.overrides, renderedSettingsHash = null)
+                    clip.copy(
+                        captionStyleOverrides = preset.overrides.copy(templateId = baseTemplate.id),
+                        renderedSettingsHash = null
+                    )
                 } else clip
             }
         }
         jobRepository.updateJobAndPersistImmediately(
             job.copy(
                 settings = updatedSettings,
-                captionStyleOverrides = if (applyAll) preset.overrides else job.captionStyleOverrides,
+                captionStyleOverrides = if (applyAll) preset.overrides.copy(templateId = null) else job.captionStyleOverrides,
                 clips = updatedClips
             )
         )
@@ -4440,8 +5169,7 @@ class MainViewModel internal constructor(
             }
         }
         val updated = job.copy(clips = updatedClips)
-        jobRepository.updateJob(updated)
-        viewModelScope.launch { jobRepository.saveImmediately(updated) }
+        jobRepository.updateJobAndPersistImmediately(updated)
 
         val fcMomentId = updated.sourceFindClipsMomentId
         if (!fcMomentId.isNullOrBlank()) {

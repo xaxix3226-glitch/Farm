@@ -106,7 +106,8 @@ fun FullColorPickerDialog(
     initialColor: Long,
     onColorSelected: (Long) -> Unit,
     onDismiss: () -> Unit,
-    preserveAlpha: Boolean = false
+    preserveAlpha: Boolean = false,
+    onSaveToBrandColors: ((Long) -> Boolean)? = null
 ) {
     val initialAlpha = ((initialColor ushr 24) and 0xFFL).toInt().let { a ->
         if (preserveAlpha) a.coerceIn(0, 255) else 255
@@ -129,8 +130,11 @@ fun FullColorPickerDialog(
         mutableStateOf(String.format("#%06X", currentArgb() and 0x00FFFFFF))
     }
 
+    var brandSaveStatus by remember { mutableStateOf<String?>(null) }
+
     fun syncHexFromHsv() {
         hexText = String.format("#%06X", currentArgb() and 0x00FFFFFF)
+        brandSaveStatus = null
     }
 
     val previewColor = Color(currentArgb() or 0xFF000000.toInt())
@@ -294,15 +298,18 @@ fun FullColorPickerDialog(
                         value = hexText,
                         onValueChange = { raw ->
                             val clean = raw.uppercase().filter { it == '#' || it in '0'..'9' || it in 'A'..'F' }.take(7)
-                            hexText = if (clean.startsWith("#")) clean else "#$clean".take(7)
-                            val digits = hexText.removePrefix("#")
+                            val normalized = if (clean.startsWith("#")) clean else "#$clean".take(7)
+                            hexText = normalized
+                            val digits = normalized.removePrefix("#")
                             if (digits.length == 6) {
-                                digits.toIntOrNull(16)?.let { rgb ->
+                                val rgb = digits.toIntOrNull(16)
+                                if (rgb != null) {
                                     val hsv = FloatArray(3)
                                     android.graphics.Color.colorToHSV(rgb or 0xFF000000.toInt(), hsv)
                                     hue = hsv[0]
                                     sat = hsv[1]
                                     value = hsv[2]
+                                    brandSaveStatus = null
                                 }
                             }
                         },
@@ -343,6 +350,28 @@ fun FullColorPickerDialog(
                                         syncHexFromHsv()
                                     }
                             ) {}
+                        }
+                    }
+                }
+
+                if (onSaveToBrandColors != null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        TextButton(
+                            onClick = {
+                                val out = currentArgb().toLong() and 0xFFFFFFFFL
+                                val added = onSaveToBrandColors.invoke(out)
+                                brandSaveStatus = if (added) "Saved to Brand colors" else "Max 12 Brand colors reached"
+                            },
+                            modifier = Modifier.testTag("color_picker_save_brand_button")
+                        ) {
+                            Text("+ Save to Brand colors", fontSize = 12.sp, color = Accent, fontWeight = FontWeight.SemiBold)
+                        }
+                        brandSaveStatus?.let { msg ->
+                            Text(msg, fontSize = 11.sp, color = TextSecondary)
                         }
                     }
                 }

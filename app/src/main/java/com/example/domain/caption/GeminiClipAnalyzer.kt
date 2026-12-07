@@ -1,5 +1,6 @@
 package com.example.domain.caption
 
+import com.example.domain.GeminiModels
 import com.example.domain.model.SuggestedEmoji
 import com.example.domain.model.Word
 import com.example.util.ApiKeyErrorFormatter
@@ -227,68 +228,97 @@ class GeminiClipAnalyzer(
     }
 
     private suspend fun executeGeminiPost(apiKey: String, payloadJson: JSONObject): String {
-        coroutineContext.ensureActive()
-        if (!isOnlineProvider()) {
-            throw OfflineGeminiException("No internet")
+        val targets: List<Pair<String?, String>> = if (isDefaultRemoteEndpoint()) {
+            GeminiModels.orderedModels().map { modelId -> modelId to GeminiModels.endpointFor(modelId) }
+        } else {
+            listOf(null to endpointUrl)
         }
         val body = payloadJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
-        val request = Request.Builder()
-            .url(endpointUrl)
-            .addHeader("x-goog-api-key", apiKey)
-            .post(body)
-            .build()
 
-        val call = httpClient.newCall(request)
-        return try {
-            call.execute().use { response ->
-                val rawBody = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    val retryHeader = response.header("Retry-After")
-                    val errText = ApiKeyErrorFormatter.formatGeminiHttpError(
-                        code = response.code,
-                        httpMessage = response.message,
-                        rawBody = rawBody,
-                        retryAfterHeader = retryHeader,
-                        sensitiveKeys = arrayOf(apiKey)
-                    )
-                    when (response.code) {
-                        400, 401, 403 -> throw InvalidGeminiKeyException(errText)
-                        429 -> {
-                            val delayMs = ApiKeyErrorFormatter.parseRetryDelayMs(retryHeader, rawBody)
-                            throw GeminiQuotaException(errText, delayMs)
+        for ((index, target) in targets.withIndex()) {
+            coroutineContext.ensureActive()
+            if (!isOnlineProvider()) {
+                throw OfflineGeminiException("No internet")
+            }
+            val (modelId, targetUrl) = target
+            val request = Request.Builder()
+                .url(targetUrl)
+                .addHeader("x-goog-api-key", apiKey)
+                .post(body)
+                .build()
+
+            val call = httpClient.newCall(request)
+            var shouldFallbackToNext = false
+            val resultText: String? = try {
+                call.execute().use { response ->
+                    val rawBody = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        val retryHeader = response.header("Retry-After")
+                        val errText = ApiKeyErrorFormatter.formatGeminiHttpError(
+                            code = response.code,
+                            httpMessage = response.message,
+                            rawBody = rawBody,
+                            retryAfterHeader = retryHeader,
+                            sensitiveKeys = arrayOf(apiKey)
+                        )
+                        val ex = when (response.code) {
+                            400, 401, 403 -> InvalidGeminiKeyException(errText)
+                            429 -> {
+                                val delayMs = ApiKeyErrorFormatter.parseRetryDelayMs(retryHeader, rawBody)
+                                GeminiQuotaException(errText, delayMs)
+                            }
+                            else -> IllegalStateException(errText)
                         }
-                        else -> throw IllegalStateException(errText)
+                        if (isDefaultRemoteEndpoint() && index < targets.lastIndex && GeminiModels.shouldFallback(response.code)) {
+                            shouldFallbackToNext = true
+                            null
+                        } else {
+                            throw ex
+                        }
+                    } else {
+                        val text = extractCandidateText(rawBody)
+                        if (modelId != null) {
+                            GeminiModels.recordSuccess(modelId)
+                        }
+                        text
                     }
                 }
-                extractCandidateText(rawBody)
-            }
-        } catch (ce: CancellationException) {
-            call.cancel()
-            throw ce
-        } catch (ste: SocketTimeoutException) {
-            throw GeminiTimeoutException("Request timed out")
-        } catch (iio: InterruptedIOException) {
-            if (iio.message?.contains("timeout", ignoreCase = true) == true || call.isCanceled()) {
+            } catch (ce: CancellationException) {
+                call.cancel()
+                throw ce
+            } catch (ste: SocketTimeoutException) {
                 throw GeminiTimeoutException("Request timed out")
+            } catch (iio: InterruptedIOException) {
+                if (iio.message?.contains("timeout", ignoreCase = true) == true || call.isCanceled()) {
+                    throw GeminiTimeoutException("Request timed out")
+                }
+                if (!isOnlineProvider()) {
+                    throw OfflineGeminiException("No internet")
+                }
+                val msg = ApiKeyErrorFormatter.redactApiKeys(
+                    iio.localizedMessage?.takeIf { it.isNotBlank() } ?: "Request timed out",
+                    apiKey
+                )
+                throw IllegalStateException(msg, iio)
+            } catch (ioe: IOException) {
+                if (!isOnlineProvider()) {
+                    throw OfflineGeminiException("No internet")
+                }
+                val msg = ApiKeyErrorFormatter.redactApiKeys(
+                    ioe.localizedMessage?.takeIf { it.isNotBlank() } ?: "Unable to reach Gemini API",
+                    apiKey
+                )
+                throw IllegalStateException("Network error: $msg", ioe)
             }
-            if (!isOnlineProvider()) {
-                throw OfflineGeminiException("No internet")
+
+            if (resultText != null) {
+                return resultText
             }
-            val msg = ApiKeyErrorFormatter.redactApiKeys(
-                iio.localizedMessage?.takeIf { it.isNotBlank() } ?: "Request timed out",
-                apiKey
-            )
-            throw IllegalStateException(msg, iio)
-        } catch (ioe: IOException) {
-            if (!isOnlineProvider()) {
-                throw OfflineGeminiException("No internet")
+            if (!shouldFallbackToNext) {
+                break
             }
-            val msg = ApiKeyErrorFormatter.redactApiKeys(
-                ioe.localizedMessage?.takeIf { it.isNotBlank() } ?: "Unable to reach Gemini API",
-                apiKey
-            )
-            throw IllegalStateException("Network error: $msg", ioe)
         }
+        throw IllegalStateException("Gemini request failed.")
     }
 
     internal fun extractCandidateText(rawResponseJson: String): String {
@@ -314,9 +344,7 @@ class GeminiClipAnalyzer(
     }
 
     companion object {
-        const val GEMINI_MODEL_ID = "gemini-2.5-flash"
-        const val DEFAULT_ENDPOINT_URL =
-            "https://generativelanguage.googleapis.com/v1beta/models/$GEMINI_MODEL_ID:generateContent"
+        val DEFAULT_ENDPOINT_URL: String = GeminiModels.defaultEndpointUrl
         const val REQUEST_TIMEOUT_SECONDS = 30L
         const val MIN_WORDS_FOR_SUGGESTIONS = 5
         const val MIN_EMOJI_SPACING_MS = 2_000L

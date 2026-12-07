@@ -227,25 +227,31 @@ object ClipTimelineMath {
 
     /**
      * Pinch-to-zoom around the playhead, allowing zoom down to single-frame inspection (~45 frames wide)
-     * and pinching back out to the full video duration at zoomScale = 1f.
+     * and pinching back out to the full domain [domainStartMs..domainEndMs] at zoomScale = 1f.
      */
     fun applyPinchZoom(
         viewport: TimelineViewport,
         zoomFactor: Float,
         playheadMs: Long,
         totalDurationMs: Long,
-        sourceFps: Float = 30f
+        sourceFps: Float = 30f,
+        domainStartMs: Long = 0L,
+        domainEndMs: Long = totalDurationMs
     ): TimelineViewport {
         val safeDur = totalDurationMs.coerceAtLeast(MIN_SEGMENT_MS)
+        val domStart = domainStartMs.coerceIn(0L, (safeDur - MIN_SEGMENT_MS).coerceAtLeast(0L))
+        val domEnd = domainEndMs.coerceIn((domStart + MIN_SEGMENT_MS).coerceAtMost(safeDur), safeDur)
+        val domainSpan = (domEnd - domStart).coerceAtLeast(MIN_SEGMENT_MS)
+
         val safeFps = sourceFps.coerceIn(15f, 120f)
         val minSpanMs = ((45f / safeFps) * 1000f).toLong()
             .coerceIn(500L, 2_500L)
-            .coerceAtMost(safeDur)
-        val maxZoom = (safeDur.toFloat() / minSpanMs.toFloat()).coerceAtLeast(1f)
+            .coerceAtMost(domainSpan)
+        val maxZoom = (domainSpan.toFloat() / minSpanMs.toFloat()).coerceAtLeast(1f)
 
         val newZoom = (viewport.zoomScale * zoomFactor).coerceIn(1f, maxZoom)
-        if (newZoom <= 1.01f || safeDur <= minSpanMs) {
-            return TimelineViewport(0L, safeDur, 1f)
+        if (newZoom <= 1.01f || domainSpan <= minSpanMs) {
+            return TimelineViewport(domStart, domEnd, 1f)
         }
 
         val oldSpan = viewport.visibleSpanMs.toDouble()
@@ -257,10 +263,10 @@ object ClipTimelineMath {
             rawAnchorFrac
         }
 
-        val newSpan = (safeDur.toDouble() / newZoom.toDouble()).roundToLong().coerceIn(minSpanMs, safeDur)
-        val maxStart = (safeDur - newSpan).coerceAtLeast(0L)
-        val newStart = (playheadMs - (anchorFrac * newSpan).roundToLong()).coerceIn(0L, maxStart)
-        val newEnd = (newStart + newSpan).coerceAtMost(safeDur)
+        val newSpan = (domainSpan.toDouble() / newZoom.toDouble()).roundToLong().coerceIn(minSpanMs, domainSpan)
+        val maxStart = (domEnd - newSpan).coerceAtLeast(domStart)
+        val newStart = (playheadMs - (anchorFrac * newSpan).roundToLong()).coerceIn(domStart, maxStart)
+        val newEnd = (newStart + newSpan).coerceAtMost(domEnd)
         return TimelineViewport(
             visibleStartMs = newStart,
             visibleEndMs = newEnd,
@@ -270,31 +276,37 @@ object ClipTimelineMath {
 
     /**
      * Keeps the visible part of the track following the white playhead line whenever zoomed in.
-     * At 1x zoom, the track stays still across the whole video.
+     * At 1x zoom, the track stays still across the whole domain [domainStartMs..domainEndMs].
      */
     fun followPlayhead(
         viewport: TimelineViewport,
         playheadMs: Long,
-        totalDurationMs: Long
+        totalDurationMs: Long,
+        domainStartMs: Long = 0L,
+        domainEndMs: Long = totalDurationMs
     ): TimelineViewport {
         val safeDur = totalDurationMs.coerceAtLeast(MIN_SEGMENT_MS)
-        if (viewport.zoomScale <= 1.01f || viewport.visibleSpanMs >= safeDur) {
-            return TimelineViewport(0L, safeDur, 1f)
+        val domStart = domainStartMs.coerceIn(0L, (safeDur - MIN_SEGMENT_MS).coerceAtLeast(0L))
+        val domEnd = domainEndMs.coerceIn((domStart + MIN_SEGMENT_MS).coerceAtMost(safeDur), safeDur)
+        val domainSpan = (domEnd - domStart).coerceAtLeast(MIN_SEGMENT_MS)
+
+        if (viewport.zoomScale <= 1.01f || viewport.visibleSpanMs >= domainSpan) {
+            return TimelineViewport(domStart, domEnd, 1f)
         }
-        val span = viewport.visibleSpanMs.coerceIn(1L, safeDur)
-        val maxStart = (safeDur - span).coerceAtLeast(0L)
+        val span = viewport.visibleSpanMs.coerceIn(1L, domainSpan)
+        val maxStart = (domEnd - span).coerceAtLeast(domStart)
         val leftMargin = (span * 0.18).roundToLong()
         val rightMargin = (span * 0.82).roundToLong()
 
-        var newStart = viewport.visibleStartMs.coerceIn(0L, maxStart)
+        var newStart = viewport.visibleStartMs.coerceIn(domStart, maxStart)
         if (playheadMs < newStart + leftMargin) {
-            newStart = (playheadMs - leftMargin).coerceIn(0L, maxStart)
+            newStart = (playheadMs - leftMargin).coerceIn(domStart, maxStart)
         } else if (playheadMs > newStart + rightMargin) {
-            newStart = (playheadMs - rightMargin).coerceIn(0L, maxStart)
+            newStart = (playheadMs - rightMargin).coerceIn(domStart, maxStart)
         }
         return TimelineViewport(
             visibleStartMs = newStart,
-            visibleEndMs = (newStart + span).coerceAtMost(safeDur),
+            visibleEndMs = (newStart + span).coerceAtMost(domEnd),
             zoomScale = viewport.zoomScale
         )
     }
@@ -332,23 +344,32 @@ object ClipTimelineMath {
         playheadMs: Long,
         visibleSpanMs: Long,
         trackWidthPx: Float,
-        totalDurationMs: Long
+        totalDurationMs: Long,
+        domainStartMs: Long = 0L,
+        domainEndMs: Long = totalDurationMs
     ): Long {
-        if (trackWidthPx <= 0f || visibleSpanMs <= 0L) return playheadMs.coerceIn(0L, totalDurationMs.coerceAtLeast(0L))
+        val safeDur = totalDurationMs.coerceAtLeast(0L)
+        val domStart = domainStartMs.coerceIn(0L, safeDur)
+        val domEnd = domainEndMs.coerceIn(domStart, safeDur)
+        if (trackWidthPx <= 0f || visibleSpanMs <= 0L) return playheadMs.coerceIn(domStart, domEnd)
         val offsetFrac = (xPx - trackWidthPx * 0.5f).toDouble() / trackWidthPx.toDouble()
         return (playheadMs + (offsetFrac * visibleSpanMs.toDouble()).roundToLong())
-            .coerceIn(0L, totalDurationMs.coerceAtLeast(0L))
+            .coerceIn(domStart, domEnd)
     }
 
     fun centeredVisibleRangeMs(
         playheadMs: Long,
         visibleSpanMs: Long,
-        totalDurationMs: Long
+        totalDurationMs: Long,
+        domainStartMs: Long = 0L,
+        domainEndMs: Long = totalDurationMs
     ): Pair<Long, Long> {
         val safeDur = totalDurationMs.coerceAtLeast(MIN_SEGMENT_MS)
+        val domStart = domainStartMs.coerceIn(0L, (safeDur - MIN_SEGMENT_MS).coerceAtLeast(0L))
+        val domEnd = domainEndMs.coerceIn((domStart + MIN_SEGMENT_MS).coerceAtMost(safeDur), safeDur)
         val halfSpan = (visibleSpanMs.coerceAtLeast(1L)) / 2L
-        val rawStart = (playheadMs - halfSpan).coerceIn(0L, safeDur)
-        val rawEnd = (playheadMs + halfSpan).coerceIn(rawStart + 1L, safeDur)
+        val rawStart = (playheadMs - halfSpan).coerceIn(domStart, (domEnd - 1L).coerceAtLeast(domStart))
+        val rawEnd = (playheadMs + halfSpan).coerceIn((rawStart + 1L).coerceAtMost(domEnd), domEnd)
         return rawStart to rawEnd
     }
 
@@ -360,12 +381,16 @@ object ClipTimelineMath {
         visibleStartMs: Long,
         visibleEndMs: Long,
         totalDurationMs: Long,
-        slotCount: Int
+        slotCount: Int,
+        domainStartMs: Long = 0L,
+        domainEndMs: Long = totalDurationMs
     ): Pair<Long, List<Long>> {
         val safeDur = totalDurationMs.coerceAtLeast(100L)
-        val clampedStart = visibleStartMs.coerceIn(0L, safeDur)
-        val clampedEnd = visibleEndMs.coerceIn(clampedStart + 1L, safeDur)
-        val span = clampedEnd - clampedStart
+        val domStart = domainStartMs.coerceIn(0L, (safeDur - 100L).coerceAtLeast(0L))
+        val domEnd = domainEndMs.coerceIn((domStart + 100L).coerceAtMost(safeDur), safeDur)
+        val clampedStart = visibleStartMs.coerceIn(domStart, (domEnd - 1L).coerceAtLeast(domStart))
+        val clampedEnd = visibleEndMs.coerceIn((clampedStart + 1L).coerceAtMost(domEnd), domEnd)
+        val span = (clampedEnd - clampedStart).coerceAtLeast(1L)
         val safeSlots = slotCount.coerceIn(4, 16)
         val idealStep = (span.toDouble() / safeSlots.toDouble()).coerceAtLeast(100.0)
 
@@ -382,7 +407,7 @@ object ClipTimelineMath {
         val buckets = mutableListOf<Long>()
         var t = firstBucket
         while (t <= clampedEnd + chosenStep && buckets.size <= safeSlots + 3) {
-            buckets.add(t.coerceIn(0L, (safeDur - 1L).coerceAtLeast(0L)))
+            buckets.add(t.coerceIn(domStart, (domEnd - 1L).coerceAtLeast(domStart)))
             t += chosenStep
         }
         return chosenStep to buckets.distinct()

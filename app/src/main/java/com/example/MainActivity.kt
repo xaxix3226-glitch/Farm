@@ -6,8 +6,10 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.lifecycle.ViewModelProvider
 import com.example.domain.findclips.FindClipsWorker
 import com.example.ui.ClipFarmApp
+import com.example.ui.MainViewModel
 import com.example.ui.theme.ClipFarmTheme
 import com.example.util.AppErrorReporter
 
@@ -25,6 +27,16 @@ class MainActivity : ComponentActivity() {
                 ClipFarmApp(openFindClipsSignal = openFindClipsSignal.intValue)
             }
         }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        runCatching { ViewModelProvider(this)[MainViewModel::class.java].flushPersistenceSync() }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        runCatching { ViewModelProvider(this)[MainViewModel::class.java].flushPersistenceSync() }
     }
 
     override fun onNewIntent(intent: Intent) {

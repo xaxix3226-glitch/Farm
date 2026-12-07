@@ -8,7 +8,9 @@ import android.graphics.Color
 import android.graphics.DashPathEffect
 import android.graphics.LinearGradient
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PorterDuff
+import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
@@ -32,37 +34,84 @@ import com.example.util.FontRepository
 import java.text.BreakIterator
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.tan
 
 object CaptionRenderer {
 
     private const val REFERENCE_ASPECT_9_16 = 16f / 9f
-    private const val MAX_FRAME_WIDTH_FRACTION = 0.90f
-    private const val MIN_AUTO_SHRINK_FACTOR = 0.55f
+    private const val MAX_FRAME_WIDTH_FRACTION = 0.84f
+    private const val MIN_AUTO_SHRINK_FACTOR = 0.70f
     private const val CONTRAST_THRESHOLD_WCAG = 4.5
 
-    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val emojiPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-        textAlign = Paint.Align.LEFT
+    private class RenderScratch {
+        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val emojiPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            textAlign = Paint.Align.LEFT
+        }
+        val outlinePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val cardBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        val cardTextPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val underlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+        }
+        val selectionPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 3f
+            color = 0xFFB6F26B.toInt()
+            pathEffect = DashPathEffect(floatArrayOf(10f, 6f), 0f)
+        }
+        val bitmapBlitPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        val boxRect = RectF()
+        val selectionRect = RectF()
+        val bandPath = Path()
+        val glyphPath = Path()
+        val widenedPath = Path()
     }
-    private val outlinePaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val cardBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-    private val cardTextPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val underlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeCap = Paint.Cap.ROUND
+
+    private val renderScratchLocal = ThreadLocal.withInitial { RenderScratch() }
+    private val textPaint: Paint get() = renderScratchLocal.get()!!.textPaint
+    private val glowPaint: Paint get() = renderScratchLocal.get()!!.glowPaint
+    private val emojiPaint: Paint get() = renderScratchLocal.get()!!.emojiPaint
+    private val outlinePaint: Paint get() = renderScratchLocal.get()!!.outlinePaint
+    private val boxPaint: Paint get() = renderScratchLocal.get()!!.boxPaint
+    private val cardBgPaint: Paint get() = renderScratchLocal.get()!!.cardBgPaint
+    private val cardTextPaint: Paint get() = renderScratchLocal.get()!!.cardTextPaint
+    private val underlinePaint: Paint get() = renderScratchLocal.get()!!.underlinePaint
+    private val selectionPaint: Paint get() = renderScratchLocal.get()!!.selectionPaint
+    private val bitmapBlitPaint: Paint get() = renderScratchLocal.get()!!.bitmapBlitPaint
+    private val boxRect: RectF get() = renderScratchLocal.get()!!.boxRect
+    private val selectionRect: RectF get() = renderScratchLocal.get()!!.selectionRect
+
+    private val blurMaskCache = object : LruCache<Int, BlurMaskFilter>(64) {}
+    private fun getCachedBlurMaskFilter(radiusPx: Float): BlurMaskFilter? {
+        if (radiusPx < 0.5f) return null
+        val bucketKey = (radiusPx * 2f).roundToInt().coerceAtLeast(1)
+        synchronized(blurMaskCache) {
+            blurMaskCache.get(bucketKey)?.let { return it }
+            val created = BlurMaskFilter(bucketKey * 0.5f, BlurMaskFilter.Blur.NORMAL)
+            blurMaskCache.put(bucketKey, created)
+            return created
+        }
     }
-    private val selectionPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = 3f
-        color = 0xFFB6F26B.toInt()
-        pathEffect = DashPathEffect(floatArrayOf(10f, 6f), 0f)
+
+    fun releaseExportBuffers() {
+        offscreenLayerLocal.get()?.let {
+            runCatching { it.bitmap.recycle() }
+        }
+        offscreenLayerLocal.remove()
+        renderScratchLocal.remove()
+        synchronized(blurMaskCache) {
+            blurMaskCache.evictAll()
+        }
     }
-    private val bitmapBlitPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+
     private val measurePaintLocal = ThreadLocal.withInitial {
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
@@ -70,8 +119,6 @@ object CaptionRenderer {
         }
     }
     private val offscreenLayerLocal = ThreadLocal<OffscreenBlurLayer?>()
-    private val boxRect = RectF()
-    private val selectionRect = RectF()
 
     private class OffscreenBlurLayer(val width: Int, val height: Int) {
         val bitmap: Bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
@@ -130,6 +177,7 @@ object CaptionRenderer {
         val letterSpacingEm: Float,
         val fakeBold: Boolean,
         val textScaleX: Float,
+        val textSkewX: Float = 0f,
         val glyphWidth: Float,
         val outlineStrokePx: Float,
         val shadowDxPx: Float,
@@ -170,6 +218,9 @@ object CaptionRenderer {
         val outlineStrokePx: Float,
         val outlineOp: Float,
         val hasOutline: Boolean,
+        val outlineOnly: Boolean = false,
+        val outline2Color: Long? = null,
+        val outline2StrokePx: Float = 0f,
         val shadowColorLong: Long,
         val shadowOpacity: Float,
         val shadowBlurPx: Float,
@@ -185,9 +236,45 @@ object CaptionRenderer {
         val glowEnabled: Boolean,
         val glowColor: Long,
         val glowStrength: Float,
+        val glowLayers: List<GlowLayerSpec> = emptyList(),
+        val suppressTemplateGlow: Boolean = false,
+        val hasSketchGrain: Boolean = false,
+        val hasGlitchPrint: Boolean = false,
+        val hasLongShadow: Boolean = false,
+        val longShadowColor: Long = 0xFF111111L,
+        val lookStrengthFrac: Float = 1f,
+        val primaryGradientTop: Long? = null,
+        val primaryGradientBottom: Long? = null,
+        val highlightGradientTop: Long? = null,
+        val highlightGradientBottom: Long? = null,
+        val resolvedActivePillColor: Long? = null,
+        val curveAmount: Float = 0f,
+        val haloColor: Long = 0xFFFFFFFFL,
         val autoContrastApplied: Boolean = false,
         val isRtl: Boolean = false
     )
+
+    fun computeOverlapFraction(a: RectF?, b: RectF?): Float {
+        if (a == null || b == null) return 0f
+        val left = maxOf(a.left, b.left)
+        val top = maxOf(a.top, b.top)
+        val right = minOf(a.right, b.right)
+        val bottom = minOf(a.bottom, b.bottom)
+        if (right <= left || bottom <= top) return 0f
+        val interArea = (right - left) * (bottom - top)
+        val areaA = ((a.right - a.left).coerceAtLeast(0f)) * ((a.bottom - a.top).coerceAtLeast(0f))
+        val areaB = ((b.right - b.left).coerceAtLeast(0f)) * ((b.bottom - b.top).coerceAtLeast(0f))
+        val minArea = minOf(areaA, areaB)
+        return if (minArea <= 1e-6f) 0f else (interArea / minArea).coerceIn(0f, 1f)
+    }
+
+    fun isAutoHaloSwitched(template: CaptionTemplate, overrides: CaptionStyleOverrides?): Boolean {
+        if (!template.haloEnabled) return false
+        if (overrides?.haloColor != null) return false
+        val stylePreset = CaptionCustomizationPresets.getStylePreset(overrides?.stylePresetId)
+        val textCol = overrides?.textColor ?: stylePreset?.textColor ?: template.textColor
+        return CaptionCustomizationPresets.wcagContrastRatio(textCol, 0xFFFFFFFFL) < 3.0
+    }
 
     fun clearCache() {
         cachedGroups = emptyList()
@@ -200,8 +287,16 @@ object CaptionRenderer {
     /**
      * Strips commas, periods, semicolons, colons, outer quotes, brackets, and dashes when [showPunctuation] is false.
      */
-    fun formatPunctuation(wordText: String, showPunctuation: Boolean): String {
-        return CaptionGrouper.stripPunctuationToken(wordText, removePunctuation = !showPunctuation)
+    fun formatPunctuation(
+        wordText: String,
+        showPunctuation: Boolean,
+        stripQuestionAndExclamation: Boolean = false
+    ): String {
+        return CaptionGrouper.stripPunctuationToken(
+            text = wordText,
+            removePunctuation = !showPunctuation,
+            stripQuestionAndExclamation = stripQuestionAndExclamation
+        )
     }
 
     /**
@@ -422,12 +517,14 @@ object CaptionRenderer {
         sizePx: Float,
         letterSpacingEm: Float = 0f,
         fakeBold: Boolean = false,
-        textScaleX: Float = 1.0f
+        textScaleX: Float = 1.0f,
+        textSkewX: Float = 0f
     ) {
         paint.typeface = typeface
         paint.textSize = sizePx
         paint.letterSpacing = letterSpacingEm
         paint.textScaleX = textScaleX
+        paint.textSkewX = textSkewX
         paint.isFakeBoldText = fakeBold
         paint.textAlign = Paint.Align.LEFT
     }
@@ -441,12 +538,13 @@ object CaptionRenderer {
         sizePx: Float,
         letterSpacingEm: Float = 0f,
         fakeBold: Boolean = false,
-        textScaleX: Float = 1.0f
+        textScaleX: Float = 1.0f,
+        textSkewX: Float = 0f
     ): Float {
         if (text.isEmpty()) return 0f
         val p = measurePaintLocal.get() ?: Paint(Paint.ANTI_ALIAS_FLAG)
         p.style = Paint.Style.FILL
-        applyWordPaint(p, typeface, sizePx, letterSpacingEm, fakeBold, textScaleX)
+        applyWordPaint(p, typeface, sizePx, letterSpacingEm, fakeBold, textScaleX, textSkewX)
         return p.measureText(text)
     }
 
@@ -457,7 +555,8 @@ object CaptionRenderer {
         sizePx: Float,
         letterSpacingEm: Float,
         fakeBold: Boolean,
-        textScaleX: Float
+        textScaleX: Float,
+        textSkewX: Float = 0f
     ): Float {
         if (runs.isEmpty()) return 0f
         var sum = 0f
@@ -469,7 +568,8 @@ object CaptionRenderer {
                     sizePx = sizePx * 0.98f,
                     letterSpacingEm = 0f,
                     fakeBold = false,
-                    textScaleX = textScaleX
+                    textScaleX = textScaleX,
+                    textSkewX = 0f
                 )
             } else {
                 measureWord(
@@ -478,7 +578,8 @@ object CaptionRenderer {
                     sizePx = sizePx,
                     letterSpacingEm = letterSpacingEm,
                     fakeBold = fakeBold,
-                    textScaleX = textScaleX
+                    textScaleX = textScaleX,
+                    textSkewX = textSkewX
                 )
             }
         }
@@ -494,7 +595,6 @@ object CaptionRenderer {
         if (lineWords.isEmpty()) return Triple(0f, 0f, 0f)
         val maxWord = lineWords.maxBy { it.fontSizePx }
         val maxLineFontSize = maxWord.fontSizePx
-        val maxLineOutlineStroke = lineWords.maxOf { it.outlineStrokePx }
         val measuredSpace = measureWord(
             text = " ",
             typeface = maxWord.typeface,
@@ -507,6 +607,7 @@ object CaptionRenderer {
         // Reserve extra breathing gap when active words pop/overshoot in scale so neighbors never collide
         val peakActiveScale = maxOf(
             lineWords.maxOf { it.timelineState.scale },
+            template?.wordEnterScaleStart ?: 1.0f,
             if (resolvedActiveWordMode == ActiveWordMode.SCALE && template != null) {
                 maxOf(template.activePopScale, template.activeOvershootScale)
             } else {
@@ -516,18 +617,21 @@ object CaptionRenderer {
         val maxWordW = lineWords.maxOf { it.glyphWidth }
         val avgWordW = (lineWords.sumOf { it.glyphWidth.toDouble() }.toFloat() / lineWords.size).coerceAtLeast(maxLineFontSize)
         val animExtraGap = if (peakActiveScale > 1.01f) {
-            maxOf(avgWordW, maxWordW) * 0.55f * (peakActiveScale - 1.0f) + maxLineFontSize * 0.08f
+            minOf(
+                maxOf(avgWordW, maxWordW) * 0.55f * (peakActiveScale - 1.0f) + maxLineFontSize * 0.08f,
+                maxLineFontSize * 0.20f
+            )
         } else {
             maxLineFontSize * 0.04f
         }
 
-        val minGap = maxOf(measuredSpace, 0.28f * maxLineFontSize) + maxLineOutlineStroke + animExtraGap
+        val minGap = maxOf(measuredSpace, 0.28f * maxLineFontSize) + animExtraGap
         val clampedWordSpacing = wordSpacingEm.coerceIn(-0.10f, 0.60f)
         val gap = if (clampedWordSpacing >= 0f) {
             minGap + clampedWordSpacing * maxLineFontSize
         } else {
             maxOf(
-                measuredSpace * 0.5f + maxLineOutlineStroke + animExtraGap,
+                measuredSpace * 0.5f + animExtraGap,
                 minGap + clampedWordSpacing * maxLineFontSize
             )
         }
@@ -562,6 +666,9 @@ object CaptionRenderer {
         val effectiveSyncMs = overrides?.syncMs ?: settings.syncMs
         val effectiveMaxWords = if (template.groupMode == CaptionGroupMode.SINGLE_WORD) {
             1
+        } else if (template.usesPdfTimingSpec) {
+            (overrides?.maxWordsPerGroup ?: template.maxWords)
+                .coerceIn(template.minWords.coerceIn(1, 5), template.maxWords.coerceIn(1, 5))
         } else {
             (overrides?.maxWordsPerGroup ?: settings.wordsPerCaption).coerceIn(2, 4)
         }
@@ -634,7 +741,8 @@ object CaptionRenderer {
         hookTitle: HookTitle? = null,
         backgroundLuminance: Float? = null,
         reportMissingFonts: Boolean = true,
-        clipDurationMs: Long? = null
+        clipDurationMs: Long? = null,
+        lowFpsFallback: Boolean = false
     ) {
         if (frameW <= 0 || frameH <= 0) return
 
@@ -710,7 +818,8 @@ object CaptionRenderer {
                         backgroundLuminance = backgroundLuminance,
                         reportMissingFonts = reportMissingFonts,
                         externalHookAvoidRectPx = drawnHookBounds,
-                        clipDurationMs = clipDurationMs
+                        clipDurationMs = clipDurationMs,
+                        lowFpsFallback = lowFpsFallback
                     )
                     val refH = frameW * REFERENCE_ASPECT_9_16
                     val blurRadiusPx = (refH * (resolvedEdgeSoftness / 100f) * 0.0085f).roundToInt().coerceIn(1, 16)
@@ -738,7 +847,8 @@ object CaptionRenderer {
             backgroundLuminance = backgroundLuminance,
             reportMissingFonts = reportMissingFonts,
             externalHookAvoidRectPx = null,
-            clipDurationMs = clipDurationMs
+            clipDurationMs = clipDurationMs,
+            lowFpsFallback = lowFpsFallback
         )
     }
 
@@ -860,7 +970,8 @@ object CaptionRenderer {
         backgroundLuminance: Float? = null,
         reportMissingFonts: Boolean = true,
         externalHookAvoidRectPx: RectF? = null,
-        clipDurationMs: Long? = null
+        clipDurationMs: Long? = null,
+        lowFpsFallback: Boolean = false
     ) {
         if (frameW <= 0 || frameH <= 0) return
 
@@ -896,6 +1007,9 @@ object CaptionRenderer {
         val effectiveSyncMs = overrides?.syncMs ?: settings.syncMs
         val effectiveMaxWords = if (template.groupMode == CaptionGroupMode.SINGLE_WORD) {
             1
+        } else if (template.usesPdfTimingSpec) {
+            (overrides?.maxWordsPerGroup ?: template.maxWords)
+                .coerceIn(template.minWords.coerceIn(1, 5), template.maxWords.coerceIn(1, 5))
         } else {
             (overrides?.maxWordsPerGroup ?: settings.wordsPerCaption).coerceIn(2, 4)
         }
@@ -1031,7 +1145,8 @@ object CaptionRenderer {
         val totalBlockHeight = layout.totalBlockHeight
         val lineSpacingMult = layout.lineSpacingMult
         val resolvedSizeScale = overrides?.sizeScale ?: settings.sizeScale
-        val resolvedHighlightColor = overrides?.highlightColor ?: template.highlightColor
+        val resolvedHighlightColor = overrides?.highlightColor
+            ?: if (template.id == "red_glitch_spotlight") (template.glitchColor ?: 0xFFFFFFFFL) else template.highlightColor
         val textAlphaMultiplier = (overrides?.textOpacity ?: 1.0f).coerceIn(0f, 1f)
 
         // Position: overrides -> template default -> settings, clamped strictly on screen
@@ -1075,7 +1190,13 @@ object CaptionRenderer {
             externalHookAvoidRectPx
         }
 
-        canvas.save()
+        val saveCountLayer = if (textAlphaMultiplier < 0.999f) {
+            // Rule 14: Opacity is a ceiling applied to text, outline, glow, background & halo together as one layer
+            canvas.saveLayerAlpha(null, (textAlphaMultiplier * 255).toInt().coerceIn(0, 255))
+        } else {
+            canvas.save()
+        }
+        val layerInternalAlphaMult = 1.0f
         canvas.translate(centerX, centerY + timeline.groupTranslateY * refH)
         canvas.scale(timeline.groupScale, timeline.groupScale)
 
@@ -1090,6 +1211,97 @@ object CaptionRenderer {
             } else {
                 val clipRight = minX + (maxX - minX) * frac
                 canvas.clipRect(minX, -totalBlockHeight, clipRight, totalBlockHeight)
+            }
+        }
+
+        // #12 Navy on White Halo: soft ellipse behind text (Rule 9 contrast guard applies)
+        if (template.haloEnabled && timeline.haloScale > 0.001f && timeline.haloAlpha > 0.001f) {
+            val fullW = frameW * template.haloWidthFraction * resolvedSizeScale * layout.shrinkFactor
+            val fullH = frameW * template.haloHeightWidthFraction * resolvedSizeScale * layout.shrinkFactor
+            val curRx = (fullW * 0.5f * timeline.haloScale).coerceAtLeast(2f)
+            val curRy = (fullH * 0.5f * timeline.haloScale).coerceAtLeast(2f)
+            val haloArgb = layout.haloColor.toInt()
+            val haloAlphaCap = ((layout.haloColor ushr 24) and 0xFFL).let { if (it in 1L..254L) it / 255f else 1f }
+            val haloR = Color.red(haloArgb)
+            val haloG = Color.green(haloArgb)
+            val haloB = Color.blue(haloArgb)
+            val a0 = (template.haloCenterOpacity * haloAlphaCap * timeline.haloAlpha * layerInternalAlphaMult * 255).toInt().coerceIn(0, 255)
+            val a1 = (template.haloMidOpacity * haloAlphaCap * timeline.haloAlpha * layerInternalAlphaMult * 255).toInt().coerceIn(0, 255)
+            val col0 = Color.argb(a0, haloR, haloG, haloB)
+            val col1 = Color.argb(a1, haloR, haloG, haloB)
+            val col2 = Color.argb(0, haloR, haloG, haloB)
+            canvas.save()
+            canvas.scale(1f, curRy / curRx)
+            boxPaint.shader = RadialGradient(
+                0f,
+                0f,
+                curRx,
+                intArrayOf(col0, col1, col2),
+                floatArrayOf(0f, template.haloMidStop, template.haloEndStop),
+                Shader.TileMode.CLAMP
+            )
+            boxPaint.color = haloArgb
+            boxPaint.alpha = 255
+            val haloBlurPx = (frameW * template.haloBlurWidthFraction * timeline.haloScale).coerceAtMost(frameW * 0.05f).coerceAtLeast(0f)
+            boxPaint.maskFilter = if (haloBlurPx >= 1f) getCachedBlurMaskFilter(haloBlurPx) else null
+            canvas.drawCircle(0f, 0f, curRx, boxPaint)
+            boxPaint.shader = null
+            boxPaint.maskFilter = null
+            canvas.restore()
+        }
+
+        // #8 Red Glitch Spotlight: soft white circle behind text following newest letter
+        if (template.spotlightEnabled && timeline.spotlightOpacity > 0.001f) {
+            var spotX = 0f
+            var spotY = 0f
+            var spotFound = false
+            var sLineY = -totalBlockHeight / 2f
+            for (line in lines) {
+                val sBaseY = sLineY + line.maxHeight * 0.82f
+                for (rw in line.words) {
+                    val ws = rw.timelineState
+                    if (ws.visible && ws.visibleCharCount != null) {
+                        val revealedCount = ws.visibleCharCount
+                        if (revealedCount <= 0) {
+                            spotX = rw.x + rw.leftPad
+                        } else {
+                            val sub = sliceGraphemes(rw.displayText, revealedCount)
+                            val subW = measureWordRuns(
+                                runs = segmentTextRuns(sub),
+                                wordTypeface = rw.typeface,
+                                emojiTypeface = rw.emojiTypeface,
+                                sizePx = rw.fontSizePx,
+                                letterSpacingEm = rw.letterSpacingEm,
+                                fakeBold = rw.fakeBold,
+                                textScaleX = rw.textScaleX,
+                                textSkewX = rw.textSkewX
+                            )
+                            val charW = (rw.glyphWidth / CaptionTimeline.countGraphemes(rw.displayText).coerceAtLeast(1)).coerceAtLeast(1f)
+                            spotX = rw.x + rw.leftPad + (subW - charW * 0.5f).coerceAtLeast(0f)
+                        }
+                        spotY = sBaseY - rw.fontSizePx * 0.36f
+                        spotFound = true
+                    }
+                }
+                val hasKey = line.words.any { it.isKeyWord }
+                val lineMult = if (isStackedKeyWord && hasKey) lineSpacingMult * 0.96f else lineSpacingMult
+                sLineY += line.maxHeight * lineMult
+            }
+            if (spotFound) {
+                val radius = (frameW * template.spotlightDiameterWidthFraction * 0.5f * resolvedSizeScale * layout.shrinkFactor).coerceAtLeast(4f)
+                val sAlpha = (timeline.spotlightOpacity * layerInternalAlphaMult * 255).toInt().coerceIn(0, 255)
+                boxPaint.shader = RadialGradient(
+                    spotX,
+                    spotY,
+                    radius,
+                    intArrayOf(Color.argb(sAlpha, 255, 255, 255), Color.argb(0, 255, 255, 255)),
+                    floatArrayOf(0f, template.spotlightFadeStopFraction),
+                    Shader.TileMode.CLAMP
+                )
+                boxPaint.color = 0xFFFFFFFF.toInt()
+                boxPaint.alpha = 255
+                canvas.drawCircle(spotX, spotY, radius, boxPaint)
+                boxPaint.shader = null
             }
         }
 
@@ -1120,52 +1332,131 @@ object CaptionRenderer {
             }
         }
 
-        // Sliding active-word pill (#3 Boxed Highlight with slidingActiveBoxMs)
+        // Sliding active-word pill (#3 Boxed Highlight / #4 Green Box Highlight)
         val hasActiveBoxTemplateOrOverride = (overrides?.activeWordStyle ?: template.activeWord) == ActiveWordMode.BOX
         if (hasActiveBoxTemplateOrOverride && template.slidingActiveBoxMs > 0L && timeline.activeWordIndex >= 0) {
-            var slideLineY = -totalBlockHeight / 2f
-            for (line in lines) {
-                val curRw = line.words.find { it.localIndex == timeline.activeWordIndex && it.hasActiveBox }
-                if (curRw != null && curRw.timelineState.visible && curRw.timelineState.alpha > 0.001f) {
-                    val prevRw = line.words.find { it.localIndex == timeline.prevActiveWordIndex }
-                    val t = timeline.slidingBoxProgress.coerceIn(0f, 1f)
-                    val baselineY = slideLineY + line.maxHeight * 0.82f
-                    val boxPadH = frameW * 0.015f * resolvedSizeScale * layout.shrinkFactor
-                    val boxPadV = refH * 0.006f * resolvedSizeScale * layout.shrinkFactor
-                    val cornerR = refH * (template.box?.cornerRadius ?: 0.010f) * resolvedSizeScale * layout.shrinkFactor
-                    val targetLeft = curRw.x + curRw.leftPad - boxPadH
-                    val targetRight = curRw.x + curRw.leftPad + curRw.glyphWidth + boxPadH
-                    val curLeft = if (prevRw != null && t < 1f) {
-                        val pLeft = prevRw.x + prevRw.leftPad - boxPadH
-                        pLeft + (targetLeft - pLeft) * t
-                    } else {
-                        targetLeft
-                    }
-                    val curRight = if (prevRw != null && t < 1f) {
-                        val pRight = prevRw.x + prevRw.leftPad + prevRw.glyphWidth + boxPadH
-                        pRight + (targetRight - pRight) * t
-                    } else {
-                        targetRight
-                    }
-                    val pillCol = overrides?.box?.color ?: template.box?.color ?: 0xFFFFD400
-                    boxPaint.color = pillCol.toInt()
-                    boxPaint.alpha = (curRw.timelineState.alpha * 255).toInt().coerceIn(0, 255)
-                    boxRect.set(
-                        curLeft,
-                        baselineY - curRw.height * 0.85f - boxPadV,
-                        curRight,
-                        baselineY + curRw.height * 0.15f + boxPadV
-                    )
-                    canvas.drawRoundRect(boxRect, cornerR, cornerR, boxPaint)
+            var curLineIdx = -1
+            var curRw: RenderWord? = null
+            var curBaselineY = 0f
+            var prevLineIdx = -1
+            var prevRw: RenderWord? = null
+            var prevBaselineY = 0f
+
+            var scanLineY = -totalBlockHeight / 2f
+            for (lIdx in lines.indices) {
+                val line = lines[lIdx]
+                val bY = scanLineY + line.maxHeight * 0.82f
+                line.words.find { it.localIndex == timeline.activeWordIndex && it.hasActiveBox }?.let { found ->
+                    curLineIdx = lIdx
+                    curRw = found
+                    curBaselineY = bY
+                }
+                line.words.find { it.localIndex == timeline.prevActiveWordIndex }?.let { foundPrev ->
+                    prevLineIdx = lIdx
+                    prevRw = foundPrev
+                    prevBaselineY = bY
                 }
                 val hasKey = line.words.any { it.isKeyWord }
                 val lineMult = if (isStackedKeyWord && hasKey) lineSpacingMult * 0.96f else lineSpacingMult
-                slideLineY += line.maxHeight * lineMult
+                scanLineY += line.maxHeight * lineMult
+            }
+
+            val activeRw = curRw
+            if (activeRw != null && activeRw.timelineState.visible && activeRw.timelineState.alpha > 0.001f) {
+                val boxPadH = if (template.boxPadHOfFontSize != null) {
+                    activeRw.fontSizePx * template.boxPadHOfFontSize
+                } else {
+                    frameW * 0.015f * resolvedSizeScale * layout.shrinkFactor
+                }
+                val boxPadV = if (template.boxPadVOfFontSize != null) {
+                    activeRw.fontSizePx * template.boxPadVOfFontSize
+                } else {
+                    refH * 0.006f * resolvedSizeScale * layout.shrinkFactor
+                }
+                val cornerR = if (template.boxCornerRadiusOfFontSize != null) {
+                    activeRw.fontSizePx * template.boxCornerRadiusOfFontSize
+                } else {
+                    refH * (template.box?.cornerRadius ?: 0.010f) * resolvedSizeScale * layout.shrinkFactor
+                }
+
+                val isCrossLineFade = prevRw != null &&
+                    prevLineIdx != curLineIdx &&
+                    template.slidingBoxCrossLineFadeMs > 0L
+
+                val targetBoxLeft: Float
+                val targetBoxRight: Float
+                val targetBoxBaselineY: Float
+                val boxAlphaFloat: Float
+
+                if (isCrossLineFade) {
+                    val pRw = prevRw!!
+                    val fadeDur = template.slidingBoxCrossLineFadeMs.coerceAtLeast(1L)
+                    val sinceActive = timeline.slidingBoxTimeSinceActiveMs
+                    if (sinceActive < fadeDur) {
+                        val outFrac = 1f - (sinceActive.toFloat() / fadeDur.toFloat()).coerceIn(0f, 1f)
+                        targetBoxLeft = pRw.x + pRw.leftPad - boxPadH
+                        targetBoxRight = pRw.x + pRw.leftPad + pRw.glyphWidth + boxPadH
+                        targetBoxBaselineY = prevBaselineY
+                        boxAlphaFloat = pRw.timelineState.alpha * outFrac
+                    } else {
+                        val inFrac = ((sinceActive - fadeDur).toFloat() / fadeDur.toFloat()).coerceIn(0f, 1f)
+                        targetBoxLeft = activeRw.x + activeRw.leftPad - boxPadH
+                        targetBoxRight = activeRw.x + activeRw.leftPad + activeRw.glyphWidth + boxPadH
+                        targetBoxBaselineY = curBaselineY
+                        boxAlphaFloat = activeRw.timelineState.alpha * inFrac
+                    }
+                } else {
+                    val t = timeline.slidingBoxProgress.coerceIn(0f, 1f)
+                    val endLeft = activeRw.x + activeRw.leftPad - boxPadH
+                    val endRight = activeRw.x + activeRw.leftPad + activeRw.glyphWidth + boxPadH
+                    val pRw = prevRw
+                    targetBoxLeft = if (pRw != null && prevLineIdx == curLineIdx && t < 1f) {
+                        val startLeft = pRw.x + pRw.leftPad - boxPadH
+                        startLeft + (endLeft - startLeft) * t
+                    } else {
+                        endLeft
+                    }
+                    targetBoxRight = if (pRw != null && prevLineIdx == curLineIdx && t < 1f) {
+                        val startRight = pRw.x + pRw.leftPad + pRw.glyphWidth + boxPadH
+                        startRight + (endRight - startRight) * t
+                    } else {
+                        endRight
+                    }
+                    targetBoxBaselineY = curBaselineY
+                    boxAlphaFloat = activeRw.timelineState.alpha
+                }
+
+                if (boxAlphaFloat > 0.001f) {
+                    val pillCol = layout.resolvedActivePillColor ?: template.box?.color ?: 0xFFFFD400L
+                    boxRect.set(
+                        targetBoxLeft,
+                        targetBoxBaselineY - activeRw.height * 0.85f - boxPadV,
+                        targetBoxRight,
+                        targetBoxBaselineY + activeRw.height * 0.15f + boxPadV
+                    )
+                    if (template.boxGlowRadiusWidth > 0f && template.boxGlowOpacity > 0f) {
+                        val glowCol = (overrides?.highlightColor ?: template.boxGlowColor ?: pillCol).toInt()
+                        val glowRad = (frameW * template.boxGlowRadiusWidth * resolvedSizeScale * layout.shrinkFactor)
+                            .coerceAtMost(frameW * 0.05f)
+                            .coerceAtLeast(1f)
+                        glowPaint.style = Paint.Style.FILL
+                        glowPaint.color = glowCol
+                        glowPaint.alpha = (boxAlphaFloat * template.boxGlowOpacity * layerInternalAlphaMult * 255).toInt().coerceIn(0, 255)
+                        glowPaint.maskFilter = getCachedBlurMaskFilter(glowRad)
+                        canvas.drawRoundRect(boxRect, cornerR, cornerR, glowPaint)
+                        glowPaint.maskFilter = null
+                    }
+                    boxPaint.color = pillCol.toInt()
+                    boxPaint.alpha = (boxAlphaFloat * layerInternalAlphaMult * 255).toInt().coerceIn(0, 255)
+                    canvas.drawRoundRect(boxRect, cornerR, cornerR, boxPaint)
+                }
             }
         }
 
-        // Render lines & words
+        // Render lines & words (with optional Rule 16 curved arc transform)
         var lineY = -totalBlockHeight / 2f
+        val applyCurve = abs(layout.curveAmount) > 0.5f && lines.size <= 2
+        val curveNorm = if (applyCurve) (layout.curveAmount / 100f).coerceIn(-1f, 1f) else 0f
 
         for (line in lines) {
             val hasKey = line.words.any { it.isKeyWord }
@@ -1179,13 +1470,28 @@ object CaptionRenderer {
                     continue
                 }
 
-                val effectiveAlpha = (ws.alpha * textAlphaMultiplier * 255).toInt().coerceIn(0, 255)
+                val effectiveAlpha = (ws.alpha * layerInternalAlphaMult * 255).toInt().coerceIn(0, 255)
                 val glyphDrawX = rw.leftPad
 
-                canvas.save()
-                canvas.translate(rw.x + ws.translateX * frameW, baselineY + ws.translateY * refH)
+                var arcDx = 0f
+                var arcDy = 0f
+                var arcRotDeg = 0f
+                if (applyCurve) {
+                    val spanRef = maxLineW.coerceAtLeast(frameW * 0.35f)
+                    val radius = spanRef / (abs(curveNorm) * 1.15f).coerceAtLeast(0.05f)
+                    val wordMidX = rw.x + rw.width * 0.5f
+                    val thetaRad = (wordMidX / radius).coerceIn(-0.85f, 0.85f)
+                    arcDx = radius * sin(thetaRad) - wordMidX
+                    val drop = radius * (1f - cos(thetaRad))
+                    arcDy = if (curveNorm > 0f) drop else -drop
+                    val deg = Math.toDegrees(thetaRad.toDouble()).toFloat()
+                    arcRotDeg = if (curveNorm > 0f) deg else -deg
+                }
 
-                val totalRotation = rw.tiltDeg + ws.wobbleDeg
+                canvas.save()
+                canvas.translate(rw.x + arcDx + ws.translateX * frameW, baselineY + arcDy + ws.translateY * refH)
+
+                val totalRotation = rw.tiltDeg + ws.wobbleDeg + arcRotDeg
                 if (abs(totalRotation) > 0.05f) {
                     canvas.rotate(totalRotation, rw.width / 2f, -rw.height * 0.35f)
                 }
@@ -1222,12 +1528,12 @@ object CaptionRenderer {
 
                 // Non-sliding active word box (when slidingActiveBoxMs == 0)
                 if (rw.hasActiveBox && template.slidingActiveBoxMs <= 0L) {
-                    val boxCol = overrides?.box?.color ?: template.box?.color ?: resolvedHighlightColor
+                    val boxCol = layout.resolvedActivePillColor ?: template.box?.color ?: resolvedHighlightColor
                     boxPaint.color = boxCol.toInt()
                     boxPaint.alpha = (ws.alpha * 255).toInt().coerceIn(0, 255)
-                    val boxPadH = frameW * 0.015f * resolvedSizeScale * layout.shrinkFactor
-                    val boxPadV = refH * 0.006f * resolvedSizeScale * layout.shrinkFactor
-                    val cornerR = refH * (template.box?.cornerRadius ?: 0.010f) * resolvedSizeScale * layout.shrinkFactor
+                    val boxPadH = if (template.boxPadHOfFontSize != null) rw.fontSizePx * template.boxPadHOfFontSize else frameW * 0.015f * resolvedSizeScale * layout.shrinkFactor
+                    val boxPadV = if (template.boxPadVOfFontSize != null) rw.fontSizePx * template.boxPadVOfFontSize else refH * 0.006f * resolvedSizeScale * layout.shrinkFactor
+                    val cornerR = if (template.boxCornerRadiusOfFontSize != null) rw.fontSizePx * template.boxCornerRadiusOfFontSize else refH * (template.box?.cornerRadius ?: 0.010f) * resolvedSizeScale * layout.shrinkFactor
                     boxRect.set(
                         glyphDrawX - boxPadH,
                         -rw.height * 0.85f - boxPadV,
@@ -1238,10 +1544,23 @@ object CaptionRenderer {
                 }
 
                 val isSliced = ws.visibleCharCount != null
-                val drawnText = if (isSliced) {
+                val rawSlicedText = if (isSliced) {
                     sliceGraphemes(rw.displayText, ws.visibleCharCount!!)
                 } else {
                     rw.displayText
+                }
+                // Rule 22: Emoji appear with their word and are never typed letter by letter
+                val drawnText = if (isSliced && ws.visibleCharCount!! > 0 && rw.hasEmoji && rawSlicedText.isNotEmpty()) {
+                    val trailingEmoji = rw.runs.dropWhile { !it.isEmoji || rawSlicedText.contains(it.text) }
+                        .filter { it.isEmoji }
+                        .joinToString("") { it.text }
+                    if (trailingEmoji.isNotEmpty() && !rawSlicedText.endsWith(trailingEmoji)) {
+                        rawSlicedText + trailingEmoji
+                    } else {
+                        rawSlicedText
+                    }
+                } else {
+                    rawSlicedText
                 }
                 val drawnRuns = if (isSliced && drawnText != rw.displayText) {
                     segmentTextRuns(drawnText)
@@ -1256,7 +1575,8 @@ object CaptionRenderer {
                         sizePx = rw.fontSizePx,
                         letterSpacingEm = rw.letterSpacingEm,
                         fakeBold = rw.fakeBold,
-                        textScaleX = rw.textScaleX
+                        textScaleX = rw.textScaleX,
+                        textSkewX = rw.textSkewX
                     )
                 } else {
                     rw.glyphWidth
@@ -1271,16 +1591,20 @@ object CaptionRenderer {
                         glyphDrawX = glyphDrawX,
                         layout = layout,
                         template = template,
+                        frameW = frameW,
                         refH = refH,
+                        resolvedSizeScale = resolvedSizeScale,
+                        textAlphaMultiplier = layerInternalAlphaMult,
                         isStackedKeyWord = isStackedKeyWord,
                         effectiveAlpha = effectiveAlpha,
-                        ws = ws
+                        ws = ws,
+                        lowFpsFallback = lowFpsFallback
                     )
                 }
 
                 if (ws.showTypewriterCursor) {
                     val cursorW = maxOf(2f, rw.fontSizePx * 0.065f)
-                    val cursorPad = maxOf(2f, rw.fontSizePx * 0.07f)
+                    val cursorPad = if (drawnGlyphWidth > 0f) maxOf(2f, rw.fontSizePx * 0.07f) else 0f
                     val cursorX = if (line.isRtl) {
                         glyphDrawX + rw.glyphWidth - drawnGlyphWidth - cursorPad - cursorW
                     } else {
@@ -1298,13 +1622,34 @@ object CaptionRenderer {
                 }
 
                 if (rw.hasUnderline) {
-                    underlinePaint.apply {
-                        color = resolvedHighlightColor.toInt()
-                        strokeWidth = refH * 0.004f * resolvedSizeScale * layout.shrinkFactor
-                        alpha = effectiveAlpha
+                    val resolvedUnderColor = if (overrides?.underlineLinkedToText == true ||
+                        (overrides?.underlineLinkedToText == null && CaptionCustomizationPresets.getColorSlotMeta(template).defaultLinked && overrides?.highlightColor == null)
+                    ) {
+                        (overrides?.textColor ?: template.textColor).toInt()
+                    } else {
+                        resolvedHighlightColor.toInt()
                     }
-                    val underY = rw.height * 0.12f
-                    canvas.drawLine(glyphDrawX, underY, glyphDrawX + drawnGlyphWidth, underY, underlinePaint)
+                    if (template.underlineLinearOverWordDuration &&
+                        template.underlineHeightOfFontSize != null &&
+                        template.underlineOffsetBelowBaselineOfFontSize != null
+                    ) {
+                        val underW = (drawnGlyphWidth * ws.underlineFraction.coerceIn(0f, 1f))
+                        if (underW > 0.5f) {
+                            val underTop = rw.fontSizePx * template.underlineOffsetBelowBaselineOfFontSize
+                            val underH = (rw.fontSizePx * template.underlineHeightOfFontSize).coerceAtLeast(1f)
+                            boxPaint.color = resolvedUnderColor
+                            boxPaint.alpha = effectiveAlpha
+                            canvas.drawRect(glyphDrawX, underTop, glyphDrawX + underW, underTop + underH, boxPaint)
+                        }
+                    } else {
+                        underlinePaint.apply {
+                            color = resolvedUnderColor
+                            strokeWidth = refH * 0.004f * resolvedSizeScale * layout.shrinkFactor
+                            alpha = effectiveAlpha
+                        }
+                        val underY = rw.height * 0.12f
+                        canvas.drawLine(glyphDrawX, underY, glyphDrawX + drawnGlyphWidth, underY, underlinePaint)
+                    }
                 }
 
                 if (rw.isSelected) {
@@ -1324,7 +1669,7 @@ object CaptionRenderer {
             lineY += line.maxHeight * lineMult
         }
 
-        canvas.restore()
+        canvas.restoreToCount(saveCountLayer)
 
         // Render animated pop/fade word emojis strictly outside caption word boxes and hook title
         if (settings.emojisEnabled) {
@@ -1396,6 +1741,9 @@ object CaptionRenderer {
         val effectiveSyncMs = overrides?.syncMs ?: settings.syncMs
         val effectiveMaxWords = if (template.groupMode == CaptionGroupMode.SINGLE_WORD) {
             1
+        } else if (template.usesPdfTimingSpec) {
+            (overrides?.maxWordsPerGroup ?: template.maxWords)
+                .coerceIn(template.minWords.coerceIn(1, 5), template.maxWords.coerceIn(1, 5))
         } else {
             (overrides?.maxWordsPerGroup ?: settings.wordsPerCaption).coerceIn(2, 4)
         }
@@ -1754,81 +2102,337 @@ object CaptionRenderer {
         glyphDrawX: Float,
         layout: ComputedCaptionLayout,
         template: CaptionTemplate,
+        frameW: Int,
         refH: Float,
+        resolvedSizeScale: Float,
+        textAlphaMultiplier: Float,
         isStackedKeyWord: Boolean,
         effectiveAlpha: Int,
-        ws: WordTimelineState
+        ws: WordTimelineState,
+        lowFpsFallback: Boolean = false
     ) {
         val isKaraoke = template.karaokeSweep && !rw.hasEmoji
+        val maxGlowCapPx = (frameW * 0.05f).coerceAtLeast(1f)
         val resolvedGlowActive = layout.glowEnabled && layout.glowStrength > 0f &&
             (!template.activeGlowOnly || ws.glowAlpha > 0.01f)
+        val perWordBlurPx = if (ws.blurWidthFraction > 0.0005f) {
+            (frameW * ws.blurWidthFraction).coerceAtLeast(0.5f)
+        } else 0f
+        val activeMaskFilter = if (perWordBlurPx > 0f) {
+            getCachedBlurMaskFilter(perWordBlurPx)
+        } else null
 
-        // Pass 1: Neon Glow halo behind outline/fill
-        if (resolvedGlowActive) {
-            val glowBlurPx = (rw.fontSizePx * 0.34f * (layout.glowStrength / 100f)).coerceAtLeast(1.5f)
-            val glowAlphaByte = (ws.alpha * ws.glowAlpha * (0.40f + 0.55f * (layout.glowStrength / 100f)) * 255).toInt().coerceIn(0, 255)
-            glowPaint.apply {
-                applyWordPaint(
-                    paint = this,
-                    typeface = rw.typeface,
-                    sizePx = rw.fontSizePx,
-                    letterSpacingEm = rw.letterSpacingEm,
-                    fakeBold = rw.fakeBold,
-                    textScaleX = rw.textScaleX
+        // Helper to step X cleanly over plain & emoji runs without tinting/outlining emoji
+        fun drawPlainRunsWithPaint(paint: Paint, dx: Float = 0f, dy: Float = 0f) {
+            var px = glyphDrawX + dx
+            for (run in drawnRuns) {
+                if (run.text.isEmpty()) continue
+                if (run.isEmoji) {
+                    px += measureWord(run.text, rw.emojiTypeface ?: rw.typeface, rw.fontSizePx * 0.98f, 0f, false, rw.textScaleX, 0f)
+                } else {
+                    canvas.drawText(run.text, px, dy, paint)
+                    px += paint.measureText(run.text)
+                }
+            }
+        }
+
+        // Pass 0a: Long Shadow (21 steps * 0.16%w, fading 96% -> 5%, under text only)
+        if (layout.hasLongShadow && layout.lookStrengthFrac > 0.01f) {
+            val stepPx = frameW * 0.0016f * layout.lookStrengthFrac * resolvedSizeScale * layout.shrinkFactor
+            val baseCol = layout.longShadowColor.toInt()
+            val r = Color.red(baseCol)
+            val g = Color.green(baseCol)
+            val b = Color.blue(baseCol)
+            val lsPaint = outlinePaint
+            applyWordPaint(lsPaint, rw.typeface, rw.fontSizePx, rw.letterSpacingEm, false, rw.textScaleX, rw.textSkewX)
+            lsPaint.style = Paint.Style.FILL
+            lsPaint.maskFilter = null
+            for (step in 21 downTo 1) {
+                val frac = (step - 1) / 20f
+                val stepOp = 0.96f - frac * (0.96f - 0.05f)
+                val stepAlpha = (stepOp * ws.alpha * textAlphaMultiplier * 255).toInt().coerceIn(0, 255)
+                if (stepAlpha <= 0) continue
+                lsPaint.color = Color.argb(stepAlpha, r, g, b)
+                val off = step * stepPx
+                drawPlainRunsWithPaint(lsPaint, dx = off, dy = off)
+            }
+        }
+
+        // Pass 1: Neon / Look Glow halo behind outline/fill (capped at 5%w; <=2 layers if lowFpsFallback)
+        if (layout.glowLayers.isNotEmpty() && resolvedGlowActive) {
+            val strengthFrac = if (template.multiGlowRampMs > 0L) ws.multiGlowProgress.coerceIn(0f, 1f) else (layout.glowStrength / 100f).coerceIn(0f, 1f)
+            if (strengthFrac > 0.005f) {
+                val sortedLayers = layout.glowLayers.sortedByDescending { it.radiusWidthFraction }
+                val layersToDraw = if (lowFpsFallback && sortedLayers.size > 2) sortedLayers.take(2) else sortedLayers
+                for (layer in layersToDraw) {
+                    val blurPx = (frameW * layer.radiusWidthFraction * strengthFrac * resolvedSizeScale * layout.shrinkFactor)
+                        .coerceIn(0.5f, maxGlowCapPx)
+                    val alphaByte = (layer.opacity * ws.alpha * strengthFrac * textAlphaMultiplier * 255).toInt().coerceIn(0, 255)
+                    if (alphaByte <= 0) continue
+                    glowPaint.apply {
+                        applyWordPaint(this, rw.typeface, rw.fontSizePx, rw.letterSpacingEm, false, rw.textScaleX, rw.textSkewX)
+                        style = Paint.Style.FILL
+                        color = layer.color.toInt()
+                        alpha = alphaByte
+                        maskFilter = getCachedBlurMaskFilter(blurPx)
+                    }
+                    drawPlainRunsWithPaint(glowPaint)
+                }
+                glowPaint.maskFilter = null
+            }
+        } else if (template.multiGlowRampMs > 0L && layout.glowEnabled && !layout.suppressTemplateGlow) {
+            val p = ws.multiGlowProgress.coerceIn(0f, 1f)
+            if (p > 0.005f) {
+                val allLayers = listOf(
+                    Triple(template.multiGlowLayer3RadiusWidth, template.multiGlowLayer3Color, template.multiGlowLayer3Opacity),
+                    Triple(template.multiGlowLayer2RadiusWidth, template.multiGlowLayer2Color, template.multiGlowLayer2Opacity),
+                    Triple(template.multiGlowLayer1RadiusWidth, template.multiGlowLayer1Color, template.multiGlowLayer1Opacity)
                 )
+                val layersToDraw = if (lowFpsFallback) allLayers.take(2) else allLayers
+                for ((radWidthFrac, layerColLong, layerOp) in layersToDraw) {
+                    if (radWidthFrac <= 0f || layerColLong == null || layerOp <= 0f) continue
+                    val blurPx = (frameW * radWidthFrac * p * resolvedSizeScale * layout.shrinkFactor)
+                        .coerceIn(0.5f, maxGlowCapPx)
+                    val alphaByte = (layerOp * p * textAlphaMultiplier * 255).toInt().coerceIn(0, 255)
+                    if (alphaByte <= 0) continue
+                    glowPaint.apply {
+                        applyWordPaint(this, rw.typeface, rw.fontSizePx, rw.letterSpacingEm, false, rw.textScaleX, rw.textSkewX)
+                        style = Paint.Style.FILL
+                        color = layerColLong.toInt()
+                        alpha = alphaByte
+                        maskFilter = getCachedBlurMaskFilter(blurPx)
+                    }
+                    drawPlainRunsWithPaint(glowPaint)
+                }
+                glowPaint.maskFilter = null
+            }
+        } else if (resolvedGlowActive) {
+            val glowBlurPx = (if (template.glowRadiusWidth > 0f) {
+                frameW * template.glowRadiusWidth * resolvedSizeScale * layout.shrinkFactor
+            } else {
+                rw.fontSizePx * 0.34f * (layout.glowStrength / 100f)
+            }).coerceIn(1f, maxGlowCapPx)
+            val glowAlphaByte = if (template.glowOpacity > 0f) {
+                (ws.alpha * template.glowOpacity * textAlphaMultiplier * 255).toInt().coerceIn(0, 255)
+            } else {
+                (ws.alpha * ws.glowAlpha * (0.40f + 0.55f * (layout.glowStrength / 100f)) * 255).toInt().coerceIn(0, 255)
+            }
+            glowPaint.apply {
+                applyWordPaint(this, rw.typeface, rw.fontSizePx, rw.letterSpacingEm, false, rw.textScaleX, rw.textSkewX)
                 style = Paint.Style.FILL
                 color = layout.glowColor.toInt()
                 alpha = glowAlphaByte
-                maskFilter = BlurMaskFilter(glowBlurPx, BlurMaskFilter.Blur.NORMAL)
+                maskFilter = getCachedBlurMaskFilter(glowBlurPx)
             }
-            var gx = glyphDrawX
-            for (run in drawnRuns) {
-                if (run.text.isEmpty() || run.isEmoji) {
-                    if (run.isEmoji) {
-                        gx += measureWord(run.text, rw.emojiTypeface ?: rw.typeface, rw.fontSizePx * 0.98f, 0f, false, rw.textScaleX)
-                    }
-                    continue
-                }
-                canvas.drawText(run.text, gx, 0f, glowPaint)
-                gx += glowPaint.measureText(run.text)
-            }
+            drawPlainRunsWithPaint(glowPaint)
             glowPaint.maskFilter = null
         }
 
-        // Pass 2: Outline stroke (drawn once for plain text runs)
+        // Pass 1b: Sketch Grain texture around letters (drawn BEFORE outline & fill)
+        if (layout.hasSketchGrain && layout.lookStrengthFrac > 0.01f) {
+            val bandPx = (frameW * 0.030f * layout.lookStrengthFrac * resolvedSizeScale * layout.shrinkFactor).coerceAtLeast(1f)
+            val texAlpha = (0.35f * layout.lookStrengthFrac * ws.alpha * textAlphaMultiplier * 255).toInt().coerceIn(0, 255)
+            val texCol = layout.outlineCol.toInt()
+            if (lowFpsFallback) {
+                glowPaint.apply {
+                    applyWordPaint(this, rw.typeface, rw.fontSizePx, rw.letterSpacingEm, false, rw.textScaleX, rw.textSkewX)
+                    style = Paint.Style.STROKE
+                    strokeWidth = bandPx
+                    strokeJoin = Paint.Join.ROUND
+                    color = texCol
+                    alpha = texAlpha
+                    maskFilter = getCachedBlurMaskFilter(bandPx * 0.45f)
+                }
+                drawPlainRunsWithPaint(glowPaint)
+                glowPaint.maskFilter = null
+            } else {
+                val hatchThick = (frameW * 0.003f * resolvedSizeScale * layout.shrinkFactor).coerceAtLeast(1f)
+                val hatchStep = (frameW * 0.009f * resolvedSizeScale * layout.shrinkFactor).coerceAtLeast(3f)
+                val scratch = renderScratchLocal.get()!!
+                val bandPath = scratch.bandPath.apply { rewind() }
+                val glyphPath = scratch.glyphPath
+                val widenedPath = scratch.widenedPath.apply { rewind() }
+                outlinePaint.apply {
+                    applyWordPaint(this, rw.typeface, rw.fontSizePx, rw.letterSpacingEm, false, rw.textScaleX, rw.textSkewX)
+                    style = Paint.Style.STROKE
+                    strokeWidth = bandPx * 2f
+                    strokeJoin = Paint.Join.ROUND
+                }
+                var hx = glyphDrawX
+                for (run in drawnRuns) {
+                    if (run.text.isEmpty()) continue
+                    if (run.isEmoji) {
+                        hx += measureWord(run.text, rw.emojiTypeface ?: rw.typeface, rw.fontSizePx * 0.98f, 0f, false, rw.textScaleX, 0f)
+                    } else {
+                        glyphPath.rewind()
+                        outlinePaint.getTextPath(run.text, 0, run.text.length, hx, 0f, glyphPath)
+                        bandPath.addPath(glyphPath)
+                        hx += outlinePaint.measureText(run.text)
+                    }
+                }
+                outlinePaint.getFillPath(bandPath, widenedPath)
+                canvas.save()
+                canvas.clipPath(widenedPath)
+                outlinePaint.apply {
+                    style = Paint.Style.STROKE
+                    strokeWidth = hatchThick
+                    color = texCol
+                    alpha = texAlpha
+                    maskFilter = null
+                }
+                val leftBound = glyphDrawX - bandPx * 2f
+                val rightBound = glyphDrawX + drawnGlyphWidth + bandPx * 2f
+                val topBound = -rw.height * 1.15f - bandPx
+                val botBound = rw.height * 0.35f + bandPx
+                val span = (botBound - topBound)
+                var xCoord = leftBound - span
+                while (xCoord <= rightBound + span) {
+                    canvas.drawLine(xCoord, botBound, xCoord + span, topBound, outlinePaint)
+                    xCoord += hatchStep
+                }
+                canvas.restore()
+            }
+        }
+
+        // Pass 1c: Glitch Print static copies OR Motion Glitch RGB offset copies
+        val rgbShiftFrac = when {
+            ws.glitchRgbOffsetFraction > 0.0005f -> ws.glitchRgbOffsetFraction
+            layout.hasGlitchPrint -> 0.008f * layout.lookStrengthFrac
+            else -> 0f
+        }
+        if (rgbShiftFrac > 0.0005f) {
+            val shiftPx = frameW * rgbShiftFrac * resolvedSizeScale * layout.shrinkFactor
+            outlinePaint.apply {
+                applyWordPaint(this, rw.typeface, rw.fontSizePx, rw.letterSpacingEm, false, rw.textScaleX, rw.textSkewX)
+                style = Paint.Style.FILL
+                maskFilter = activeMaskFilter
+            }
+            outlinePaint.color = 0xFFFF2A2A.toInt()
+            outlinePaint.alpha = (ws.alpha * 0.85f * textAlphaMultiplier * 255).toInt().coerceIn(0, 255)
+            drawPlainRunsWithPaint(outlinePaint, dx = -shiftPx)
+
+            outlinePaint.color = 0xFF19E3F2.toInt()
+            outlinePaint.alpha = (ws.alpha * 0.85f * textAlphaMultiplier * 255).toInt().coerceIn(0, 255)
+            drawPlainRunsWithPaint(outlinePaint, dx = shiftPx)
+            outlinePaint.maskFilter = null
+        }
+
+        // Pass 2a: Outer secondary outline (Double Outline look effect)
+        if (layout.outline2Color != null && layout.outline2StrokePx > 0f) {
+            outlinePaint.apply {
+                applyWordPaint(this, rw.typeface, rw.fontSizePx, rw.letterSpacingEm, false, rw.textScaleX, rw.textSkewX)
+                style = Paint.Style.STROKE
+                strokeWidth = layout.outline2StrokePx
+                strokeJoin = Paint.Join.ROUND
+                strokeCap = Paint.Cap.ROUND
+                color = layout.outline2Color.toInt()
+                alpha = (ws.alpha * layout.outlineOp * textAlphaMultiplier * 255).toInt().coerceIn(0, 255)
+                maskFilter = activeMaskFilter
+            }
+            drawPlainRunsWithPaint(outlinePaint)
+            outlinePaint.maskFilter = null
+        }
+
+        // Pass 2b: Primary outline stroke (drawn once for plain text runs; emoji never get outline)
         if (layout.hasOutline && rw.outlineStrokePx > 0f) {
             outlinePaint.apply {
-                applyWordPaint(
-                    paint = this,
-                    typeface = rw.typeface,
-                    sizePx = rw.fontSizePx,
-                    letterSpacingEm = rw.letterSpacingEm,
-                    fakeBold = rw.fakeBold,
-                    textScaleX = rw.textScaleX
-                )
+                applyWordPaint(this, rw.typeface, rw.fontSizePx, rw.letterSpacingEm, false, rw.textScaleX, rw.textSkewX)
                 style = Paint.Style.STROKE
                 strokeWidth = rw.outlineStrokePx
                 strokeJoin = Paint.Join.ROUND
                 strokeCap = Paint.Cap.ROUND
                 color = layout.outlineCol.toInt()
-                alpha = (ws.alpha * layout.outlineOp * 255).toInt().coerceIn(0, 255)
+                alpha = (ws.alpha * layout.outlineOp * textAlphaMultiplier * 255).toInt().coerceIn(0, 255)
+                maskFilter = activeMaskFilter
             }
-            var ox = glyphDrawX
+            drawPlainRunsWithPaint(outlinePaint)
+            outlinePaint.maskFilter = null
+        }
+
+        // #8 Red Glitch Spotlight per-character glitch drawing
+        if (template.glitchRevealMinMsPerChar > 0L && ws.glitchActiveCharIndices.isNotEmpty() && !rw.hasEmoji && !layout.outlineOnly) {
+            val fullStr = drawnRuns.joinToString("") { it.text }
+            val shiftPx = frameW * template.glitchShiftWidthFraction * resolvedSizeScale * layout.shrinkFactor
+            val topFrac = template.glitchTopFraction.coerceIn(0.1f, 0.9f)
+            val glitchColorInt = if (template.id == "red_glitch_spotlight") rw.highlightColor else (template.glitchColor ?: 0xFFFFFFFF).toInt()
+            val boundary = BreakIterator.getCharacterInstance()
+            boundary.setText(fullStr)
+            var cIdx = 0
+            var curX = glyphDrawX
+            var start = boundary.first()
+            var end = boundary.next()
+            while (end != BreakIterator.DONE) {
+                val ch = fullStr.substring(start, end)
+                configureTextPaint(
+                    rw = rw,
+                    layout = layout,
+                    refH = refH,
+                    isStackedKeyWord = isStackedKeyWord,
+                    effectiveAlpha = effectiveAlpha,
+                    wsAlpha = ws.alpha,
+                    overrideColor = ws.motionColorArgb ?: if (cIdx in ws.glitchActiveCharIndices) glitchColorInt else rw.color,
+                    maskFilterOverride = activeMaskFilter
+                )
+                val chW = textPaint.measureText(ch)
+                if (cIdx in ws.glitchActiveCharIndices) {
+                    val clipTop = -rw.fontSizePx * 0.95f
+                    val splitY = clipTop + rw.fontSizePx * 1.15f * topFrac
+                    val clipBottom = rw.fontSizePx * 0.30f
+                    canvas.save()
+                    canvas.clipRect(curX - rw.fontSizePx, clipTop, curX + chW + shiftPx + rw.fontSizePx, splitY)
+                    canvas.drawText(ch, curX + shiftPx, 0f, textPaint)
+                    canvas.restore()
+
+                    canvas.save()
+                    canvas.clipRect(curX - rw.fontSizePx, splitY, curX + chW + rw.fontSizePx, clipBottom)
+                    canvas.drawText(ch, curX, 0f, textPaint)
+                    canvas.restore()
+                } else {
+                    canvas.drawText(ch, curX, 0f, textPaint)
+                }
+                curX += chW
+                cIdx++
+                start = end
+                end = boundary.next()
+            }
+            textPaint.maskFilter = null
+            textPaint.textSkewX = 0f
+            return
+        }
+
+        // Pass 3: Main text fill (handles outlineOnly, Karaoke L->R sweep, gradients, active color blend, emoji)
+        if (layout.outlineOnly) {
+            // Still draw emoji runs without outline/effects
+            var runX = glyphDrawX
             for (run in drawnRuns) {
                 if (run.text.isEmpty()) continue
                 if (run.isEmoji) {
-                    ox += measureWord(run.text, rw.emojiTypeface ?: rw.typeface, rw.fontSizePx * 0.98f, 0f, false, rw.textScaleX)
+                    emojiPaint.apply {
+                        typeface = rw.emojiTypeface ?: rw.typeface
+                        textSize = rw.fontSizePx * 0.98f
+                        letterSpacing = 0f
+                        textScaleX = rw.textScaleX
+                        isFakeBoldText = false
+                        style = Paint.Style.FILL
+                        color = 0xFFFFFFFF.toInt()
+                        alpha = effectiveAlpha
+                    }
+                    canvas.drawText(run.text, runX, 0f, emojiPaint)
+                    runX += emojiPaint.measureText(run.text)
                 } else {
-                    canvas.drawText(run.text, ox, 0f, outlinePaint)
-                    ox += outlinePaint.measureText(run.text)
+                    textPaint.apply {
+                        applyWordPaint(this, rw.typeface, rw.fontSizePx, rw.letterSpacingEm, false, rw.textScaleX, rw.textSkewX)
+                    }
+                    runX += textPaint.measureText(run.text)
                 }
             }
+            textPaint.maskFilter = null
+            textPaint.textSkewX = 0f
+            return
         }
 
-        // Pass 3: Main text fill (handles Karaoke L->R sweep, vertical gradient, active color blend, and emoji runs)
         if (isKaraoke && drawnRuns.size == 1 && !drawnRuns[0].isEmoji) {
             val plain = drawnRuns[0].text
-            // Unspoken base layer at inactiveTextOpacity
             val inactiveAlpha = (effectiveAlpha * Color.alpha(rw.inactiveColor) / 255f).toInt().coerceIn(0, 255)
             configureTextPaint(
                 rw = rw,
@@ -1837,7 +2441,8 @@ object CaptionRenderer {
                 isStackedKeyWord = isStackedKeyWord,
                 effectiveAlpha = inactiveAlpha,
                 wsAlpha = ws.alpha,
-                overrideColor = rw.inactiveColor
+                overrideColor = rw.inactiveColor,
+                maskFilterOverride = activeMaskFilter
             )
             canvas.drawText(plain, glyphDrawX, 0f, textPaint)
 
@@ -1850,6 +2455,12 @@ object CaptionRenderer {
                     glyphDrawX + drawnGlyphWidth * sweepFrac,
                     rw.height * 0.45f
                 )
+                val hlGradShader = if (layout.highlightGradientTop != null && layout.highlightGradientBottom != null) {
+                    LinearGradient(
+                        0f, -rw.height * 0.85f, 0f, rw.height * 0.12f,
+                        layout.highlightGradientTop.toInt(), layout.highlightGradientBottom.toInt(), Shader.TileMode.CLAMP
+                    )
+                } else null
                 configureTextPaint(
                     rw = rw,
                     layout = layout,
@@ -1857,25 +2468,41 @@ object CaptionRenderer {
                     isStackedKeyWord = isStackedKeyWord,
                     effectiveAlpha = effectiveAlpha,
                     wsAlpha = ws.alpha,
-                    overrideColor = rw.highlightColor
+                    overrideColor = rw.highlightColor,
+                    shaderOverride = hlGradShader,
+                    maskFilterOverride = activeMaskFilter
                 )
                 canvas.drawText(plain, glyphDrawX, 0f, textPaint)
                 canvas.restore()
             }
             textPaint.shader = null
+            textPaint.maskFilter = null
+            textPaint.textSkewX = 0f
             return
         }
 
         var runX = glyphDrawX
-        val activeGradientShader = if (template.gradientTopColor != null && template.gradientBottomColor != null && rw.isActive) {
-            val topCol = ColorUtils.blendARGB(rw.color, template.gradientTopColor.toInt(), ws.gradientAlpha)
-            val botCol = ColorUtils.blendARGB(rw.color, template.gradientBottomColor.toInt(), ws.gradientAlpha)
-            LinearGradient(
+        val activeHighlightGrad = rw.isActive && layout.highlightGradientTop != null && layout.highlightGradientBottom != null
+        val usePrimaryGrad = layout.primaryGradientTop != null && layout.primaryGradientBottom != null
+        val activeGradientShader = if (ws.motionColorArgb != null) null else when {
+            activeHighlightGrad -> LinearGradient(
                 0f, -rw.height * 0.85f, 0f, rw.height * 0.12f,
-                topCol, botCol, Shader.TileMode.CLAMP
+                layout.highlightGradientTop!!.toInt(), layout.highlightGradientBottom!!.toInt(), Shader.TileMode.CLAMP
             )
-        } else {
-            null
+            usePrimaryGrad && (!rw.isActive || layout.resolvedActivePillColor == null) -> LinearGradient(
+                0f, -rw.height * 0.85f, 0f, rw.height * 0.12f,
+                layout.primaryGradientTop!!.toInt(), layout.primaryGradientBottom!!.toInt(), Shader.TileMode.CLAMP
+            )
+            template.gradientTopColor != null && template.gradientBottomColor != null && (rw.isActive || template.gradientOnAllWords) -> {
+                val gAlpha = if (template.gradientOnAllWords) 1f else ws.gradientAlpha
+                val topCol = ColorUtils.blendARGB(rw.color, template.gradientTopColor.toInt(), gAlpha)
+                val botCol = ColorUtils.blendARGB(rw.color, template.gradientBottomColor.toInt(), gAlpha)
+                LinearGradient(
+                    0f, -rw.height * 0.85f, 0f, rw.height * 0.12f,
+                    topCol, botCol, Shader.TileMode.CLAMP
+                )
+            }
+            else -> null
         }
 
         for (run in drawnRuns) {
@@ -1901,13 +2528,17 @@ object CaptionRenderer {
                     isStackedKeyWord = isStackedKeyWord,
                     effectiveAlpha = effectiveAlpha,
                     wsAlpha = ws.alpha,
-                    shaderOverride = activeGradientShader
+                    overrideColor = ws.motionColorArgb,
+                    shaderOverride = activeGradientShader,
+                    maskFilterOverride = activeMaskFilter
                 )
                 canvas.drawText(run.text, runX, 0f, textPaint)
                 runX += textPaint.measureText(run.text)
             }
         }
         textPaint.shader = null
+        textPaint.maskFilter = null
+        textPaint.textSkewX = 0f
     }
 
     private fun configureTextPaint(
@@ -1918,7 +2549,8 @@ object CaptionRenderer {
         effectiveAlpha: Int,
         wsAlpha: Float,
         overrideColor: Int? = null,
-        shaderOverride: Shader? = null
+        shaderOverride: Shader? = null,
+        maskFilterOverride: BlurMaskFilter? = null
     ) {
         textPaint.apply {
             applyWordPaint(
@@ -1927,10 +2559,12 @@ object CaptionRenderer {
                 sizePx = rw.fontSizePx,
                 letterSpacingEm = rw.letterSpacingEm,
                 fakeBold = rw.fakeBold,
-                textScaleX = rw.textScaleX
+                textScaleX = rw.textScaleX,
+                textSkewX = rw.textSkewX
             )
             style = Paint.Style.FILL
             shader = shaderOverride
+            maskFilter = maskFilterOverride
             color = overrideColor ?: rw.color
             alpha = effectiveAlpha
             if (isStackedKeyWord) {
@@ -1989,7 +2623,7 @@ object CaptionRenderer {
 
         val cached = layoutCache.get(cacheKey)
         if (cached != null) {
-            return attachTimelineStates(cached, timeline)
+            return attachTimelineStates(cached, timeline, template)
         }
 
         val computed = computeCaptionLayout(
@@ -2052,15 +2686,21 @@ object CaptionRenderer {
 
     private fun attachTimelineStates(
         cached: ComputedCaptionLayout,
-        timeline: GroupTimelineState
+        timeline: GroupTimelineState,
+        template: CaptionTemplate
     ): ComputedCaptionLayout {
         val updatedLines = cached.lines.map { line ->
             val updatedWords = line.words.map { rw ->
                 val freshState = timeline.wordStates.getOrNull(rw.localIndex) ?: rw.timelineState
-                val activeBaseColor = if (rw.isActive) {
-                    ColorUtils.blendARGB(rw.inactiveColor, rw.highlightColor, freshState.colorBlendFraction)
-                } else {
-                    rw.color
+                val activeBaseColor = when {
+                    freshState.motionColorArgb != null -> freshState.motionColorArgb
+                    template.typewriterDoneColor != null ->
+                        if (freshState.isDoneTyping) rw.inactiveColor else rw.highlightColor
+                    template.multiGlowDimColor != null ->
+                        ColorUtils.blendARGB(template.multiGlowDimColor.toInt(), rw.inactiveColor, freshState.colorBlendFraction)
+                    rw.isActive ->
+                        ColorUtils.blendARGB(rw.inactiveColor, rw.highlightColor, freshState.colorBlendFraction)
+                    else -> rw.inactiveColor
                 }
                 rw.copy(color = activeBaseColor, timelineState = freshState)
             }
@@ -2087,55 +2727,124 @@ object CaptionRenderer {
         reportMissingFonts: Boolean = true,
         backgroundLuminance: Float? = null
     ): ComputedCaptionLayout? {
-        if (frameW <= 0 || frameH <= 0 || activeGroup.words.isEmpty()) return null
+        val stylePreset = CaptionCustomizationPresets.getStylePreset(overrides?.stylePresetId)
+        val lookEffect = CaptionCustomizationPresets.getLookEffect(overrides?.lookEffectId)
+        val lookStrengthFrac = ((overrides?.lookEffectStrength ?: 100f).coerceIn(0f, 100f)) / 100f
 
         val refH = frameW * REFERENCE_ASPECT_9_16
+        val sizeBasisPx = if (template.sizeUsesFrameWidth) frameW.toFloat() else refH
         val isStackedKeyWord = template.stackedKeyWord || template.id == "stacked_key_word" || template.id == "typographic"
 
-        val resolvedSizeScale = overrides?.sizeScale ?: settings.sizeScale
-        val unshrunkBaseFontSizePx = refH * template.fontSize * resolvedSizeScale
+        val resolvedSizeScale = (overrides?.sizeScale ?: settings.sizeScale).coerceIn(0.5f, 2.0f)
+        val unshrunkBaseFontSizePx = sizeBasisPx * template.fontSize * resolvedSizeScale
         val baseFontId = overrides?.fontId ?: settings.fontIdOverride
             ?: FontRepository.resolveTemplateFontId(context, template, reportMissing = reportMissingFonts)
-        val baseTypeface = FontRepository.resolve(context, baseFontId)
         val emojiTypeface = FontRepository.resolveEmojiTypeface(context)
 
         val resolvedActiveWordMode = overrides?.activeWordStyle ?: template.activeWord
-        val resolvedHighlightColor = overrides?.highlightColor ?: template.highlightColor
+        val resolvedHighlightColor = overrides?.highlightColor
+            ?: if (template.id == "red_glitch_spotlight") (template.glitchColor ?: 0xFFFFFFFFL) else template.highlightColor
         val resolvedEmphasisColor = overrides?.emphasisColor ?: resolvedHighlightColor
-        val resolvedTextColor = overrides?.textColor ?: template.textColor
-        val letterSpacingEm = overrides?.letterSpacing ?: 0f
+
+        // Layer 1 -> 3 -> 4 fill colour (Look Rule 7: black_white_glow uses #000000 only if user fill unset)
+        val resolvedTextColor = when {
+            overrides?.textColor != null -> overrides.textColor
+            stylePreset != null -> stylePreset.textColor
+            lookEffect?.id == "black_white_glow" && lookEffect.defaultFillColor != null -> lookEffect.defaultFillColor
+            else -> template.textColor
+        }
+        val isHollowLook = lookEffect?.id == "hollow"
+        val isOutlineOnly = isHollowLook || (overrides?.outlineOnly ?: stylePreset?.outlineOnly ?: false)
+
+        // Gradients: Layer 4 override -> Style preset -> Chrome Rule 8 -> Ice/Fire Look Rule 8
+        var primaryGradTop: Long? = null
+        var primaryGradBot: Long? = null
+        when {
+            overrides?.textGradientTop != null && overrides.textGradientBottom != null -> {
+                primaryGradTop = overrides.textGradientTop
+                primaryGradBot = overrides.textGradientBottom
+            }
+            lookEffect?.recolorGradientFromPrimary == true -> {
+                if (overrides?.textColor != null) {
+                    val (t, b) = CaptionCustomizationPresets.computeHslDerivedGradient(overrides.textColor)
+                    primaryGradTop = t; primaryGradBot = b
+                } else {
+                    primaryGradTop = lookEffect.fillGradientTop
+                    primaryGradBot = lookEffect.fillGradientBottom
+                }
+            }
+            stylePreset?.textGradientTop != null && stylePreset.textGradientBottom != null && overrides?.textColor == null -> {
+                primaryGradTop = stylePreset.textGradientTop
+                primaryGradBot = stylePreset.textGradientBottom
+            }
+            template.gradientTopColor != null && template.gradientBottomColor != null -> {
+                if (overrides?.textColor != null) {
+                    // Rule 8: chosen colour becomes middle; top +20%, bottom -20% HSL lightness
+                    val (t, b) = CaptionCustomizationPresets.computeHslDerivedGradient(overrides.textColor)
+                    primaryGradTop = t; primaryGradBot = b
+                } else {
+                    primaryGradTop = template.gradientTopColor
+                    primaryGradBot = template.gradientBottomColor
+                }
+            }
+        }
+        val highlightGradTop = overrides?.highlightGradientTop
+        val highlightGradBot = overrides?.highlightGradientBottom
+
+        val letterSpacingEm = (overrides?.letterSpacing ?: template.defaultLetterSpacingEm).coerceIn(-0.05f, 0.30f)
         val wordSpacingEm = (overrides?.wordSpacing ?: 0f).coerceIn(-0.10f, 0.60f)
         val removePunctuation = settings.isRemovePunctuationEnabled(overrides, template.defaultShowPunctuation)
         val showPunctuation = !removePunctuation
         val autoContrast = overrides?.autoContrast ?: settings.autoContrast
 
+        // Background: Layer 4/Bubbles override -> Style preset -> Template
         val resolvedBgMode = when {
             overrides?.box?.enabled == false -> BackgroundMode.NONE
             overrides?.box?.mode != null -> overrides.box.mode
             overrides?.box?.enabled == true -> template.box?.mode?.takeIf { it != BackgroundMode.NONE } ?: BackgroundMode.ROUNDED_BOX
+            stylePreset?.boxColor != null -> BackgroundMode.ROUNDED_BOX
             template.box != null && (resolvedActiveWordMode != ActiveWordMode.BOX || template.box.mode == BackgroundMode.PER_WORD_BOX) -> template.box.mode
             else -> BackgroundMode.NONE
         }
-        val bgColor = overrides?.box?.color ?: template.box?.color ?: 0xFF16181D
-        val bgOpacity = (overrides?.box?.opacity ?: template.box?.opacity ?: 0.85f).coerceIn(0f, 1f)
+        val bgColor = overrides?.box?.color ?: stylePreset?.boxColor ?: template.box?.color ?: 0xFF16181D
+        val bgOpacity = (overrides?.box?.opacity ?: stylePreset?.boxOpacity ?: template.box?.opacity ?: 0.85f).coerceIn(0f, 1f)
         val bgCornerRatio = overrides?.box?.cornerRadius ?: template.box?.cornerRadius ?: 0.012f
         val bgPadRatio = overrides?.box?.padding ?: template.box?.paddingHorizontal ?: 0.018f
 
-        val resolvedGlowEnabled = overrides?.glowEnabled ?: template.defaultGlowEnabled
-        val resolvedGlowColor = overrides?.glowColor ?: template.defaultGlowColor ?: resolvedHighlightColor
-        val resolvedGlowStrength = (overrides?.glowStrength ?: template.defaultGlowStrength).coerceIn(0f, 100f)
+        // Rule 12: Active pill colour on MOVING_BOX templates + 25% brighten if within 10% of phrase background
+        val resolvedActivePillColor: Long? = if (resolvedActiveWordMode == ActiveWordMode.BOX) {
+            val basePill = overrides?.highlightColor ?: template.box?.color ?: 0xFFFFD400L
+            if (resolvedBgMode != BackgroundMode.NONE && CaptionCustomizationPresets.isWithinColorTolerance(bgColor, basePill, 0.10f)) {
+                CaptionCustomizationPresets.brightenColor(basePill, 0.25f)
+            } else {
+                basePill
+            }
+        } else null
 
         val needsContrastBoost = autoContrast && backgroundLuminance != null &&
             shouldBoostAutoContrast(resolvedTextColor.toInt(), backgroundLuminance)
 
-        val baseOutlineCol = overrides?.outlineColor ?: template.outlineColor
+        // Stroke: Look effect > Style preset > Template (Rule 10 + Look Rule 5/6)
+        val baseOutlineCol = when {
+            isOutlineOnly -> overrides?.outlineColor ?: overrides?.textColor ?: lookEffect?.outline1Color ?: stylePreset?.outlineColor ?: 0xFFFFFFFFL
+            overrides?.outlineColor != null -> overrides.outlineColor
+            lookEffect != null -> lookEffect.outline1Color ?: 0xFF000000L
+            stylePreset != null -> stylePreset.outlineColor
+            else -> template.outlineColor
+        }
         val outlineCol = if (needsContrastBoost) {
             val textLum = ColorUtils.calculateLuminance(resolvedTextColor.toInt())
             if (textLum > 0.35) 0xFF0D0E11 else 0xFFF8FAFC
         } else {
             baseOutlineCol
         }
-        val baseOutlineW = overrides?.outlineWidth ?: template.outlineWidth
+        val baseOutlineW = when {
+            overrides?.outlineWidth != null -> overrides.outlineWidth
+            lookEffect != null -> lookEffect.outline1WidthFraction
+            stylePreset != null -> stylePreset.outlineWidthFraction
+            else -> template.outlineWidth
+        }
+        val useWidthPercentForOutline = overrides?.outlineWidth != null || lookEffect != null || stylePreset != null || template.sizeUsesFrameWidth
         val outlineW = if (needsContrastBoost) {
             maxOf(baseOutlineW * 1.35f, baseOutlineW + 0.002f, 0.0055f)
         } else {
@@ -2144,21 +2853,160 @@ object CaptionRenderer {
         val baseOutlineOp = (overrides?.outlineOpacity ?: 1.0f).coerceIn(0f, 1f)
         val outlineOp = if (needsContrastBoost) maxOf(baseOutlineOp, 0.95f) else baseOutlineOp
 
+        // Glow: Look effect > Style preset > Template (Rule 7, Rule 11, Look Rule 2/5/6/9)
+        fun shiftColorHueLightness(targetHueCol: Long, templateLayerCol: Long): Long {
+            val targetHsl = FloatArray(3)
+            val tmplHsl = FloatArray(3)
+            ColorUtils.colorToHSL(targetHueCol.toInt() or 0xFF000000.toInt(), targetHsl)
+            ColorUtils.colorToHSL(templateLayerCol.toInt() or 0xFF000000.toInt(), tmplHsl)
+            val outHsl = floatArrayOf(targetHsl[0], targetHsl[1], tmplHsl[2].coerceIn(0.15f, 0.92f))
+            return 0xFF000000L or (ColorUtils.HSLToColor(outHsl).toLong() and 0x00FFFFFFL)
+        }
+
+        val glowLinked = overrides?.glowLinkedToText ?: true
+        val resolvedGlowLayers: List<GlowLayerSpec>
+        val resolvedGlowEnabled: Boolean
+        val resolvedGlowColor: Long
+        val resolvedGlowStrength: Float
+
+        if (lookEffect != null) {
+            if (overrides?.glowEnabled == false) {
+                resolvedGlowEnabled = false
+                resolvedGlowLayers = emptyList()
+                resolvedGlowColor = resolvedTextColor
+                resolvedGlowStrength = 0f
+            } else if (lookEffect.glowLayers.isNotEmpty()) {
+                resolvedGlowEnabled = true
+                val userPickedGlow = overrides?.glowColor
+                resolvedGlowColor = when {
+                    userPickedGlow != null -> userPickedGlow
+                    lookEffect.glowLinkedToPrimary && glowLinked -> resolvedTextColor
+                    else -> lookEffect.glowLayers.first().color
+                }
+                resolvedGlowStrength = (overrides?.glowStrength ?: 100f).coerceIn(0f, 100f) * lookStrengthFrac
+                resolvedGlowLayers = lookEffect.glowLayers.map { layer ->
+                    val col = when {
+                        userPickedGlow != null -> userPickedGlow
+                        lookEffect.glowLinkedToPrimary && glowLinked -> shiftColorHueLightness(resolvedTextColor, layer.color)
+                        else -> layer.color
+                    }
+                    layer.copy(color = col)
+                }
+            } else if (overrides?.glowEnabled == true || (overrides?.glowStrength ?: 0f) > 0.5f) {
+                resolvedGlowEnabled = true
+                resolvedGlowColor = overrides?.glowColor ?: resolvedTextColor
+                resolvedGlowStrength = (overrides?.glowStrength ?: 80f).coerceIn(0f, 100f)
+                resolvedGlowLayers = listOf(
+                    GlowLayerSpec(0.012f, resolvedGlowColor, 0.90f),
+                    GlowLayerSpec(0.032f, resolvedGlowColor, 0.65f),
+                    GlowLayerSpec(0.050f, resolvedGlowColor, 0.40f)
+                )
+            } else {
+                resolvedGlowEnabled = false
+                resolvedGlowLayers = emptyList()
+                resolvedGlowColor = resolvedTextColor
+                resolvedGlowStrength = 0f
+            }
+        } else if (stylePreset != null) {
+            if (overrides?.glowEnabled == false) {
+                resolvedGlowEnabled = false
+                resolvedGlowLayers = emptyList()
+                resolvedGlowColor = resolvedTextColor
+                resolvedGlowStrength = 0f
+            } else if (overrides?.glowColor != null || overrides?.glowStrength != null || overrides?.glowEnabled == true) {
+                resolvedGlowEnabled = true
+                resolvedGlowColor = overrides?.glowColor ?: stylePreset.glowLayers.firstOrNull()?.color ?: resolvedTextColor
+                resolvedGlowStrength = (overrides?.glowStrength ?: 100f).coerceIn(0f, 100f)
+                resolvedGlowLayers = if (stylePreset.glowLayers.isNotEmpty()) {
+                    stylePreset.glowLayers.map { it.copy(color = resolvedGlowColor) }
+                } else {
+                    listOf(
+                        GlowLayerSpec(0.01f, resolvedGlowColor, 1.0f),
+                        GlowLayerSpec(0.03f, resolvedGlowColor, 0.80f),
+                        GlowLayerSpec(0.05f, resolvedGlowColor, 0.50f)
+                    )
+                }
+            } else {
+                resolvedGlowEnabled = stylePreset.glowLayers.isNotEmpty()
+                resolvedGlowLayers = stylePreset.glowLayers
+                resolvedGlowColor = stylePreset.glowLayers.firstOrNull()?.color ?: resolvedTextColor
+                resolvedGlowStrength = if (resolvedGlowEnabled) 100f else 0f
+            }
+        } else {
+            resolvedGlowEnabled = overrides?.glowEnabled ?: template.defaultGlowEnabled
+            val userPickedGlowCol = overrides?.glowColor
+            resolvedGlowColor = when {
+                userPickedGlowCol != null -> userPickedGlowCol
+                glowLinked && (overrides?.textColor != null) && (template.defaultGlowEnabled || template.multiGlowRampMs > 0L) -> resolvedTextColor
+                else -> template.defaultGlowColor ?: resolvedHighlightColor
+            }
+            resolvedGlowStrength = (overrides?.glowStrength ?: template.defaultGlowStrength).coerceIn(0f, 100f)
+            resolvedGlowLayers = if (!resolvedGlowEnabled) {
+                emptyList()
+            } else if (template.multiGlowRampMs > 0L && (userPickedGlowCol != null || (glowLinked && overrides?.textColor != null))) {
+                val baseGlow = userPickedGlowCol ?: resolvedTextColor
+                listOf(
+                    GlowLayerSpec(template.multiGlowLayer1RadiusWidth, shiftColorHueLightness(baseGlow, template.multiGlowLayer1Color ?: baseGlow), template.multiGlowLayer1Opacity),
+                    GlowLayerSpec(template.multiGlowLayer2RadiusWidth, shiftColorHueLightness(baseGlow, template.multiGlowLayer2Color ?: baseGlow), template.multiGlowLayer2Opacity),
+                    GlowLayerSpec(template.multiGlowLayer3RadiusWidth, shiftColorHueLightness(baseGlow, template.multiGlowLayer3Color ?: baseGlow), template.multiGlowLayer3Opacity)
+                )
+            } else if (overrides?.glowEnabled == true && !template.defaultGlowEnabled) {
+                listOf(
+                    GlowLayerSpec(0.012f, resolvedGlowColor, 0.90f),
+                    GlowLayerSpec(0.032f, resolvedGlowColor, 0.65f),
+                    GlowLayerSpec(0.050f, resolvedGlowColor, 0.40f)
+                )
+            } else {
+                emptyList()
+            }
+        }
+
+        // Shadow: Layer 4 > Look effect > Style preset > Template
         val shadowConfig = overrides?.shadow
         val shadowColorLong = if (needsContrastBoost) {
             val textLum = ColorUtils.calculateLuminance(resolvedTextColor.toInt())
             if (textLum > 0.35) 0xFF000000 else 0xFFF8FAFC
         } else {
-            shadowConfig?.color ?: 0xFF000000
+            shadowConfig?.color ?: lookEffect?.shadowColor ?: stylePreset?.shadowColor ?: 0xFF000000
         }
-        val baseShadowOpacity = (shadowConfig?.opacity ?: (if (template.shadow) template.shadowOpacity else 0.0f)).coerceIn(0f, 1f)
+        val baseShadowOpacity = (shadowConfig?.opacity ?: when {
+            lookEffect != null -> lookEffect.shadowOpacity
+            stylePreset != null -> stylePreset.shadowOpacity
+            template.shadow -> template.shadowOpacity
+            else -> 0f
+        }).coerceIn(0f, 1f)
         val shadowOpacity = if (needsContrastBoost) maxOf(baseShadowOpacity, 0.92f) else baseShadowOpacity
-        val defaultBlur = if (template.shadowSoft) template.shadowBlurRatio else 0f
+        val defaultBlur = when {
+            lookEffect != null -> lookEffect.shadowBlurWidthFraction
+            stylePreset != null -> stylePreset.shadowBlurWidthFraction
+            template.shadowSoft -> template.shadowBlurRatio
+            else -> 0f
+        }
         val shadowBlurRatio = if (needsContrastBoost) maxOf(shadowConfig?.blur ?: defaultBlur, 0.007f) else (shadowConfig?.blur ?: defaultBlur)
-        val shadowDxRatio = shadowConfig?.dx ?: template.shadowDxRatio
-        val shadowDyRatio = if (needsContrastBoost) maxOf(shadowConfig?.dy ?: template.shadowDyRatio, 0.004f) else (shadowConfig?.dy ?: template.shadowDyRatio)
+        val shadowDxRatio = shadowConfig?.dx ?: when {
+            lookEffect != null -> lookEffect.shadowDxWidthFraction
+            stylePreset != null -> stylePreset.shadowDxWidthFraction
+            else -> template.shadowDxRatio
+        }
+        val shadowDyRatio = if (needsContrastBoost) {
+            maxOf(shadowConfig?.dy ?: template.shadowDyRatio, 0.004f)
+        } else {
+            shadowConfig?.dy ?: when {
+                lookEffect != null -> lookEffect.shadowDyWidthFraction
+                stylePreset != null -> stylePreset.shadowDyWidthFraction
+                else -> template.shadowDyRatio
+            }
+        }
 
-        val maxLineWidth = frameW * MAX_FRAME_WIDTH_FRACTION
+        // Rule 9: Contrast guard on Navy on White Halo (#12)
+        val resolvedHaloColor = when {
+            !template.haloEnabled -> 0xFFFFFFFFL
+            overrides?.haloColor != null -> overrides.haloColor // hand-picked halo is never auto-changed
+            CaptionCustomizationPresets.wcagContrastRatio(resolvedTextColor, 0xFFFFFFFFL) < 3.0 -> 0xD9000000L
+            else -> 0xFFFFFFFFL
+        }
+
+        val maxLineWidth = frameW * (template.maxWidthFraction ?: MAX_FRAME_WIDTH_FRACTION)
         val allowSingleWordLine = template.groupMode == CaptionGroupMode.SINGLE_WORD ||
             (overrides?.maxWordsPerGroup ?: settings.wordsPerCaption) == 1
         val maxLines = if (allowSingleWordLine) {
@@ -2204,6 +3052,15 @@ object CaptionRenderer {
             emptySet()
         }
 
+        val templateDefaultItalic = abs(template.skewDeg) > 0.1f || baseFontId.contains("italic", ignoreCase = true)
+        val resolvedGroupItalic = overrides?.italic ?: templateDefaultItalic
+        val resolvedSkewDeg = if (resolvedGroupItalic) {
+            if (overrides?.italic == null && abs(template.skewDeg) > 0.1f) template.skewDeg else 10f
+        } else 0f
+        val wordTextSkewX = if (resolvedSkewDeg != 0f) {
+            -tan(Math.toRadians(resolvedSkewDeg.toDouble())).toFloat()
+        } else 0f
+
         val preparedWords = mutableListOf<PreparedWord>()
         for (i in activeGroup.words.indices) {
             val word = activeGroup.words[i]
@@ -2222,7 +3079,8 @@ object CaptionRenderer {
             } else {
                 rawCensored
             }
-            val punctFormatted = formatPunctuation(censored, showPunctuation)
+            val stripAllExceptApos = template.usesPdfTimingSpec && template.stripAllPunctuationExceptApostrophes
+            val punctFormatted = formatPunctuation(censored, showPunctuation, stripQuestionAndExclamation = stripAllExceptApos)
             val effectiveCase = overrides?.textCase ?: if (template.lowercaseOnly) "LOWER" else null
             val text = if (isStackedKeyWord && !isKeyWord && overrides?.textCase == null) {
                 punctFormatted.lowercase(textLocale)
@@ -2245,52 +3103,61 @@ object CaptionRenderer {
             }
 
             val resolvedWordFontId = word.style?.fontId ?: baseFontId
-            val requestedWeight = overrides?.fontWeight
-            val isItalic = word.style?.italic ?: (resolvedWordFontId.contains("italic"))
+            val requestedWeight = overrides?.fontWeight ?: if (word.style?.bold == true) 800 else null
+            val wordIsItalic = word.style?.italic ?: resolvedGroupItalic
             val wordTypeface = if (isStackedKeyWord && overrides?.fontId == null && overrides?.fontWeight == null) {
                 if (isKeyWord) {
-                    FontRepository.resolveWithWeight(context, baseFontId, 800, isItalic)
+                    FontRepository.resolveWithWeight(context, baseFontId, 800, wordIsItalic)
                 } else {
                     FontRepository.resolveWithWeight(context, "inter_medium", 500, false)
                 }
             } else {
-                FontRepository.resolveWithWeight(context, resolvedWordFontId, requestedWeight, isItalic)
+                FontRepository.resolveWithWeight(context, resolvedWordFontId, requestedWeight, wordIsItalic)
             }
-            val effectiveBold = word.style?.bold ?: ((requestedWeight ?: 0) >= 700)
-            val wordFakeBold = effectiveBold && !wordTypeface.isBold
+            // Rule 3: Never fake bold
+            val wordFakeBold = false
 
             val baseInactiveInt = if (template.inactiveTextOpacity < 0.99f) {
                 ColorUtils.setAlphaComponent(resolvedTextColor.toInt(), (template.inactiveTextOpacity * 255).toInt().coerceIn(0, 255))
             } else {
                 resolvedTextColor.toInt()
             }
-            val highlightInt = resolvedHighlightColor.toInt()
+            val highlightInt = if (resolvedActiveWordMode == ActiveWordMode.BOX && resolvedActivePillColor != null) {
+                when {
+                    CaptionCustomizationPresets.isLightBoxColor(resolvedActivePillColor) -> 0xFF000000.toInt()
+                    template.id == "boxed_highlight" && overrides?.highlightColor == null -> template.highlightColor.toInt()
+                    else -> 0xFFFFFFFF.toInt()
+                }
+            } else {
+                resolvedHighlightColor.toInt()
+            }
             val manualOrAiHighlightInt = if (highlightInt != resolvedTextColor.toInt()) {
                 highlightInt
             } else {
                 resolvedEmphasisColor.toInt().takeIf { it != resolvedTextColor.toInt() } ?: 0xFFFFD400.toInt()
             }
 
-            val targetWordColor = if (word.style?.textColor != null) {
-                word.style.textColor.toInt()
-            } else if (isStackedKeyWord && isKeyWord) {
-                keyWordColorForGroup.toInt()
-            } else if (!isStackedKeyWord && isHighlightedWord && !isWordActive) {
-                manualOrAiHighlightInt
-            } else if (template.keepSpokenColored && !isWordActive && timeline.activeWordIndex > i) {
-                highlightInt
-            } else if (isWordActive) {
-                when (resolvedActiveWordMode) {
-                    ActiveWordMode.COLOR, ActiveWordMode.BOX, ActiveWordMode.UNDERLINE, ActiveWordMode.SCALE ->
+            val targetWordColor = when {
+                word.style?.textColor != null -> word.style.textColor.toInt()
+                wordState.motionColorArgb != null -> wordState.motionColorArgb
+                isStackedKeyWord && isKeyWord -> keyWordColorForGroup.toInt()
+                template.typewriterDoneColor != null ->
+                    if (wordState.isDoneTyping) baseInactiveInt else highlightInt
+                template.multiGlowDimColor != null ->
+                    ColorUtils.blendARGB(template.multiGlowDimColor.toInt(), resolvedTextColor.toInt(), wordState.colorBlendFraction)
+                !isStackedKeyWord && isHighlightedWord && !isWordActive -> manualOrAiHighlightInt
+                template.keepSpokenColored && !isWordActive && timeline.activeWordIndex > i -> highlightInt
+                isWordActive -> when (resolvedActiveWordMode) {
+                    ActiveWordMode.COLOR, ActiveWordMode.BOX, ActiveWordMode.SCALE ->
                         ColorUtils.blendARGB(
                             if (isHighlightedWord && !isStackedKeyWord) manualOrAiHighlightInt else baseInactiveInt,
                             highlightInt,
                             wordState.colorBlendFraction
                         )
+                    ActiveWordMode.UNDERLINE -> baseInactiveInt
                     ActiveWordMode.NONE -> if (isHighlightedWord && !isStackedKeyWord) manualOrAiHighlightInt else baseInactiveInt
                 }
-            } else {
-                baseInactiveInt
+                else -> baseInactiveInt
             }
 
             preparedWords.add(
@@ -2333,23 +3200,27 @@ object CaptionRenderer {
             val perWordBoxPad = if (hasPerWordBox) {
                 frameW * bgPadRatio * resolvedSizeScale * shrinkFactor
             } else if (hasSlidingOrActiveBox) {
-                frameW * 0.015f * resolvedSizeScale * shrinkFactor
+                if (template.boxPadHOfFontSize != null) {
+                    basePx * template.boxPadHOfFontSize
+                } else {
+                    frameW * 0.015f * resolvedSizeScale * shrinkFactor
+                }
             } else 0f
 
             return preparedWords.map { pw ->
                 val wordFontSize = basePx * pw.restWordScale
-                val effectiveRatio = if (overrides?.outlineWidth == null && template.outlineRatioOfFontSize != null) {
+                val effectiveRatio = if (overrides?.outlineWidth == null && lookEffect == null && stylePreset == null && template.outlineRatioOfFontSize != null) {
                     template.outlineRatioOfFontSize
                 } else null
-                val rawOutlinePx = if (effectiveRatio != null) {
-                    wordFontSize * effectiveRatio * 2f
-                } else {
-                    refH * outlineW * resolvedSizeScale * shrinkFactor * (wordFontSize / basePx.coerceAtLeast(1f))
+                val rawOutlinePx = when {
+                    effectiveRatio != null -> wordFontSize * effectiveRatio * 2f
+                    useWidthPercentForOutline -> frameW * outlineW * resolvedSizeScale * shrinkFactor * (wordFontSize / basePx.coerceAtLeast(1f)) * 2f
+                    else -> refH * outlineW * resolvedSizeScale * shrinkFactor * (wordFontSize / basePx.coerceAtLeast(1f))
                 }
                 val hasOutlineNow = rawOutlinePx > 0f && (outlineCol ushr 24) > 0 && outlineOp > 0f
                 val wordOutlineStrokePx = if (hasOutlineNow) rawOutlinePx else 0f
                 val wordShadowDxPx = if (!isStackedKeyWord && hasShadowNow) shadowDxPx else 0f
-                val tiltPad = tiltSlantExtra * wordFontSize * 0.25f
+                val tiltPad = tiltSlantExtra * wordFontSize * 0.25f + abs(wordTextSkewX) * wordFontSize * 0.15f
 
                 val leftPad = wordOutlineStrokePx + perWordBoxPad + tiltPad + if (wordShadowDxPx < 0f) -wordShadowDxPx else 0f
                 val rightPad = wordOutlineStrokePx + perWordBoxPad + tiltPad + if (wordShadowDxPx > 0f) wordShadowDxPx else 0f
@@ -2362,7 +3233,8 @@ object CaptionRenderer {
                     sizePx = wordFontSize,
                     letterSpacingEm = letterSpacingEm,
                     fakeBold = pw.fakeBold,
-                    textScaleX = wordTextScaleX
+                    textScaleX = wordTextScaleX,
+                    textSkewX = wordTextSkewX
                 )
                 if (clampExtremeSingleTokenWidth && glyphWidth + leftPad + rightPad > maxLineWidth && glyphWidth > 0f) {
                     val availableForGlyph = (maxLineWidth - leftPad - rightPad).coerceAtLeast(maxLineWidth * 0.45f)
@@ -2374,7 +3246,8 @@ object CaptionRenderer {
                         sizePx = wordFontSize,
                         letterSpacingEm = letterSpacingEm,
                         fakeBold = pw.fakeBold,
-                        textScaleX = wordTextScaleX
+                        textScaleX = wordTextScaleX,
+                        textSkewX = wordTextSkewX
                     )
                 }
 
@@ -2394,6 +3267,7 @@ object CaptionRenderer {
                     letterSpacingEm = letterSpacingEm,
                     fakeBold = pw.fakeBold,
                     textScaleX = wordTextScaleX,
+                    textSkewX = wordTextSkewX,
                     glyphWidth = glyphWidth,
                     outlineStrokePx = wordOutlineStrokePx,
                     shadowDxPx = wordShadowDxPx,
@@ -2415,7 +3289,10 @@ object CaptionRenderer {
             }
         }
 
-        fun partitionBalancedLines(words: List<RenderWord>): Pair<List<List<RenderWord>>, Boolean> {
+        fun partitionBalancedLines(
+            words: List<RenderWord>,
+            allowOverflowWrap: Boolean = false
+        ): Pair<List<List<RenderWord>>, Boolean> {
             if (words.size == 1) {
                 val (_, _, w1) = computeLineMetrics(words, wordSpacingEm, template, resolvedActiveWordMode)
                 return listOf(words) to (w1 <= maxLineWidth)
@@ -2438,8 +3315,38 @@ object CaptionRenderer {
                 }
             }
 
+            val effectiveMaxLines = if (allowOverflowWrap && maxLines == 1 && words.size >= 2) 2 else maxLines
+
+            val charCap = template.maxCharsPerLineOverride
+            if (charCap != null && effectiveMaxLines >= 2 && words.size >= 2) {
+                val totalChars = words.sumOf { it.displayText.length } + (words.size - 1)
+                if (totalChars > charCap) {
+                    var l1Len = 0
+                    var splitIdx = 1
+                    for (idx in words.indices) {
+                        val nextLen = if (idx == 0) words[idx].displayText.length else l1Len + 1 + words[idx].displayText.length
+                        if (idx > 0 && nextLen > charCap) {
+                            splitIdx = idx
+                            break
+                        }
+                        l1Len = nextLen
+                        splitIdx = idx + 1
+                    }
+                    val clampedSplit = splitIdx.coerceIn(1, words.lastIndex)
+                    val l1 = words.subList(0, clampedSplit)
+                    val l2 = words.subList(clampedSplit, words.size)
+                    val (_, _, w1) = computeLineMetrics(l1, wordSpacingEm, template, resolvedActiveWordMode)
+                    val (_, _, w2) = computeLineMetrics(l2, wordSpacingEm, template, resolvedActiveWordMode)
+                    return listOf(l1, l2) to (maxOf(w1, w2) <= maxLineWidth)
+                }
+            }
+
             val (_, _, singleLineW) = computeLineMetrics(words, wordSpacingEm, template, resolvedActiveWordMode)
-            if (singleLineW <= maxLineWidth || maxLines == 1) {
+            val forceBalancedTwoLines = template.preferBalancedTwoLinesForThreePlusWords && words.size >= 3 && effectiveMaxLines >= 2
+            if (!forceBalancedTwoLines && (singleLineW <= maxLineWidth || effectiveMaxLines == 1)) {
+                return listOf(words) to (singleLineW <= maxLineWidth)
+            }
+            if (effectiveMaxLines == 1) {
                 return listOf(words) to (singleLineW <= maxLineWidth)
             }
 
@@ -2485,13 +3392,27 @@ object CaptionRenderer {
         while (true) {
             val candidateShrink = (1.0f - step * 0.05f).coerceAtLeast(MIN_AUTO_SHRINK_FACTOR)
             val candidateWords = buildRenderWords(candidateShrink, clampExtremeSingleTokenWidth = false)
-            val (candidateLines, allFit) = partitionBalancedLines(candidateWords)
+            val (candidateLines, allFit) = partitionBalancedLines(candidateWords, allowOverflowWrap = false)
             chosenShrink = candidateShrink
             chosenLines = candidateLines
             if (allFit || candidateShrink <= MIN_AUTO_SHRINK_FACTOR + 0.001f) {
                 if (!allFit) {
-                    val clampedWords = buildRenderWords(MIN_AUTO_SHRINK_FACTOR, clampExtremeSingleTokenWidth = true)
-                    chosenLines = partitionBalancedLines(clampedWords).first
+                    val (wrappedLines, wrappedFit) = partitionBalancedLines(candidateWords, allowOverflowWrap = true)
+                    if (wrappedFit) {
+                        chosenLines = wrappedLines
+                    } else {
+                        val worstW = wrappedLines.maxOfOrNull { line ->
+                            computeLineMetrics(line, wordSpacingEm, template, resolvedActiveWordMode).third
+                        } ?: maxLineWidth
+                        val extraShrink = if (worstW > maxLineWidth && preparedWords.size > 1) {
+                            (MIN_AUTO_SHRINK_FACTOR * (maxLineWidth / worstW) * 0.96f).coerceIn(0.42f, MIN_AUTO_SHRINK_FACTOR)
+                        } else {
+                            MIN_AUTO_SHRINK_FACTOR
+                        }
+                        chosenShrink = extraShrink
+                        val clampedWords = buildRenderWords(extraShrink, clampExtremeSingleTokenWidth = true)
+                        chosenLines = partitionBalancedLines(clampedWords, allowOverflowWrap = true).first
+                    }
                 }
                 break
             }
@@ -2500,15 +3421,21 @@ object CaptionRenderer {
 
         val finalShrink = chosenShrink
         val baseFontSizePx = unshrunkBaseFontSizePx * finalShrink
-        val outlineStrokePx = if (overrides?.outlineWidth == null && template.outlineRatioOfFontSize != null) {
-            baseFontSizePx * template.outlineRatioOfFontSize * 2f
-        } else {
-            refH * outlineW * resolvedSizeScale * finalShrink
+        val outlineStrokePx = when {
+            overrides?.outlineWidth == null && lookEffect == null && stylePreset == null && template.outlineRatioOfFontSize != null ->
+                baseFontSizePx * template.outlineRatioOfFontSize * 2f
+            useWidthPercentForOutline ->
+                frameW * outlineW * resolvedSizeScale * finalShrink * 2f
+            else ->
+                refH * outlineW * resolvedSizeScale * finalShrink
         }
+        val outline2StrokePx = if (lookEffect?.outline2Color != null && lookEffect.outline2ExtraWidthFraction > 0f) {
+            outlineStrokePx + frameW * lookEffect.outline2ExtraWidthFraction * resolvedSizeScale * finalShrink * 2f
+        } else 0f
         val hasOutline = outlineStrokePx > 0f && (outlineCol ushr 24) > 0 && outlineOp > 0f
-        val shadowBlurPx = refH * shadowBlurRatio * finalShrink
-        val shadowDxPx = frameW * shadowDxRatio * finalShrink
-        val shadowDyPx = refH * shadowDyRatio * finalShrink
+        val shadowBlurPx = frameW * shadowBlurRatio * resolvedSizeScale * finalShrink
+        val shadowDxPx = frameW * shadowDxRatio * resolvedSizeScale * finalShrink
+        val shadowDyPx = frameW * shadowDyRatio * resolvedSizeScale * finalShrink
         val hasShadow = shadowOpacity > 0f
 
         fun finalizeLine(wordsInLine: List<RenderWord>): RenderLine {
@@ -2542,12 +3469,36 @@ object CaptionRenderer {
 
         val lines = (chosenLines ?: emptyList()).map { finalizeLine(it) }
 
-        val lineSpacingMult = overrides?.lineSpacing ?: (if (isStackedKeyWord) 1.14f else 1.18f)
+        val lineSpacingMult = overrides?.lineSpacing ?: when {
+            isStackedKeyWord -> 1.14f
+            template.usesPdfTimingSpec -> template.lineHeightMultiplier
+            else -> 1.18f
+        }
         val totalBlockHeight = lines.sumOf { line ->
             val hasKey = line.words.any { it.isKeyWord }
             val mult = if (isStackedKeyWord && hasKey) lineSpacingMult * 0.96f else lineSpacingMult
             (line.maxHeight * mult).toDouble()
         }.toFloat()
+
+        val resolvedCurve = if (CaptionCustomizationPresets.isCurveAllowed(template)) {
+            (overrides?.curveAmount ?: 0f).coerceIn(-100f, 100f)
+        } else 0f
+
+        val computedBgCornerPx = if (overrides?.box?.cornerRadius == null && stylePreset != null) {
+            baseFontSizePx * stylePreset.boxCornerRadiusOfFontSize
+        } else {
+            refH * bgCornerRatio * resolvedSizeScale * finalShrink
+        }
+        val computedBgPadHPx = if (overrides?.box?.padding == null && stylePreset != null) {
+            baseFontSizePx * stylePreset.boxPadHOfFontSize
+        } else {
+            frameW * bgPadRatio * resolvedSizeScale * finalShrink
+        }
+        val computedBgPadVPx = if (overrides?.box?.padding == null && stylePreset != null) {
+            baseFontSizePx * stylePreset.boxPadVOfFontSize
+        } else {
+            refH * (template.box?.paddingVertical ?: (bgPadRatio * 0.42f)) * resolvedSizeScale * finalShrink
+        }
 
         return ComputedCaptionLayout(
             lines = lines,
@@ -2559,6 +3510,9 @@ object CaptionRenderer {
             outlineStrokePx = outlineStrokePx,
             outlineOp = outlineOp,
             hasOutline = hasOutline,
+            outlineOnly = isOutlineOnly,
+            outline2Color = lookEffect?.outline2Color,
+            outline2StrokePx = outline2StrokePx,
             shadowColorLong = shadowColorLong,
             shadowOpacity = shadowOpacity,
             shadowBlurPx = shadowBlurPx,
@@ -2568,12 +3522,28 @@ object CaptionRenderer {
             bgMode = resolvedBgMode,
             bgColor = bgColor,
             bgOpacity = bgOpacity,
-            bgCornerRadiusPx = refH * bgCornerRatio * resolvedSizeScale * finalShrink,
-            bgPadHPx = frameW * bgPadRatio * resolvedSizeScale * finalShrink,
-            bgPadVPx = refH * (template.box?.paddingVertical ?: (bgPadRatio * 0.42f)) * resolvedSizeScale * finalShrink,
+            bgCornerRadiusPx = computedBgCornerPx,
+            bgPadHPx = computedBgPadHPx,
+            bgPadVPx = computedBgPadVPx,
             glowEnabled = resolvedGlowEnabled,
             glowColor = resolvedGlowColor,
             glowStrength = resolvedGlowStrength,
+            glowLayers = resolvedGlowLayers,
+            suppressTemplateGlow = lookEffect != null || stylePreset != null || overrides?.glowEnabled == false,
+            hasSketchGrain = lookEffect?.hasSketchGrain == true,
+            hasGlitchPrint = lookEffect?.hasGlitchPrint == true,
+            hasLongShadow = lookEffect?.hasLongShadow == true,
+            longShadowColor = if (lookEffect?.hasLongShadow == true) {
+                overrides?.outlineColor ?: overrides?.shadow?.color ?: lookEffect.longShadowColor
+            } else 0xFF111111L,
+            lookStrengthFrac = lookStrengthFrac,
+            primaryGradientTop = primaryGradTop,
+            primaryGradientBottom = primaryGradBot,
+            highlightGradientTop = highlightGradTop,
+            highlightGradientBottom = highlightGradBot,
+            resolvedActivePillColor = resolvedActivePillColor,
+            curveAmount = resolvedCurve,
+            haloColor = resolvedHaloColor,
             autoContrastApplied = needsContrastBoost,
             isRtl = isRtl
         )

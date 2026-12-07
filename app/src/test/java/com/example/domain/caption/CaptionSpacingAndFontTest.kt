@@ -33,6 +33,7 @@ class CaptionSpacingAndFontTest {
         context = ApplicationProvider.getApplicationContext()
         AppErrorReporter.init(context)
         AppErrorReporter.clearAll()
+        FontRepository.clearActiveFontWarnings()
         CaptionRenderer.clearCache()
     }
 

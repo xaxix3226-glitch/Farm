@@ -36,8 +36,8 @@ object SrtExporter {
             }
         if (visibleWords.isEmpty()) return ""
 
-        val baseTemplate = BuiltInTemplates.getById(settings.captionSettings.templateId)
         val overrides = clip.captionStyleOverrides ?: settings.captionStyleOverrides
+        val baseTemplate = BuiltInTemplates.getById(overrides.templateId ?: settings.captionSettings.templateId)
         val effMaxWords = if (baseTemplate.groupMode == com.example.domain.model.CaptionGroupMode.SINGLE_WORD) {
             1
         } else {

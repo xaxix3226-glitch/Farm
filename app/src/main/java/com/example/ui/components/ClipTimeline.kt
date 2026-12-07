@@ -97,9 +97,13 @@ fun ClipTimeline(
     onTrimStartEdge: (Long) -> Unit,
     onTrimEndEdge: (Long) -> Unit,
     onZoomChanged: (Float) -> Unit = {},
+    domainStartMs: Long = 0L,
+    domainEndMs: Long = totalDurationMs,
     modifier: Modifier = Modifier
 ) {
     val safeDuration = totalDurationMs.coerceAtLeast(ClipTimelineMath.MIN_SEGMENT_MS)
+    val safeDomStart = domainStartMs.coerceIn(0L, (safeDuration - ClipTimelineMath.MIN_SEGMENT_MS).coerceAtLeast(0L))
+    val safeDomEnd = domainEndMs.coerceIn((safeDomStart + ClipTimelineMath.MIN_SEGMENT_MS).coerceAtMost(safeDuration), safeDuration)
     val density = LocalDensity.current
     val densityVal = density.density
 
@@ -115,22 +119,22 @@ fun ClipTimeline(
     val latestOnTrimEndEdge by rememberUpdatedState(onTrimEndEdge)
     val latestOnZoomChanged by rememberUpdatedState(onZoomChanged)
 
-    var viewport by remember(sourceUri, safeDuration) {
-        mutableStateOf(TimelineViewport(0L, safeDuration, 1f))
+    var viewport by remember(sourceUri, safeDuration, safeDomStart, safeDomEnd) {
+        mutableStateOf(TimelineViewport(safeDomStart, safeDomEnd, 1f))
     }
     var trackWidthPx by remember { mutableFloatStateOf(0f) }
     var isGestureActive by remember { mutableStateOf(false) }
     var localPlayheadMs by remember(sourceUri) {
-        mutableLongStateOf(playheadMs.coerceIn(0L, safeDuration))
+        mutableLongStateOf(playheadMs.coerceIn(safeDomStart, safeDomEnd))
     }
 
     LaunchedEffect(viewport.zoomScale) {
         latestOnZoomChanged(viewport.zoomScale)
     }
 
-    LaunchedEffect(playheadMs, safeDuration, isGestureActive) {
+    LaunchedEffect(playheadMs, safeDomStart, safeDomEnd, isGestureActive) {
         if (!isGestureActive) {
-            localPlayheadMs = playheadMs.coerceIn(0L, safeDuration)
+            localPlayheadMs = playheadMs.coerceIn(safeDomStart, safeDomEnd)
         }
     }
 
@@ -141,22 +145,26 @@ fun ClipTimeline(
     }
 
     val tileMinWidthPx = with(density) { 46.dp.toPx() }
-    val visibleRange = remember(localPlayheadMs, viewport.visibleSpanMs, safeDuration) {
+    val visibleRange = remember(localPlayheadMs, viewport.visibleSpanMs, safeDuration, safeDomStart, safeDomEnd) {
         ClipTimelineMath.centeredVisibleRangeMs(
             playheadMs = localPlayheadMs,
             visibleSpanMs = viewport.visibleSpanMs,
-            totalDurationMs = safeDuration
+            totalDurationMs = safeDuration,
+            domainStartMs = safeDomStart,
+            domainEndMs = safeDomEnd
         )
     }
 
-    LaunchedEffect(sourceUri, visibleRange, safeDuration, trackWidthPx) {
+    LaunchedEffect(sourceUri, visibleRange, safeDuration, safeDomStart, safeDomEnd, trackWidthPx) {
         if (sourceUri.isBlank() || trackWidthPx <= 1f) return@LaunchedEffect
         val slotCount = (trackWidthPx / tileMinWidthPx).toInt().coerceIn(6, 14)
         val (_, buckets) = ClipTimelineMath.computeVisibleThumbnailBuckets(
             visibleStartMs = visibleRange.first,
             visibleEndMs = visibleRange.second,
             totalDurationMs = safeDuration,
-            slotCount = slotCount
+            slotCount = slotCount,
+            domainStartMs = safeDomStart,
+            domainEndMs = safeDomEnd
         )
         for (bucketMs in buckets) {
             if (!thumbCache.containsKey(bucketMs)) {
@@ -174,8 +182,8 @@ fun ClipTimeline(
         thumbnailRepository.evictTimelineOutside(visibleRange.first, visibleRange.second)
         if (thumbCache.size > 36) {
             val span = viewport.visibleSpanMs.coerceAtLeast(1_000L)
-            val keepMin = (visibleRange.first - span).coerceAtLeast(0L)
-            val keepMax = visibleRange.second + span
+            val keepMin = (visibleRange.first - span).coerceAtLeast(safeDomStart)
+            val keepMax = (visibleRange.second + span).coerceAtMost(safeDomEnd)
             val keysToDrop = thumbCache.keys.filter { it < keepMin || it > keepMax }
             keysToDrop.forEach { thumbCache.remove(it) }
         }
@@ -208,7 +216,7 @@ fun ClipTimeline(
                 .semantics {
                     contentDescription = "Clip timeline with fixed center playhead. Drag track to scrub, pinch to zoom, drag lime edge bars to trim."
                 }
-                .pointerInput(sourceUri, safeDuration, sourceFps) {
+                .pointerInput(sourceUri, safeDuration, sourceFps, safeDomStart, safeDomEnd) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         val widthPx = size.width.toFloat().coerceAtLeast(1f)
@@ -237,8 +245,8 @@ fun ClipTimeline(
                         var lastX = down.position.x
                         var lastTimeMs = down.uptimeMillis
                         var sustainedFastMs = 0L
-                        var trimStartEdgeMs = selectedSeg?.startMs ?: 0L
-                        var trimEndEdgeMs = selectedSeg?.endMs ?: safeDuration
+                        var trimStartEdgeMs = (selectedSeg?.startMs ?: safeDomStart).coerceIn(safeDomStart, safeDomEnd)
+                        var trimEndEdgeMs = (selectedSeg?.endMs ?: safeDomEnd).coerceIn(safeDomStart, safeDomEnd)
 
                         while (true) {
                             val event = awaitPointerEvent()
@@ -261,7 +269,9 @@ fun ClipTimeline(
                                         zoomFactor = zoomFactor,
                                         playheadMs = localPlayheadMs,
                                         totalDurationMs = safeDuration,
-                                        sourceFps = sourceFps
+                                        sourceFps = sourceFps,
+                                        domainStartMs = safeDomStart,
+                                        domainEndMs = safeDomEnd
                                     )
                                     pressed.forEach { it.consume() }
                                 }
@@ -314,7 +324,8 @@ fun ClipTimeline(
                                     val activeId = latestSelectedSegmentId
                                     val segNow = segsNow.find { it.id == activeId }
                                     if (activeId != null && segNow != null) {
-                                        val (minBound, _) = ClipTimelineMath.segmentAllowedBounds(segsNow, activeId, safeDuration)
+                                        val (minBoundRaw, _) = ClipTimelineMath.segmentAllowedBounds(segsNow, activeId, safeDuration)
+                                        val minBound = minBoundRaw.coerceAtLeast(safeDomStart)
                                         val maxStart = (segNow.endMs - ClipTimelineMath.MIN_SEGMENT_MS).coerceAtLeast(minBound)
                                         val deltaMs = ((stepDx.toDouble() / widthPx.toDouble()) * activeSpan.toDouble()).roundToLong()
                                         trimStartEdgeMs = (trimStartEdgeMs + deltaMs).coerceIn(minBound, maxStart)
@@ -329,7 +340,8 @@ fun ClipTimeline(
                                     val activeId = latestSelectedSegmentId
                                     val segNow = segsNow.find { it.id == activeId }
                                     if (activeId != null && segNow != null) {
-                                        val (_, maxBound) = ClipTimelineMath.segmentAllowedBounds(segsNow, activeId, safeDuration)
+                                        val (_, maxBoundRaw) = ClipTimelineMath.segmentAllowedBounds(segsNow, activeId, safeDuration)
+                                        val maxBound = maxBoundRaw.coerceAtMost(safeDomEnd)
                                         val minEnd = (segNow.startMs + ClipTimelineMath.MIN_SEGMENT_MS).coerceAtMost(maxBound)
                                         val deltaMs = ((stepDx.toDouble() / widthPx.toDouble()) * activeSpan.toDouble()).roundToLong()
                                         trimEndEdgeMs = (trimEndEdgeMs + deltaMs).coerceIn(minEnd, maxBound)
@@ -355,7 +367,7 @@ fun ClipTimeline(
                                         visibleSpanMs = activeSpan,
                                         density = densityVal
                                     )
-                                    val nextPlayhead = (localPlayheadMs + deltaMs).coerceIn(0L, safeDuration)
+                                    val nextPlayhead = (localPlayheadMs + deltaMs).coerceIn(safeDomStart, safeDomEnd)
                                     localPlayheadMs = nextPlayhead
                                     latestOnScrubProgress(nextPlayhead)
                                     change.consume()
@@ -372,7 +384,9 @@ fun ClipTimeline(
                                     playheadMs = localPlayheadMs,
                                     visibleSpanMs = viewport.visibleSpanMs,
                                     trackWidthPx = widthPx,
-                                    totalDurationMs = safeDuration
+                                    totalDurationMs = safeDuration,
+                                    domainStartMs = safeDomStart,
+                                    domainEndMs = safeDomEnd
                                 )
                                 val tappedSeg = ClipTimelineMath.findSegmentAt(latestSegments, tapMs)
                                 if (tappedSeg != null && tappedSeg.id != latestSelectedSegmentId) {
@@ -405,9 +419,9 @@ fun ClipTimeline(
             val spanMs = viewport.visibleSpanMs
             val centerPlayhead = localPlayheadMs
 
-            // Track bounds in screen coordinates (beyond 0ms..totalDurationMs stays Ground)
-            val trackStartX = ClipTimelineMath.centeredMsToScreenX(0L, centerPlayhead, spanMs, w)
-            val trackEndX = ClipTimelineMath.centeredMsToScreenX(safeDuration, centerPlayhead, spanMs, w)
+            // Track bounds in screen coordinates (beyond domainStartMs..domainEndMs stays Ground)
+            val trackStartX = ClipTimelineMath.centeredMsToScreenX(safeDomStart, centerPlayhead, spanMs, w)
+            val trackEndX = ClipTimelineMath.centeredMsToScreenX(safeDomEnd, centerPlayhead, spanMs, w)
             val visibleLeftX = trackStartX.coerceIn(0f, w)
             val visibleRightX = trackEndX.coerceIn(visibleLeftX, w)
 
@@ -419,22 +433,37 @@ fun ClipTimeline(
                     size = Size(visibleRightX - visibleLeftX, videoH)
                 )
             }
+            val visRange = ClipTimelineMath.centeredVisibleRangeMs(
+                playheadMs = centerPlayhead,
+                visibleSpanMs = spanMs,
+                totalDurationMs = safeDuration,
+                domainStartMs = safeDomStart,
+                domainEndMs = safeDomEnd
+            )
             clipRect(visibleLeftX, 0f, visibleRightX, videoH) {
-                val visRange = ClipTimelineMath.centeredVisibleRangeMs(centerPlayhead, spanMs, safeDuration)
                 val slotCount = (w / tileMinWidthPx).toInt().coerceIn(6, 14)
                 val (stepMs, buckets) = ClipTimelineMath.computeVisibleThumbnailBuckets(
                     visibleStartMs = visRange.first,
                     visibleEndMs = visRange.second,
                     totalDurationMs = safeDuration,
-                    slotCount = slotCount
+                    slotCount = slotCount,
+                    domainStartMs = safeDomStart,
+                    domainEndMs = safeDomEnd
                 )
-                for (bucketMs in buckets) {
-                    val slotStartMs = bucketMs.coerceAtLeast(0L)
-                    val slotEndMs = (slotStartMs + stepMs).coerceAtMost(safeDuration)
+                for (idx in buckets.indices) {
+                    val bucketMs = buckets[idx]
+                    val slotStartMs = bucketMs.coerceAtLeast(safeDomStart)
+                    val nextBucket = buckets.getOrNull(idx + 1)
+                    val slotEndMs = if (nextBucket != null) {
+                        minOf(slotStartMs + stepMs, nextBucket, safeDomEnd)
+                    } else {
+                        (slotStartMs + stepMs).coerceAtMost(safeDomEnd)
+                    }
+                    if (slotEndMs <= slotStartMs) continue
                     val leftPx = ClipTimelineMath.centeredMsToScreenX(slotStartMs, centerPlayhead, spanMs, w)
                     val rightPx = ClipTimelineMath.centeredMsToScreenX(slotEndMs, centerPlayhead, spanMs, w).coerceAtLeast(leftPx + 1f)
-                    if (rightPx < 0f || leftPx > w) continue
-                    val bmp = thumbCache[bucketMs] ?: findNearestCachedBitmap(thumbCache, bucketMs)
+                    if (rightPx < visibleLeftX || leftPx > visibleRightX) continue
+                    val bmp = thumbCache[bucketMs] ?: findNearestCachedBitmap(thumbCache, bucketMs, safeDomStart, safeDomEnd)
                     if (bmp != null) {
                         drawImage(
                             image = bmp.asImageBitmap(),
@@ -471,7 +500,6 @@ fun ClipTimeline(
             if (bins.isNotEmpty() && visibleRightX > visibleLeftX) {
                 val binCount = bins.size
                 val msPerBin = safeDuration.toDouble() / binCount.toDouble()
-                val visRange = ClipTimelineMath.centeredVisibleRangeMs(centerPlayhead, spanMs, safeDuration)
                 val firstBin = ((visRange.first.toDouble() / msPerBin).toInt() - 2).coerceIn(0, binCount - 1)
                 val lastBin = ((visRange.second.toDouble() / msPerBin).toInt() + 2).coerceIn(firstBin, binCount - 1)
                 val maxHalfH = (waveH * 0.42f).coerceAtLeast(2f)
@@ -512,9 +540,9 @@ fun ClipTimeline(
                 )
             }
 
-            // 3. Dim outside-segment regions
+            // 3. Dim outside-segment regions (strictly within domain; outside domain is not drawn)
             val sortedSegs = segments.sortedBy { it.startMs }
-            var cursorMs = 0L
+            var cursorMs = safeDomStart
             for (seg in sortedSegs) {
                 if (seg.startMs > cursorMs) {
                     val gapL = ClipTimelineMath.centeredMsToScreenX(cursorMs, centerPlayhead, spanMs, w).coerceIn(visibleLeftX, visibleRightX)
@@ -529,9 +557,9 @@ fun ClipTimeline(
                 }
                 cursorMs = maxOf(cursorMs, seg.endMs)
             }
-            if (cursorMs < safeDuration) {
+            if (cursorMs < safeDomEnd) {
                 val gapL = ClipTimelineMath.centeredMsToScreenX(cursorMs, centerPlayhead, spanMs, w).coerceIn(visibleLeftX, visibleRightX)
-                val gapR = ClipTimelineMath.centeredMsToScreenX(safeDuration, centerPlayhead, spanMs, w).coerceIn(visibleLeftX, visibleRightX)
+                val gapR = ClipTimelineMath.centeredMsToScreenX(safeDomEnd, centerPlayhead, spanMs, w).coerceIn(visibleLeftX, visibleRightX)
                 if (gapR > gapL) {
                     drawRect(
                         color = Ground.copy(alpha = 0.72f),
@@ -549,9 +577,9 @@ fun ClipTimeline(
             for (seg in sortedSegs) {
                 val sx = ClipTimelineMath.centeredMsToScreenX(seg.startMs, centerPlayhead, spanMs, w)
                 val ex = ClipTimelineMath.centeredMsToScreenX(seg.endMs, centerPlayhead, spanMs, w)
-                if (ex < 0f || sx > w) continue
-                val drawL = sx.coerceIn(0f, w)
-                val drawR = ex.coerceIn(drawL, w)
+                if (ex < visibleLeftX || sx > visibleRightX) continue
+                val drawL = sx.coerceIn(visibleLeftX, visibleRightX)
+                val drawR = ex.coerceIn(drawL, visibleRightX)
                 val segW = (drawR - drawL).coerceAtLeast(1f)
                 val isSelected = seg.id == selectedSegmentId
 
@@ -657,11 +685,17 @@ fun ClipTimeline(
     }
 }
 
-private fun findNearestCachedBitmap(cache: Map<Long, Bitmap>, targetMs: Long): Bitmap? {
+private fun findNearestCachedBitmap(
+    cache: Map<Long, Bitmap>,
+    targetMs: Long,
+    domainStartMs: Long,
+    domainEndMs: Long
+): Bitmap? {
     if (cache.isEmpty()) return null
     var bestKey = -1L
     var bestDist = Long.MAX_VALUE
     for (key in cache.keys) {
+        if (key < domainStartMs || key > domainEndMs) continue
         val d = abs(key - targetMs)
         if (d < bestDist) {
             bestDist = d

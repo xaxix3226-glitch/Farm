@@ -175,7 +175,8 @@ object SharpnessTestFrameSaver {
             (clip.hookTitle.enabled && clip.hookTitle.text.isNotBlank())
         if (hasOverlay) {
             val clipTimeMs = presentationTimeMs.coerceIn(0L, (clip.endMs - clip.startMs).coerceAtLeast(1L))
-            val template = BuiltInTemplates.getById(settings.captionSettings.templateId)
+            val templateId = clip.captionStyleOverrides?.templateId ?: settings.captionSettings.templateId
+            val template = BuiltInTemplates.getById(templateId)
             CaptionRenderer.drawCaptions(
                 context = context,
                 canvas = canvas,

@@ -46,6 +46,7 @@ data class FontItem(
 object FontRef {
     const val MONTSERRAT_BLACK = "montserrat_black"
     const val MONTSERRAT_EXTRABOLD = "montserrat_extrabold"
+    const val MONTSERRAT_SEMIBOLD_ITALIC = "montserrat_semibold_italic"
     const val POPPINS_SEMIBOLD = "poppins_semibold"
     const val POPPINS_EXTRABOLD = "poppins_extrabold"
     const val POPPINS_BOLD = "poppins_bold"
@@ -65,6 +66,7 @@ object FontRef {
     const val BEBAS_NEUE_REGULAR = "bebas_neue_regular"
     const val ANTON_REGULAR = "anton_regular"
     const val BRICOLAGE_GROTESQUE = "bricolage_grotesque"
+    const val FREDOKA_SEMIBOLD = "fredoka_semibold"
 }
 
 data class OptionalWeightSpec(
@@ -151,6 +153,7 @@ object FontRepository {
         FontItem("bricolage_grotesque", "Bricolage Grotesque", FontSource.BUNDLED, FontCategory.CLEAN, "bricolage_grotesque"),
         FontItem("montserrat_extrabold", "Montserrat ExtraBold", FontSource.BUNDLED, FontCategory.CLEAN, "montserrat_extrabold"),
         FontItem("montserrat_black", "Montserrat Black", FontSource.BUNDLED, FontCategory.CLEAN, "montserrat_black"),
+        FontItem("montserrat_semibold_italic", "Montserrat SemiBold Italic", FontSource.BUNDLED, FontCategory.CLEAN, "montserrat_semibold_italic"),
         FontItem("poppins_semibold", "Poppins SemiBold", FontSource.BUNDLED, FontCategory.CLEAN, "poppins_semibold"),
         FontItem("poppins_bold", "Poppins Bold", FontSource.BUNDLED, FontCategory.CLEAN, "poppins_bold"),
         FontItem("poppins_extrabold", "Poppins ExtraBold", FontSource.BUNDLED, FontCategory.CLEAN, "poppins_extrabold"),
@@ -178,6 +181,7 @@ object FontRepository {
         FontItem("archivo_black_regular", "Archivo Black", FontSource.BUNDLED, FontCategory.IMPACT, "archivo_black_regular"),
 
         // Playful
+        FontItem("fredoka_semibold", "Fredoka SemiBold", FontSource.BUNDLED, FontCategory.PLAYFUL, "fredoka_semibold"),
         FontItem("fredoka_bold", "Fredoka Bold", FontSource.BUNDLED, FontCategory.PLAYFUL, "fredoka_bold"),
         FontItem("baloo2_extrabold", "Baloo 2 ExtraBold", FontSource.BUNDLED, FontCategory.PLAYFUL, "baloo2_extrabold"),
         FontItem("lilita_one_regular", "Lilita One", FontSource.BUNDLED, FontCategory.PLAYFUL, "lilita_one_regular"),
@@ -338,7 +342,8 @@ object FontRepository {
     }
 
     /**
-     * Resolves a font with an explicit weight (400..900) and italic flag using Android P+ weight API.
+     * Resolves a font with an explicit weight (400..900) and italic flag using real font files in each family.
+     * Picks the nearest real font file weight (tie goes heavier) and never synthesizes fake bold.
      */
     fun resolveWithWeight(
         context: Context,
@@ -346,22 +351,164 @@ object FontRepository {
         requestedWeight: Int?,
         isItalic: Boolean = false
     ): Typeface {
-        val base = resolve(context, fontId)
-        val weight = requestedWeight?.coerceIn(100, 900)
-        if (weight == null && !isItalic) return base
-        val targetWeight = weight ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) base.weight else 700
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            Typeface.create(base, targetWeight, isItalic)
+        return resolveRealWeightFont(context, fontId, requestedWeight, isItalic).first
+    }
+
+    /**
+     * Resolves a font to `(Typeface, actualResolvedWeight)`.
+     * Never uses Paint fake bold; selects the nearest real TTF file in the family (tie goes heavier).
+     */
+    fun resolveRealWeightFont(
+        context: Context,
+        fontId: String?,
+        requestedWeight: Int?,
+        isItalic: Boolean = false
+    ): Pair<Typeface, Int> {
+        if (fontId.isNullOrBlank()) {
+            val base = Typeface.DEFAULT_BOLD
+            return base to 700
+        }
+        val baseWeight = getDefaultWeight(fontId)
+        val targetWeight = (requestedWeight ?: baseWeight).coerceIn(100, 900)
+        val avail = getAvailableWeights(context, fontId)
+        val chosenWeight = if (avail.isNotEmpty()) {
+            pickNearestWeight(avail, targetWeight)
         } else {
-            val style = when {
-                isItalic && targetWeight >= 700 -> Typeface.BOLD_ITALIC
-                targetWeight >= 700 -> Typeface.BOLD
-                isItalic -> Typeface.ITALIC
-                else -> Typeface.NORMAL
+            baseWeight
+        }
+
+        val family = familyKeyForFontId(fontId)
+        val cacheKey = "rw:$fontId:$family:$chosenWeight:$isItalic"
+        typefaceCache[cacheKey]?.let { return it to chosenWeight }
+
+        // Check PlayfairDisplay real italic TTF when italic & heavy
+        if (family == "playfair_display" && isItalic && chosenWeight >= 700) {
+            try {
+                val tf = ResourcesCompat.getFont(context, R.font.playfair_display_bold_italic)
+                if (tf != null) {
+                    typefaceCache[cacheKey] = tf
+                    return tf to chosenWeight
+                }
+            } catch (_: Throwable) {
             }
-            Typeface.create(base, style)
+        }
+
+        val familyMap = FAMILY_WEIGHT_RESOURCES[family]
+        if (familyMap != null) {
+            val resId = familyMap[chosenWeight] ?: familyMap[pickNearestWeight(familyMap.keys.toList(), chosenWeight)]
+            if (resId != null && resId != 0) {
+                try {
+                    val tf = ResourcesCompat.getFont(context, resId)
+                    if (tf != null) {
+                        typefaceCache[cacheKey] = tf
+                        return tf to chosenWeight
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed loading real weight $chosenWeight for $fontId: ${e.message}")
+                }
+            }
+        }
+
+        val resolved = resolve(context, fontId)
+        return resolved to chosenWeight
+    }
+
+    fun getAvailableWeights(context: Context, fontId: String?): List<Int> {
+        if (fontId.isNullOrBlank()) return listOf(700)
+        val family = familyKeyForFontId(fontId)
+        val familyMap = FAMILY_WEIGHT_RESOURCES[family]
+        if (familyMap != null) {
+            return familyMap.keys.sorted()
+        }
+        return listOf(getDefaultWeight(fontId))
+    }
+
+    fun getDefaultWeight(fontId: String?): Int {
+        if (fontId.isNullOrBlank()) return 700
+        return inferDeclaredWeight(fontId).first
+    }
+
+    fun pickNearestWeight(availableWeights: List<Int>, requestedWeight: Int): Int {
+        if (availableWeights.isEmpty()) return requestedWeight.coerceIn(100, 900)
+        var best = availableWeights.first()
+        var bestDiff = kotlin.math.abs(best - requestedWeight)
+        for (w in availableWeights) {
+            val d = kotlin.math.abs(w - requestedWeight)
+            if (d < bestDiff || (d == bestDiff && w > best)) {
+                best = w
+                bestDiff = d
+            }
+        }
+        return best
+    }
+
+    fun nextHeavierWeight(context: Context, fontId: String?, currentOrTemplateWeight: Int): Int? {
+        val avail = getAvailableWeights(context, fontId)
+        val currentReal = pickNearestWeight(avail, currentOrTemplateWeight)
+        return avail.firstOrNull { it > currentReal && it <= 900 }
+    }
+
+    fun hasHeavierWeight(context: Context, fontId: String?, currentOrTemplateWeight: Int): Boolean {
+        return nextHeavierWeight(context, fontId, currentOrTemplateWeight) != null
+    }
+
+    fun familyKeyForFontId(fontId: String): String {
+        val clean = fontId.lowercase(Locale.US).replace('-', '_')
+        return when {
+            clean.startsWith("montserrat") -> "montserrat"
+            clean.startsWith("poppins") -> "poppins"
+            clean.startsWith("inter") -> "inter"
+            clean.startsWith("dm_sans") -> "dm_sans"
+            clean.startsWith("oswald") -> "oswald"
+            clean.startsWith("barlow_condensed") -> "barlow_condensed"
+            clean.startsWith("league_spartan") -> "league_spartan"
+            clean.startsWith("fredoka") -> "fredoka"
+            clean.startsWith("baloo") -> "baloo_2"
+            clean.startsWith("open_sans") -> "open_sans"
+            clean.startsWith("roboto") -> "roboto"
+            clean.startsWith("figtree") -> "figtree"
+            clean.startsWith("raleway") -> "raleway"
+            clean.startsWith("playfair_display") -> "playfair_display"
+            clean.startsWith("nunito") -> "nunito"
+            clean.startsWith("jetbrains_mono") -> "jetbrains_mono"
+            clean.startsWith("bebas_neue") -> "bebas_neue"
+            clean.startsWith("anton") -> "anton"
+            clean.startsWith("archivo_black") -> "archivo_black"
+            clean.startsWith("lilita_one") -> "lilita_one"
+            clean.startsWith("luckiest_guy") -> "luckiest_guy"
+            clean.startsWith("bangers") -> "bangers"
+            clean.startsWith("bricolage_grotesque") -> "bricolage_grotesque"
+            clean.startsWith("permanent_marker") -> "permanent_marker"
+            else -> clean
         }
     }
+
+    private val FAMILY_WEIGHT_RESOURCES: Map<String, Map<Int, Int>> = mapOf(
+        "montserrat" to mapOf(400 to R.font.montserrat, 800 to R.font.montserrat_extrabold),
+        "poppins" to mapOf(400 to R.font.poppins, 700 to R.font.poppins_bold),
+        "inter" to mapOf(400 to R.font.inter, 500 to R.font.inter_medium, 700 to R.font.inter_bold),
+        "dm_sans" to mapOf(400 to R.font.dm_sans, 700 to R.font.dm_sans_bold),
+        "oswald" to mapOf(400 to R.font.oswald, 700 to R.font.oswald_bold),
+        "barlow_condensed" to mapOf(400 to R.font.barlow_condensed, 700 to R.font.barlow_condensed_bold),
+        "league_spartan" to mapOf(400 to R.font.league_spartan, 700 to R.font.league_spartan_bold),
+        "fredoka" to mapOf(400 to R.font.fredoka, 700 to R.font.fredoka_bold),
+        "baloo_2" to mapOf(400 to R.font.baloo_2, 800 to R.font.baloo2_extrabold),
+        "open_sans" to mapOf(400 to R.font.open_sans, 700 to R.font.open_sans_bold),
+        "roboto" to mapOf(400 to R.font.roboto, 700 to R.font.roboto_bold),
+        "figtree" to mapOf(400 to R.font.figtree, 800 to R.font.figtree_extrabold),
+        "raleway" to mapOf(400 to R.font.raleway, 800 to R.font.raleway_extrabold),
+        "playfair_display" to mapOf(400 to R.font.playfair_display, 700 to R.font.playfair_display_bold),
+        "nunito" to mapOf(400 to R.font.nunito, 800 to R.font.nunito_extrabold),
+        "jetbrains_mono" to mapOf(400 to R.font.jetbrains_mono),
+        "bebas_neue" to mapOf(400 to R.font.bebas_neue_regular),
+        "anton" to mapOf(400 to R.font.anton_regular),
+        "archivo_black" to mapOf(900 to R.font.archivo_black_regular),
+        "lilita_one" to mapOf(400 to R.font.lilita_one_regular),
+        "luckiest_guy" to mapOf(400 to R.font.luckiest_guy_regular),
+        "bangers" to mapOf(400 to R.font.bangers_regular),
+        "bricolage_grotesque" to mapOf(400 to R.font.bricolage_grotesque),
+        "permanent_marker" to mapOf(400 to R.font.permanent_marker_regular)
+    )
 
     private fun loadTypefaceUncached(context: Context, fontId: String): Typeface? {
         // 1. Check imported fonts
@@ -389,7 +536,7 @@ object FontRepository {
         if (resId != 0) {
             try {
                 val tf = ResourcesCompat.getFont(context, resId)
-                if (tf != null) return applyDeclaredFontWeight(tf, targetResName)
+                if (tf != null) return tf
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to load font resource $resId for $fontId: ${e.message}")
                 AppErrorReporter.report("FontRepository.loadBundledFont", e, "Failed to load font $fontId: ${e.localizedMessage}", AppErrorSeverity.ERROR, showBanner = true)
@@ -399,55 +546,55 @@ object FontRepository {
         return null
     }
 
-    private fun applyDeclaredFontWeight(typeface: Typeface, resName: String): Typeface {
-        val (declaredWeight, _, isItalic) = inferDeclaredWeight(resName)
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            Typeface.create(typeface, declaredWeight, isItalic)
-        } else {
-            val style = when {
-                isItalic && declaredWeight >= 700 -> Typeface.BOLD_ITALIC
-                declaredWeight >= 700 -> Typeface.BOLD
-                isItalic -> Typeface.ITALIC
-                else -> Typeface.NORMAL
-            }
-            if (style == typeface.style) typeface else Typeface.create(typeface, style)
-        }
-    }
-
     private fun getFontResourceId(context: Context, resName: String): Int {
         val cleanName = resName.lowercase(Locale.US).replace('-', '_')
 
-        // Direct compile-time mapping for known bundled fonts & synthesized weight variants
+        // Direct compile-time mapping for known bundled fonts & real weight files
         when (cleanName) {
-            "montserrat_extrabold", "montserrat_black", "montserrat" -> return R.font.montserrat_extrabold
-            "poppins_bold", "poppins_semibold", "poppins_extrabold", "poppins" -> return R.font.poppins_bold
-            "inter_bold", "inter_semibold", "inter_extrabold", "inter" -> return R.font.inter_bold
+            "montserrat_extrabold", "montserrat_black" -> return R.font.montserrat_extrabold
+            "montserrat_semibold_italic", "montserrat" -> return R.font.montserrat
+            "poppins_bold", "poppins_semibold", "poppins_extrabold" -> return R.font.poppins_bold
+            "poppins" -> return R.font.poppins
+            "inter_bold", "inter_semibold", "inter_extrabold" -> return R.font.inter_bold
             "inter_medium" -> return R.font.inter_medium
-            "dm_sans_bold", "dm_sans_medium", "dm_sans" -> return R.font.dm_sans_bold
+            "inter" -> return R.font.inter
+            "dm_sans_bold" -> return R.font.dm_sans_bold
+            "dm_sans_medium", "dm_sans" -> return R.font.dm_sans
             "jetbrains_mono", "jetbrains_mono_bold" -> return R.font.jetbrains_mono
             "bebas_neue_regular", "bebas_neue" -> return R.font.bebas_neue_regular
             "anton_regular", "anton" -> return R.font.anton_regular
-            "oswald_bold", "oswald" -> return R.font.oswald_bold
-            "barlow_condensed_bold", "barlow_condensed" -> return R.font.barlow_condensed_bold
-            "league_spartan_bold", "league_spartan" -> return R.font.league_spartan_bold
+            "oswald_bold" -> return R.font.oswald_bold
+            "oswald" -> return R.font.oswald
+            "barlow_condensed_bold" -> return R.font.barlow_condensed_bold
+            "barlow_condensed" -> return R.font.barlow_condensed
+            "league_spartan_bold" -> return R.font.league_spartan_bold
+            "league_spartan" -> return R.font.league_spartan
             "archivo_black_regular", "archivo_black" -> return R.font.archivo_black_regular
-            "fredoka_bold", "fredoka" -> return R.font.fredoka_bold
-            "baloo2_extrabold", "baloo_2" -> return R.font.baloo2_extrabold
+            "fredoka_semibold", "fredoka" -> return R.font.fredoka
+            "fredoka_bold" -> return R.font.fredoka_bold
+            "baloo2_extrabold" -> return R.font.baloo2_extrabold
+            "baloo_2" -> return R.font.baloo_2
             "lilita_one_regular", "lilita_one" -> return R.font.lilita_one_regular
             "luckiest_guy_regular", "luckiest_guy" -> return R.font.luckiest_guy_regular
             "bangers_regular", "bangers" -> return R.font.bangers_regular
-            "open_sans_bold", "open_sans" -> return R.font.open_sans_bold
-            "roboto_bold", "roboto" -> return R.font.roboto_bold
-            "figtree_extrabold", "figtree" -> return R.font.figtree_extrabold
-            "raleway_extrabold", "raleway" -> return R.font.raleway_extrabold
-            "playfair_display_bold", "playfair_display" -> return R.font.playfair_display_bold
+            "open_sans_bold" -> return R.font.open_sans_bold
+            "open_sans" -> return R.font.open_sans
+            "roboto_bold" -> return R.font.roboto_bold
+            "roboto" -> return R.font.roboto
+            "figtree_extrabold" -> return R.font.figtree_extrabold
+            "figtree" -> return R.font.figtree
+            "raleway_extrabold" -> return R.font.raleway_extrabold
+            "raleway" -> return R.font.raleway
+            "playfair_display_bold" -> return R.font.playfair_display_bold
+            "playfair_display" -> return R.font.playfair_display
             "playfair_display_bold_italic" -> return R.font.playfair_display_bold_italic
             "bricolage_grotesque", "bricolage_grotesque_bold" -> return R.font.bricolage_grotesque
-            "nunito_extrabold", "nunito" -> return R.font.nunito_extrabold
+            "nunito_extrabold" -> return R.font.nunito_extrabold
+            "nunito" -> return R.font.nunito
             "permanent_marker_regular", "permanent_marker" -> return R.font.permanent_marker_regular
         }
 
-        // Dynamic resource identifier fallback (also discovers montserrat_black, poppins_semibold, etc. if added to res/font)
+        // Dynamic resource identifier fallback
         try {
             val id = context.resources.getIdentifier(cleanName, "font", context.packageName)
             if (id != 0) return id

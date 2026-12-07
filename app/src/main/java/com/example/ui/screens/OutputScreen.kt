@@ -207,8 +207,9 @@ fun OutputScreen(
     val activeClip = currentJob.clips.find { it.id == currentJob.activeClipId } ?: currentJob.clips.firstOrNull()
     val activeLayout = activeClip?.layoutOverride ?: settings.layout
     val activeOverrides = activeClip?.captionStyleOverrides ?: currentJob.captionStyleOverrides ?: settings.captionStyleOverrides
-    val captionTemplate = remember(settings.captionSettings.templateId) {
-        BuiltInTemplates.getById(settings.captionSettings.templateId)
+    val resolvedTemplateId = activeOverrides.templateId ?: settings.captionSettings.templateId
+    val captionTemplate = remember(resolvedTemplateId) {
+        BuiltInTemplates.getById(resolvedTemplateId)
     }
     val previewTimeMs = if (activeClip != null) (currentPositionMs - activeClip.startMs).coerceAtLeast(0L) else 0L
 

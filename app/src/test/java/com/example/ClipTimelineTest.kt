@@ -354,4 +354,118 @@ class ClipTimelineTest {
         assertEquals(2, viewModel.clipSegments.value.size)
         composeTestRule.onNodeWithTag("wizard_continue_button").assertIsEnabled()
     }
+
+    @Test
+    fun pinchZoomAndFollowPlayhead_withSubRangeDomain_staysInsideDomain() {
+        val totalMs = 3_600_000L
+        val domStart = 600_000L
+        val domEnd = 645_000L
+        var vp = TimelineViewport(domStart, domEnd, 1f)
+        val playhead = 622_500L
+
+        // Zoom in repeatedly toward frame detail inside [domStart, domEnd]
+        repeat(15) {
+            vp = ClipTimelineMath.applyPinchZoom(
+                viewport = vp,
+                zoomFactor = 1.6f,
+                playheadMs = playhead,
+                totalDurationMs = totalMs,
+                sourceFps = 30f,
+                domainStartMs = domStart,
+                domainEndMs = domEnd
+            )
+        }
+        assertTrue("Expected zoomed-in span <= 2500ms, got ${vp.visibleSpanMs}", vp.visibleSpanMs <= 2_500L)
+        assertTrue(vp.visibleStartMs >= domStart)
+        assertTrue(vp.visibleEndMs <= domEnd)
+        assertTrue(playhead in vp.visibleStartMs..vp.visibleEndMs)
+
+        // followPlayhead clamps inside domain even if playhead approaches domain edges
+        val followedEnd = ClipTimelineMath.followPlayhead(
+            viewport = vp,
+            playheadMs = domEnd,
+            totalDurationMs = totalMs,
+            domainStartMs = domStart,
+            domainEndMs = domEnd
+        )
+        assertTrue(followedEnd.visibleStartMs >= domStart)
+        assertTrue(followedEnd.visibleEndMs <= domEnd)
+
+        // Pinching out returns to 1x across [domStart, domEnd]
+        repeat(20) {
+            vp = ClipTimelineMath.applyPinchZoom(
+                viewport = vp,
+                zoomFactor = 0.5f,
+                playheadMs = playhead,
+                totalDurationMs = totalMs,
+                sourceFps = 30f,
+                domainStartMs = domStart,
+                domainEndMs = domEnd
+            )
+        }
+        assertEquals(1f, vp.zoomScale, 0.001f)
+        assertEquals(domStart, vp.visibleStartMs)
+        assertEquals(domEnd, vp.visibleEndMs)
+    }
+
+    @Test
+    fun mainViewModel_clipTimelineDomain_updatesOnFinalDelete_restoresOnUndo_andResetsOnNewJob() {
+        val viewModel = MainViewModel(app)
+        viewModel.selectVideoForPreview(
+            DeviceVideo(
+                id = 92L,
+                uri = "file:///nonexistent_domain_video.mp4",
+                title = "Domain Test",
+                durationMs = 120_000L,
+                width = 1920,
+                height = 1080,
+                frameRate = 30f
+            )
+        )
+        viewModel.openSelectedVideoInEditor()
+
+        assertEquals(null, viewModel.clipTimelineDomain.value)
+
+        // Split twice -> 3 segments: [0..20s], [20s..50s], [50s..120s]
+        viewModel.splitClipAtPlayhead(20_000L)
+        viewModel.splitClipAtPlayhead(50_000L)
+        assertEquals(3, viewModel.clipSegments.value.size)
+        assertEquals(null, viewModel.clipTimelineDomain.value)
+
+        // Delete first segment -> 2 segments remain -> domain unchanged (still null)
+        viewModel.selectClipSegment("seg_0")
+        viewModel.deleteSelectedClipSegment()
+        assertEquals(2, viewModel.clipSegments.value.size)
+        assertEquals(null, viewModel.clipTimelineDomain.value)
+
+        // Delete third segment -> 1 segment remains ([20s..50s]) -> domain narrows to (20_000L to 50_000L)
+        viewModel.selectClipSegment("seg_2")
+        viewModel.deleteSelectedClipSegment()
+        assertEquals(1, viewModel.clipSegments.value.size)
+        assertEquals(20_000L to 50_000L, viewModel.clipTimelineDomain.value)
+
+        // Undo restores 2 segments and restores previous domain (null)
+        viewModel.undoClipTimelineEdit()
+        assertEquals(2, viewModel.clipSegments.value.size)
+        assertEquals(null, viewModel.clipTimelineDomain.value)
+
+        // Delete again -> domain narrows again, then opening a different video resets domain to null
+        viewModel.selectClipSegment("seg_2")
+        viewModel.deleteSelectedClipSegment()
+        assertEquals(20_000L to 50_000L, viewModel.clipTimelineDomain.value)
+
+        viewModel.selectVideoForPreview(
+            DeviceVideo(
+                id = 93L,
+                uri = "file:///nonexistent_domain_video_2.mp4",
+                title = "Other Video",
+                durationMs = 60_000L,
+                width = 1920,
+                height = 1080,
+                frameRate = 30f
+            )
+        )
+        viewModel.openSelectedVideoInEditor()
+        assertEquals(null, viewModel.clipTimelineDomain.value)
+    }
 }

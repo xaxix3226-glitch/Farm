@@ -69,6 +69,7 @@ fun EditWordsSheet(
     onDeleteWord: (index: Int) -> Unit,
     onMergeWords: (index1: Int, index2: Int) -> Unit,
     onReplaceAllWordOccurrences: (targetWord: String, replacementText: String) -> Unit = { _, _ -> },
+    onReplaceSentence: ((String) -> Unit)? = null,
     onReTranscribe: () -> Unit,
     onDismiss: () -> Unit,
     sheetState: SheetState
@@ -76,6 +77,8 @@ fun EditWordsSheet(
     var editingWordIndex by remember { mutableStateOf<Int?>(null) }
     var editText by remember { mutableStateOf("") }
     var showConfirmReTranscribe by remember { mutableStateOf(false) }
+    var showEditSentenceDialog by remember { mutableStateOf(false) }
+    var sentenceDraft by remember { mutableStateOf("") }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -111,6 +114,17 @@ fun EditWordsSheet(
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (onReplaceSentence != null && words.isNotEmpty()) {
+                        TextButton(
+                            onClick = {
+                                sentenceDraft = words.filter { !it.outsideClip }.joinToString(" ") { it.text.trim() }
+                                showEditSentenceDialog = true
+                            },
+                            modifier = Modifier.testTag("edit_sentence_button")
+                        ) {
+                            Text("Edit all", fontSize = 11.sp, color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
                     TextButton(
                         onClick = { showConfirmReTranscribe = true },
                         modifier = Modifier.testTag("retranscribe_button")
@@ -192,25 +206,31 @@ fun EditWordsSheet(
                 )
             },
             confirmButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    val original = words[index]
-                    TextButton(
-                        onClick = {
-                            onReplaceAllWordOccurrences(original.text, editText.trim())
-                            onUpdateWord(index, original.copy(text = editText.trim()))
-                            editingWordIndex = null
-                        }
-                    ) {
-                        Text("Fix everywhere", color = AccentYellow, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                val original = words.getOrNull(index)
+                if (original == null) {
+                    TextButton(onClick = { editingWordIndex = null }) {
+                        Text("Close", color = TextSecondary)
                     }
-                    Button(
-                        onClick = {
-                            onUpdateWord(index, original.copy(text = editText.trim()))
-                            editingWordIndex = null
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = AccentYellow, contentColor = Color(0xFF121212))
-                    ) {
-                        Text("Save")
+                } else {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        TextButton(
+                            onClick = {
+                                onReplaceAllWordOccurrences(original.text, editText.trim())
+                                onUpdateWord(index, original.copy(text = editText.trim()))
+                                editingWordIndex = null
+                            }
+                        ) {
+                            Text("Fix everywhere", color = AccentYellow, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+                        Button(
+                            onClick = {
+                                onUpdateWord(index, original.copy(text = editText.trim()))
+                                editingWordIndex = null
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentYellow, contentColor = Color(0xFF121212))
+                        ) {
+                            Text("Save")
+                        }
                     }
                 }
             },
@@ -253,6 +273,44 @@ fun EditWordsSheet(
             },
             dismissButton = {
                 TextButton(onClick = { showConfirmReTranscribe = false }) {
+                    Text("Cancel", color = TextSecondary)
+                }
+            },
+            containerColor = SurfaceDark
+        )
+    }
+
+    if (showEditSentenceDialog && onReplaceSentence != null) {
+        AlertDialog(
+            onDismissRequest = { showEditSentenceDialog = false },
+            title = { Text("Edit caption text", color = TextPrimary) },
+            text = {
+                OutlinedTextField(
+                    value = sentenceDraft,
+                    onValueChange = { sentenceDraft = it },
+                    maxLines = 4,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary,
+                        focusedBorderColor = AccentYellow,
+                        unfocusedBorderColor = DividerColor
+                    )
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onReplaceSentence(sentenceDraft)
+                        showEditSentenceDialog = false
+                    },
+                    enabled = sentenceDraft.isNotBlank(),
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentYellow, contentColor = Color(0xFF121212))
+                ) {
+                    Text("Save")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showEditSentenceDialog = false }) {
                     Text("Cancel", color = TextSecondary)
                 }
             },

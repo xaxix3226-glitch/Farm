@@ -3,6 +3,7 @@ package com.example.domain.transcription
 import android.content.Context
 import android.util.Base64
 import com.example.BuildConfig
+import com.example.domain.GeminiModels
 import com.example.domain.TranscriptionDiagnostics
 import com.example.domain.caption.ApiKeyTestResult
 import com.example.domain.model.Word
@@ -32,11 +33,9 @@ class InvalidTranscriptionKeyException(message: String) : IllegalStateException(
 
 private const val SAMPLE_RATE = 16000
 private const val CLOUD_CHUNK_DURATION_MS = 30_000L // ~30s chunks for streaming progress & low memory (~960 KB WAV per chunk)
-private const val GEMINI_MODEL_ID = "gemini-2.5-flash"
-private const val GEMINI_GENERATE_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/$GEMINI_MODEL_ID:generateContent"
 
 /**
- * Online speech-to-text provider backed by Gemini REST API (`gemini-2.5-flash`) via OkHttp,
+ * Online speech-to-text provider backed by Gemini REST API (`gemini-3.5-flash`) via OkHttp,
  * authenticated with `BuildConfig.GEMINI_API_KEY`.
  * Extracts 16 kHz mono float audio, skips silent sections via VAD, and transcribes in ~30-second
  * chunks so progress, partial captions, and language detection update smoothly.
@@ -49,8 +48,10 @@ class CloudTranscriptionProvider(
             .ifBlank { BuildConfig.GEMINI_API_KEY }
     },
     private val httpClient: OkHttpClient = defaultHttpClient(),
-    private val endpointBaseUrl: String = GEMINI_GENERATE_ENDPOINT
+    private val endpointBaseUrl: String = GeminiModels.defaultEndpointUrl
 ) : TranscriptionProvider {
+
+    fun isDefaultRemoteEndpoint(): Boolean = endpointBaseUrl == GeminiModels.defaultEndpointUrl
 
     var lastDiagnostics: TranscriptionDiagnostics? = null
         private set
@@ -181,7 +182,7 @@ class CloudTranscriptionProvider(
             )
             lastDiagnostics = TranscriptionDiagnostics(
                 speedRatio = 1f,
-                modelUsed = "Gemini 2.5 Flash ($netLabel)",
+                modelUsed = "Gemini 3.5 Flash ($netLabel)",
                 peakMemoryMb = 0L,
                 wordCount = 0
             )
@@ -360,7 +361,7 @@ class CloudTranscriptionProvider(
 
         lastDiagnostics = TranscriptionDiagnostics(
             speedRatio = (audioSec / elapsedSec).toFloat(),
-            modelUsed = "Gemini 2.5 Flash ($netLabel)",
+            modelUsed = "Gemini 3.5 Flash ($netLabel)",
             peakMemoryMb = memMb,
             wordCount = finalWords.size,
             detectedLanguageCode = detectedLang,
@@ -426,7 +427,7 @@ class CloudTranscriptionProvider(
     }
 
     /**
-     * Transcribes short microphone audio online using Gemini REST API (`gemini-2.5-flash`).
+     * Transcribes short microphone audio online using Gemini REST API (`gemini-3.5-flash`).
      */
     suspend fun transcribeMicDictation(
         pcm16kMono: FloatArray,
@@ -489,75 +490,103 @@ class CloudTranscriptionProvider(
     }
 
     private suspend fun executeGeminiRequest(apiKey: String, payloadJson: JSONObject): String {
-        coroutineContext.ensureActive()
-        if (!networkMonitor.isOnline()) {
-            throw IllegalStateException("No internet connection")
+        val targets: List<Pair<String?, String>> = if (isDefaultRemoteEndpoint()) {
+            GeminiModels.orderedModels().map { modelId -> modelId to GeminiModels.endpointFor(modelId) }
+        } else {
+            listOf(null to endpointBaseUrl)
         }
         val body = payloadJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
-        val request = Request.Builder()
-            .url(endpointBaseUrl)
-            .addHeader("x-goog-api-key", apiKey)
-            .post(body)
-            .build()
 
-        val call = httpClient.newCall(request)
-        return try {
-            call.execute().use { response ->
-                val rawBody = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    val friendly = ApiKeyErrorFormatter.formatGeminiHttpError(
-                        code = response.code,
-                        httpMessage = response.message,
-                        rawBody = rawBody,
-                        retryAfterHeader = response.header("Retry-After"),
-                        sensitiveKeys = arrayOf(apiKey)
-                    )
-                    val ex = if (response.code == 400 || response.code == 401 || response.code == 403) {
-                        InvalidTranscriptionKeyException(friendly)
-                    } else {
-                        IllegalStateException(friendly)
-                    }
-                    AppErrorReporter.report("CloudTranscription", ex, friendly, showBanner = true)
-                    throw ex
-                }
-                extractCandidateText(rawBody)
-            }
-        } catch (ce: CancellationException) {
-            call.cancel()
-            throw ce
-        } catch (ste: SocketTimeoutException) {
-            val msg = ApiKeyErrorFormatter.redactApiKeys(
-                ste.localizedMessage?.takeIf { it.isNotBlank() }
-                    ?: "Online transcription timed out. Check your connection and retry.",
-                apiKey
-            )
-            val wrapped = IllegalStateException(msg, ste)
-            AppErrorReporter.report("CloudTranscription", wrapped, msg, showBanner = true)
-            throw wrapped
-        } catch (ioe: IOException) {
+        for ((index, target) in targets.withIndex()) {
+            coroutineContext.ensureActive()
             if (!networkMonitor.isOnline()) {
-                val offlineEx = IllegalStateException("No internet connection", ioe)
-                AppErrorReporter.report("CloudTranscription", offlineEx, "No internet connection", showBanner = true)
-                throw offlineEx
+                throw IllegalStateException("No internet connection")
             }
-            val detail = ApiKeyErrorFormatter.redactApiKeys(
-                ioe.localizedMessage?.takeIf { it.isNotBlank() } ?: "connection failed",
-                apiKey
-            )
-            val msg = "Network error during online transcription: $detail"
-            val wrapped = IllegalStateException(msg, ioe)
-            AppErrorReporter.report("CloudTranscription", wrapped, msg, showBanner = true)
-            throw wrapped
-        } catch (ise: IllegalStateException) {
-            throw ise
-        } catch (e: Exception) {
-            val msg = ApiKeyErrorFormatter.redactApiKeys(
-                e.localizedMessage?.takeIf { it.isNotBlank() } ?: "Online transcription failed.",
-                apiKey
-            )
-            AppErrorReporter.report("CloudTranscription", e, msg, showBanner = true)
-            throw IllegalStateException(msg, e)
+            val (modelId, targetUrl) = target
+            val request = Request.Builder()
+                .url(targetUrl)
+                .addHeader("x-goog-api-key", apiKey)
+                .post(body)
+                .build()
+
+            val call = httpClient.newCall(request)
+            var shouldFallbackToNext = false
+            val resultText: String? = try {
+                call.execute().use { response ->
+                    val rawBody = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        val friendly = ApiKeyErrorFormatter.formatGeminiHttpError(
+                            code = response.code,
+                            httpMessage = response.message,
+                            rawBody = rawBody,
+                            retryAfterHeader = response.header("Retry-After"),
+                            sensitiveKeys = arrayOf(apiKey)
+                        )
+                        val ex = if (response.code == 400 || response.code == 401 || response.code == 403) {
+                            InvalidTranscriptionKeyException(friendly)
+                        } else {
+                            IllegalStateException(friendly)
+                        }
+                        if (isDefaultRemoteEndpoint() && index < targets.lastIndex && GeminiModels.shouldFallback(response.code)) {
+                            shouldFallbackToNext = true
+                            null
+                        } else {
+                            AppErrorReporter.report("CloudTranscription", ex, friendly, showBanner = true)
+                            throw ex
+                        }
+                    } else {
+                        val text = extractCandidateText(rawBody)
+                        if (modelId != null) {
+                            GeminiModels.recordSuccess(modelId)
+                        }
+                        text
+                    }
+                }
+            } catch (ce: CancellationException) {
+                call.cancel()
+                throw ce
+            } catch (ste: SocketTimeoutException) {
+                val msg = ApiKeyErrorFormatter.redactApiKeys(
+                    ste.localizedMessage?.takeIf { it.isNotBlank() }
+                        ?: "Online transcription timed out. Check your connection and retry.",
+                    apiKey
+                )
+                val wrapped = IllegalStateException(msg, ste)
+                AppErrorReporter.report("CloudTranscription", wrapped, msg, showBanner = true)
+                throw wrapped
+            } catch (ioe: IOException) {
+                if (!networkMonitor.isOnline()) {
+                    val offlineEx = IllegalStateException("No internet connection", ioe)
+                    AppErrorReporter.report("CloudTranscription", offlineEx, "No internet connection", showBanner = true)
+                    throw offlineEx
+                }
+                val detail = ApiKeyErrorFormatter.redactApiKeys(
+                    ioe.localizedMessage?.takeIf { it.isNotBlank() } ?: "connection failed",
+                    apiKey
+                )
+                val msg = "Network error during online transcription: $detail"
+                val wrapped = IllegalStateException(msg, ioe)
+                AppErrorReporter.report("CloudTranscription", wrapped, msg, showBanner = true)
+                throw wrapped
+            } catch (ise: IllegalStateException) {
+                throw ise
+            } catch (e: Exception) {
+                val msg = ApiKeyErrorFormatter.redactApiKeys(
+                    e.localizedMessage?.takeIf { it.isNotBlank() } ?: "Online transcription failed.",
+                    apiKey
+                )
+                AppErrorReporter.report("CloudTranscription", e, msg, showBanner = true)
+                throw IllegalStateException(msg, e)
+            }
+
+            if (resultText != null) {
+                return resultText
+            }
+            if (!shouldFallbackToNext) {
+                break
+            }
         }
+        throw IllegalStateException("Online transcription failed.")
     }
 
     internal fun extractCandidateText(rawResponseJson: String): String {

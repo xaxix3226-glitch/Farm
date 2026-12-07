@@ -15,7 +15,10 @@ data class CaptionGroup(
     val startMs: Long,
     val endMs: Long,
     val lines: List<CaptionLine> = emptyList(),
-    val syncMs: Long = 0L
+    val syncMs: Long = 0L,
+    val hasExitFade: Boolean = false,
+    val exitFadeStartMs: Long? = null,
+    val contentEndMs: Long = endMs
 ) {
     val text: String get() = words.joinToString(" ") { it.text }
 }
@@ -44,6 +47,10 @@ object CaptionGrouper {
         '-', '–', '—'
     )
 
+    private val EXTRA_QUESTION_EXCLAMATION_CHARS = setOf(
+        '?', '!', '¿', '¡', '؟'
+    )
+
     fun isWeakWord(text: String): Boolean {
         val clean = text.lowercase().replace(Regex("[^a-z]"), "")
         return clean in WEAK_WORDS
@@ -68,10 +75,14 @@ object CaptionGrouper {
 
     /**
      * Strips commas, periods, semicolons, colons, outer quotes, brackets, and dashes.
-     * Preserves question marks (?), exclamation points (!), decimals (e.g. 3.5),
-     * emojis, and apostrophes inside words (e.g. don't, it's).
+     * Preserves question marks (?), exclamation points (!) unless [stripQuestionAndExclamation] is true,
+     * decimals (e.g. 3.5), emojis, and apostrophes inside words (e.g. don't, it's).
      */
-    fun stripPunctuationToken(text: String, removePunctuation: Boolean = true): String {
+    fun stripPunctuationToken(
+        text: String,
+        removePunctuation: Boolean = true,
+        stripQuestionAndExclamation: Boolean = false
+    ): String {
         if (!removePunctuation || text.isEmpty()) return text
 
         val codePoints = mutableListOf<Int>()
@@ -86,7 +97,11 @@ object CaptionGrouper {
         for (i in codePoints.indices) {
             val cp = codePoints[i]
             val ch = if (cp <= 0xFFFF) cp.toChar() else '\u0000'
-            if (cp <= 0xFFFF && ch in STRIP_PUNCTUATION_CHARS) {
+            val isStripped = cp <= 0xFFFF && (
+                ch in STRIP_PUNCTUATION_CHARS ||
+                    (stripQuestionAndExclamation && ch in EXTRA_QUESTION_EXCLAMATION_CHARS)
+                )
+            if (isStripped) {
                 val prevCp = codePoints.getOrNull(i - 1)
                 val nextCp = codePoints.getOrNull(i + 1)
                 val isInternalApostrophe = (ch == '\'' || ch == '’') &&
@@ -115,11 +130,6 @@ object CaptionGrouper {
      * Pure, deterministic caption grouping engine used by preview AND export.
      * Applies [syncMs] once to every group's [startMs] and [endMs], and stores [syncMs]
      * on the group so [CaptionTimeline] shifts raw [Word] times strictly once.
-     *
-     * Rules:
-     * - Strips configured punctuation before grouping when [removePunctuation] is true.
-     * - Groups 2–4 words (~18 chars/line on 9:16), max 2 lines (or 1 word in [CaptionGroupMode.SINGLE_WORD]).
-     * - Strictly one group on screen at a time with >= [MIN_GROUP_GAP_MS] (40 ms) gap.
      */
     fun group(
         words: List<Word>,
@@ -133,19 +143,34 @@ object CaptionGrouper {
     ): List<CaptionGroup> {
         if (words.isEmpty()) return emptyList()
 
+        val effectiveGroupMode = groupModeOverride ?: template.groupMode
+        val stripAllExceptApostrophes = template.usesPdfTimingSpec && template.stripAllPunctuationExceptApostrophes
+        val effectiveRemovePunctuation = if (stripAllExceptApostrophes) removePunctuation else removePunctuation
+
         val prepared = ArrayList<PreparedGroupWord>(words.size)
         for (i in words.indices) {
             val rawWord = words[i]
-            val cleanedText = stripPunctuationToken(rawWord.text, removePunctuation)
+            val cleanedText = stripPunctuationToken(
+                text = rawWord.text,
+                removePunctuation = effectiveRemovePunctuation,
+                stripQuestionAndExclamation = stripAllExceptApostrophes
+            )
             if (cleanedText.isBlank()) continue
             val updatedWord = if (cleanedText == rawWord.text) rawWord else rawWord.copy(text = cleanedText)
             prepared.add(PreparedGroupWord(cleanedWord = updatedWord, rawText = rawWord.text, originalIndex = i))
         }
         if (prepared.isEmpty()) return emptyList()
 
-        val effectiveGroupMode = groupModeOverride ?: template.groupMode
         if (effectiveGroupMode == CaptionGroupMode.SINGLE_WORD) {
-            return groupSingleWord(prepared.map { it.cleanedWord }, syncMs)
+            return if (template.usesPdfTimingSpec) {
+                groupPdfSingleWord(prepared.map { it.cleanedWord }, template, syncMs)
+            } else {
+                groupSingleWord(prepared.map { it.cleanedWord }, syncMs)
+            }
+        }
+
+        if (template.usesPdfTimingSpec) {
+            return groupPdfFewWords(prepared, template, manualBreaks, syncMs, is916, wordsPerCaption)
         }
 
         val resolvedMaxWords = (wordsPerCaption ?: template.maxWords).coerceIn(2, 4)
@@ -282,7 +307,7 @@ object CaptionGrouper {
             } else {
                 maxOf(shiftedStart, rawStarts[gIdx - 1] + MIN_WORD_DISPLAY_MS + MIN_GROUP_GAP_MS)
             }
-            val desiredEnd = maxOf(lastW.endMs + 150L + syncMs, rawStarts[gIdx] + 400L)
+            val desiredEnd = maxOf(lastW.endMs + 700L + syncMs, rawStarts[gIdx] + 700L)
             rawEnds[gIdx] = desiredEnd
         }
 
@@ -309,6 +334,274 @@ object CaptionGrouper {
         }
 
         return timedGroups
+    }
+
+    private fun groupPdfSingleWord(
+        words: List<Word>,
+        template: CaptionTemplate,
+        syncMs: Long
+    ): List<CaptionGroup> {
+        if (words.isEmpty()) return emptyList()
+
+        val starts = LongArray(words.size)
+        for (i in words.indices) {
+            val shifted = (words[i].startMs + syncMs).coerceAtLeast(0L)
+            starts[i] = if (i == 0) shifted else maxOf(shifted, starts[i - 1] + 2L)
+        }
+
+        val fadeThreshold = template.singleWordFadePauseThresholdMs
+        val fadeDelay = template.singleWordFadeDelayMs
+        val fadeDur = template.exitFadeMs ?: 0L
+
+        val groups = ArrayList<CaptionGroup>(words.size)
+        for (i in words.indices) {
+            val w = words[i]
+            val gStart = starts[i]
+            val wordEnd = maxOf(w.endMs + syncMs, gStart + 1L)
+            val hasNext = i < words.lastIndex
+            val nextStart = if (hasNext) starts[i + 1] else Long.MAX_VALUE
+            val pauseGap = if (hasNext) nextStart - wordEnd else Long.MAX_VALUE
+
+            val shouldFade = if (fadeDur <= 0L) {
+                false
+            } else if (!hasNext) {
+                true
+            } else if (fadeThreshold != null) {
+                pauseGap > fadeThreshold
+            } else {
+                true
+            }
+
+            val gEnd: Long
+            val fadeStartMs: Long?
+            if (shouldFade) {
+                val fStart = maxOf(wordEnd + fadeDelay, gStart + 1L)
+                val fEnd = fStart + fadeDur
+                gEnd = if (hasNext) {
+                    minOf(fEnd, nextStart - 1L).coerceAtLeast(gStart + 1L)
+                } else {
+                    fEnd
+                }
+                fadeStartMs = fStart
+            } else {
+                gEnd = if (hasNext) {
+                    (nextStart - 1L).coerceAtLeast(gStart + 1L)
+                } else {
+                    maxOf(wordEnd + (template.exitHoldMs ?: 0L), gStart + 1L)
+                }
+                fadeStartMs = null
+            }
+
+            groups.add(
+                CaptionGroup(
+                    words = listOf(w),
+                    startMs = gStart,
+                    endMs = gEnd,
+                    lines = listOf(CaptionLine(words = listOf(w), text = w.text)),
+                    syncMs = syncMs,
+                    hasExitFade = shouldFade && fadeStartMs != null && gEnd > fadeStartMs,
+                    exitFadeStartMs = fadeStartMs,
+                    contentEndMs = wordEnd
+                )
+            )
+        }
+        return groups
+    }
+
+    private fun groupPdfFewWords(
+        prepared: List<PreparedGroupWord>,
+        template: CaptionTemplate,
+        manualBreaks: ManualBreaks,
+        syncMs: Long,
+        is916: Boolean,
+        wordsPerCaption: Int?
+    ): List<CaptionGroup> {
+        val maxWordsPerGroup = (wordsPerCaption ?: template.maxWords).coerceIn(1, 5)
+        val minWordsPerGroup = template.minWords.coerceIn(1, maxWordsPerGroup)
+        val maxLines = template.maxLines.coerceIn(1, 2)
+        val widthRatio = template.maxWidthFraction ?: 0.84f
+        val estimatedCharsPerLine = template.maxCharsPerLineOverride ?: run {
+            val avgGlyphFactor = if (template.allCaps) 0.65f else 0.56f
+            val base = (widthRatio / (template.fontSize * avgGlyphFactor)).toInt().coerceIn(12, 30)
+            if (is916) base else (base * 1.35f).toInt().coerceAtMost(40)
+        }
+        val maxCharsPerGroup = estimatedCharsPerLine * maxLines
+        val pauseSplitMs = template.pauseSplitMs
+
+        val chunks = mutableListOf<MutableList<PreparedGroupWord>>()
+        var currentChunk = mutableListOf<PreparedGroupWord>()
+
+        for (i in prepared.indices) {
+            val item = prepared[i]
+            val prevItem = prepared.getOrNull(i - 1)
+            val forcedBreakHere = item.originalIndex in manualBreaks.forcedBreaks
+            val forcedJoinHere = item.originalIndex in manualBreaks.forcedJoins
+
+            var shouldBreakBefore = false
+            if (currentChunk.isNotEmpty() && prevItem != null) {
+                if (forcedBreakHere) {
+                    shouldBreakBefore = true
+                } else if (!forcedJoinHere) {
+                    val pauseMs = item.cleanedWord.startMs - prevItem.cleanedWord.endMs
+                    val hasHardPunct = hasSentencePunctuation(prevItem.rawText)
+                    val hasLongPause = pauseMs > pauseSplitMs
+                    val currentWordCount = currentChunk.size
+                    val totalCharsWithWord = currentChunk.sumOf { it.cleanedWord.text.length + 1 } + item.cleanedWord.text.length
+
+                    val atMaxWords = currentWordCount >= maxWordsPerGroup
+                    val atMaxChars = totalCharsWithWord > maxCharsPerGroup
+
+                    if (hasHardPunct || hasLongPause || atMaxWords || atMaxChars) {
+                        shouldBreakBefore = true
+                    } else if (hasSoftPunctuation(prevItem.rawText) && currentWordCount >= maxOf(2, minWordsPerGroup)) {
+                        shouldBreakBefore = true
+                    }
+                }
+            }
+
+            if (shouldBreakBefore) {
+                chunks.add(currentChunk)
+                currentChunk = mutableListOf()
+            }
+            currentChunk.add(item)
+        }
+        if (currentChunk.isNotEmpty()) {
+            chunks.add(currentChunk)
+        }
+
+        // Handle orphans / minimum words when template doesn't allow 1-word phrases (and no hard boundary blocks it)
+        val finalChunks = mutableListOf<MutableList<Word>>()
+        var cIdx = 0
+        while (cIdx < chunks.size) {
+            val rawChunk = chunks[cIdx]
+            val chunkWords = rawChunk.map { it.cleanedWord }.toMutableList()
+            val prevFinal = finalChunks.lastOrNull()
+            val nextRaw = chunks.getOrNull(cIdx + 1)
+
+            val needMergeUp = chunkWords.size < minWordsPerGroup && !template.allowOneWordPhrase
+            if (needMergeUp && (prevFinal != null || nextRaw != null)) {
+                val pauseBefore = if (prevFinal != null) {
+                    chunkWords.first().startMs - prevFinal.last().endMs
+                } else Long.MAX_VALUE
+                val pauseAfter = if (nextRaw != null) {
+                    nextRaw.first().cleanedWord.startMs - chunkWords.last().endMs
+                } else Long.MAX_VALUE
+
+                if (prevFinal != null && prevFinal.size + chunkWords.size <= maxWordsPerGroup && pauseBefore <= pauseSplitMs && pauseBefore <= pauseAfter) {
+                    prevFinal.addAll(chunkWords)
+                } else if (nextRaw != null && nextRaw.size + chunkWords.size <= maxWordsPerGroup && pauseAfter <= pauseSplitMs) {
+                    nextRaw.addAll(0, rawChunk)
+                } else if (prevFinal != null && prevFinal.size > minWordsPerGroup && prevFinal.size - 1 >= minWordsPerGroup && pauseBefore <= pauseSplitMs) {
+                    val borrowed = prevFinal.removeAt(prevFinal.lastIndex)
+                    chunkWords.add(0, borrowed)
+                    finalChunks.add(chunkWords)
+                } else {
+                    finalChunks.add(chunkWords)
+                }
+            } else {
+                finalChunks.add(chunkWords)
+            }
+            cIdx++
+        }
+
+        val groupCount = finalChunks.size
+        val starts = LongArray(groupCount)
+        val minLetterRevealStepMs = maxOf(template.typewriterMinMsPerChar, template.glitchRevealMinMsPerChar)
+
+        for (gIdx in finalChunks.indices) {
+            val firstW = finalChunks[gIdx].first()
+            val shiftedStart = (firstW.startMs + template.groupLeadInMs + syncMs).coerceAtLeast(0L)
+            starts[gIdx] = if (gIdx == 0) {
+                shiftedStart
+            } else {
+                maxOf(shiftedStart, starts[gIdx - 1] + 2L)
+            }
+        }
+
+        val timedGroups = ArrayList<CaptionGroup>(groupCount)
+        for (gIdx in finalChunks.indices) {
+            val cWords = finalChunks[gIdx]
+            val gStart = starts[gIdx]
+            val lastW = cWords.last()
+            val rawLastStart = maxOf(lastW.startMs + syncMs, gStart)
+            var contentEnd = maxOf(lastW.endMs + syncMs, rawLastStart + 1L)
+            if (minLetterRevealStepMs > 0L) {
+                val charsInLast = countGraphemesLocal(lastW.text).coerceAtLeast(1)
+                val minEndForChars = rawLastStart + charsInLast * minLetterRevealStepMs
+                contentEnd = maxOf(contentEnd, minEndForChars)
+            }
+
+            val hasNext = gIdx < finalChunks.lastIndex
+            val nextStart = if (hasNext) starts[gIdx + 1] else Long.MAX_VALUE
+            val exitHold = template.exitHoldMs ?: 0L
+            val exitFade = template.exitFadeMs ?: 0L
+
+            val gEnd: Long
+            val hasExitFade: Boolean
+            val exitFadeStartMs: Long?
+
+            if (exitFade > 0L) {
+                val fadeStart = contentEnd + exitHold
+                val fadeEnd = fadeStart + exitFade
+                gEnd = if (hasNext) {
+                    minOf(fadeEnd, nextStart - 1L).coerceAtLeast(gStart + 1L)
+                } else {
+                    fadeEnd
+                }
+                hasExitFade = gEnd > fadeStart
+                exitFadeStartMs = if (hasExitFade) fadeStart else null
+            } else {
+                // Instant disappearance
+                val naturalEnd = contentEnd + exitHold
+                gEnd = if (hasNext) {
+                    if (template.id == "yellow_word_highlight") {
+                        // #1 Yellow Word Highlight: disappears instantly on the frame the next phrase starts
+                        (nextStart - 1L).coerceAtLeast(gStart + 1L)
+                    } else if (template.id == "green_box_highlight") {
+                        // #4 Green Box Highlight: disappears when next phrase starts, or 120ms after last word ends
+                        val gap = nextStart - contentEnd
+                        if (gap <= pauseSplitMs) {
+                            (nextStart - 1L).coerceAtLeast(gStart + 1L)
+                        } else {
+                            minOf(naturalEnd, nextStart - 1L).coerceAtLeast(gStart + 1L)
+                        }
+                    } else {
+                        // #3 Cyan, #6 Typewriter, #10 Handwritten Underline: removed hold ms after last word unless next starts sooner
+                        minOf(naturalEnd, nextStart - 1L).coerceAtLeast(gStart + 1L)
+                    }
+                } else {
+                    naturalEnd
+                }
+                hasExitFade = false
+                exitFadeStartMs = null
+            }
+
+            val lines = formatLines(cWords, estimatedCharsPerLine, maxLines)
+            timedGroups.add(
+                CaptionGroup(
+                    words = cWords,
+                    startMs = gStart,
+                    endMs = gEnd,
+                    lines = lines,
+                    syncMs = syncMs,
+                    hasExitFade = hasExitFade,
+                    exitFadeStartMs = exitFadeStartMs,
+                    contentEndMs = contentEnd
+                )
+            )
+        }
+        return timedGroups
+    }
+
+    private fun countGraphemesLocal(text: String): Int {
+        if (text.isEmpty()) return 0
+        val it = java.text.BreakIterator.getCharacterInstance()
+        it.setText(text)
+        var count = 0
+        while (it.next() != java.text.BreakIterator.DONE) {
+            count++
+        }
+        return count
     }
 
     /**

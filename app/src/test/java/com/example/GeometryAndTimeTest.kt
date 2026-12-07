@@ -100,7 +100,7 @@ class GeometryAndTimeTest {
 
     @Test
     fun testBuiltInTemplatesCount() {
-        assertEquals(16, BuiltInTemplates.TEMPLATES.size)
+        assertEquals(28, BuiltInTemplates.TEMPLATES.size)
         assertNotNull(BuiltInTemplates.getById("creator_clean"))
         assertNotNull(BuiltInTemplates.getById("bold_outline"))
         assertNotNull(BuiltInTemplates.getById("boxed_highlight"))
@@ -117,6 +117,18 @@ class GeometryAndTimeTest {
         assertNotNull(BuiltInTemplates.getById("retro_comic"))
         assertNotNull(BuiltInTemplates.getById("editorial_italic"))
         assertNotNull(BuiltInTemplates.getById("calm_single_word"))
+        assertNotNull(BuiltInTemplates.getById("yellow_word_highlight"))
+        assertNotNull(BuiltInTemplates.getById("rounded_pop_word"))
+        assertNotNull(BuiltInTemplates.getById("cyan_heavy_caps"))
+        assertNotNull(BuiltInTemplates.getById("green_box_highlight"))
+        assertNotNull(BuiltInTemplates.getById("neon_yellow_word"))
+        assertNotNull(BuiltInTemplates.getById("typewriter_yellow_cursor"))
+        assertNotNull(BuiltInTemplates.getById("chrome_glow_reveal"))
+        assertNotNull(BuiltInTemplates.getById("red_glitch_spotlight"))
+        assertNotNull(BuiltInTemplates.getById("blur_in_heavy_word"))
+        assertNotNull(BuiltInTemplates.getById("handwritten_underline"))
+        assertNotNull(BuiltInTemplates.getById("bouncy_black_word"))
+        assertNotNull(BuiltInTemplates.getById("navy_on_white_halo"))
     }
 
     @Test

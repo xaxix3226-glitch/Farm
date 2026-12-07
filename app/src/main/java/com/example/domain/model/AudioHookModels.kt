@@ -106,5 +106,6 @@ data class HookTitle(
     val boxCornerRadiusDp: Float = 14f,
     val durationSec: Float? = null, // 2f..6f custom duration override when non-null
     val entranceAnimation: HookEntranceAnimation = HookEntranceAnimation.FADE,
-    val useCustomStyling: Boolean = false
+    val useCustomStyling: Boolean = false,
+    val rotationDeg: Float = 0f
 )

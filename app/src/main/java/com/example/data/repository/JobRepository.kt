@@ -173,15 +173,27 @@ class JobRepository(private val context: Context) {
     }
 
     suspend fun saveImmediately(job: Job) {
+        val expectedId = job.id
+        val snapshotAtStart = _currentJob.value
         withContext(Dispatchers.IO) {
             autosaveJob?.cancel()
             val normalized = normalizeJob(job)
-            if (_currentJob.value?.id == normalized.id || _currentJob.value == null) {
-                _currentJob.value = normalized
+            synchronized(lock) {
+                val cur = _currentJob.value
+                if (cur == null || cur.id != normalized.id || (cur === snapshotAtStart && cur.id == expectedId)) {
+                    _currentJob.value = normalized
+                }
             }
             upsertProjectInMemory(normalized)
             saveToDisk(normalized)
         }
+    }
+
+    fun flushPendingSaveSync() {
+        autosaveJob?.cancel()
+        val current = _currentJob.value ?: return
+        upsertProjectInMemory(current)
+        saveToDisk(current)
     }
 
     fun findJobById(jobId: String): Job? {

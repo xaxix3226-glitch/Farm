@@ -426,7 +426,8 @@ fun computeClipSettingsHash(clip: Clip, settings: JobSettings): String {
     val audioSummary = (clip.audioOverride ?: settings.audioSettings).resolvedSummary()
     val hook = clip.hookTitle
     val hookSummary = "${hook.enabled}:${hook.text}:${hook.style}:${hook.durationMode}:${hook.durationSec}:${hook.positionX}:${hook.positionY}:${hook.positionPreset}:${hook.fontId}:${hook.textColor}:${hook.textGradientEndColor}:${hook.highlightColor}:${hook.sizeScale}:${hook.opacity}:${hook.boxEnabled}:${hook.boxColor}:${hook.boxGradientEndColor}:${hook.boxCornerRadiusDp}:${hook.entranceAnimation}:${hook.useCustomStyling}"
-    val captionSummary = "${settings.captionSettings.enabled}:${settings.captionSettings.emojisEnabled}:${settings.captionSettings.templateId}:${settings.captionSettings.activeVariantId}:${settings.captionSettings.fontIdOverride}:${settings.captionSettings.syncMs}:${settings.captionSettings.sizeScale}:${settings.captionSettings.positionX}:${settings.captionSettings.positionY}:${settings.captionSettings.censorProfanity}:${settings.captionSettings.wordsPerCaption}:${settings.captionSettings.languageCode}:${settings.captionSettings.showPunctuation}:${settings.captionSettings.removePunctuation}:${settings.captionSettings.autoContrast}:$breaksSummary:${clip.captionStyleOverrides ?: settings.captionStyleOverrides}:${settings.captionSettings.templateVariants[settings.captionSettings.templateId]}"
+    val resolvedTemplateId = clip.captionStyleOverrides?.templateId ?: settings.captionSettings.templateId
+    val captionSummary = "${settings.captionSettings.enabled}:${settings.captionSettings.emojisEnabled}:$resolvedTemplateId:${settings.captionSettings.activeVariantId}:${settings.captionSettings.fontIdOverride}:${settings.captionSettings.syncMs}:${settings.captionSettings.sizeScale}:${settings.captionSettings.positionX}:${settings.captionSettings.positionY}:${settings.captionSettings.censorProfanity}:${settings.captionSettings.wordsPerCaption}:${settings.captionSettings.languageCode}:${settings.captionSettings.showPunctuation}:${settings.captionSettings.removePunctuation}:${settings.captionSettings.autoContrast}:$breaksSummary:${clip.captionStyleOverrides ?: settings.captionStyleOverrides}:${settings.captionSettings.templateVariants[resolvedTemplateId]}"
     val encodingSummary = "${settings.sharpeningMode}:${settings.sharpeningCustomPct}:${settings.encodingQuality}:${settings.useHevc}:${settings.performanceMode}:${settings.basicFramingSafe}"
     val base = "${clip.startMs}-${clip.endMs}-$layoutSummary-$captionSummary-$audioSummary-$hookSummary-$encodingSummary-${settings.aspect}-${settings.resolution}-${settings.textCardsEnabled}-${settings.textCardsPace}-$wordSummary-$cardsSummary"
     return base.hashCode().toString()
@@ -530,28 +531,55 @@ data class BoxOverride(
 )
 
 @Serializable
+enum class HighlightTransitionMode(val label: String) {
+    INSTANT("Instant"),
+    SMOOTH("Smooth"),
+    SLIDE("Slide"),
+    DRAW("Draw")
+}
+
+@Serializable
 data class CaptionStyleOverrides(
+    val templateId: String? = null,
     val fontId: String? = null,
     val fontWeight: Int? = null,
+    val italic: Boolean? = null,
     val sizeScale: Float? = null,
-    val textCase: String? = null, // "UPPER", "ORIGINAL", "LOWER", "TITLE"
-    val letterSpacing: Float? = null, // in fraction of font size
+    val textCase: String? = null, // "TEMPLATE", "UPPER", "ORIGINAL", "LOWER", "TITLE"
+    val letterSpacing: Float? = null, // in em (-0.05 .. +0.30)
     val wordSpacing: Float? = null, // -0.10 .. +0.60 em (default 0f)
     val lineSpacing: Float? = null, // in multiplier (1.0 .. 2.0)
+    val curveAmount: Float? = null, // -100 .. +100
     val textColor: Long? = null,
+    val textGradientTop: Long? = null,
+    val textGradientBottom: Long? = null,
     val textOpacity: Float? = null,
     val highlightColor: Long? = null,
+    val highlightGradientTop: Long? = null,
+    val highlightGradientBottom: Long? = null,
+    val highlightTransition: HighlightTransitionMode? = null,
     val activeWordStyle: ActiveWordMode? = null, // NONE | COLOR | BOX | UNDERLINE | SCALE
     val emphasisColor: Long? = null,
     val outlineColor: Long? = null,
     val outlineWidth: Float? = null,
     val outlineOpacity: Float? = null,
+    val outlineOnly: Boolean? = null,
     val shadow: ShadowOverride? = null,
     val box: BoxOverride? = null,
+    val bubbleId: String? = null,
     val edgeSoftness: Float? = null, // 0..100 Gaussian blur on caption layer
     val glowEnabled: Boolean? = null,
     val glowColor: Long? = null,
     val glowStrength: Float? = null, // 0..100
+    val glowLinkedToText: Boolean? = null,
+    val underlineLinkedToText: Boolean? = null,
+    val haloColor: Long? = null,
+    val stylePresetId: String? = null,
+    val lookEffectId: String? = null,
+    val lookEffectStrength: Float? = null, // 0..100
+    val lookEffectEdited: Boolean? = null,
+    val motionEffectId: String? = null,
+    val motionIntensity: Float? = null, // 0..100 (default 70)
     val entryAnimation: GroupEntryAnimation? = null,
     val exitAnimation: ExitAnimation? = null,
     val wordReveal: WordRevealMode? = null,
@@ -597,7 +625,7 @@ data class CaptionSettings(
     val displayModeOverride: DisplayMode? = null, // Kept for schema migration
     val positionX: Float = 0.5f, // 0.0 .. 1.0 fraction
     val positionY: Float = 0.62f, // 0.0 .. 1.0 fraction (default ~62% chest height inside safe area)
-    val sizeScale: Float = 1.0f, // 0.7 .. 1.5
+    val sizeScale: Float = 1.0f, // 0.5 .. 2.0
     val quality: String = "fast", // "fast", "accurate", "best"
     val mode: TranscriptionMode = TranscriptionMode.ONLINE_CLOUD,
     val allowMobileData: Boolean = true,
@@ -687,6 +715,87 @@ data class CaptionTemplate(
     val defaultGlowColor: Long? = null,
     val defaultGlowStrength: Float = 0f,
     val activeGlowOnly: Boolean = false,
+    // Extended PDF spec fields (defaults keep existing 16 templates unchanged)
+    val usesPdfTimingSpec: Boolean = false,
+    val sizeUsesFrameWidth: Boolean = false,
+    val skewDeg: Float = 0f,
+    val defaultLetterSpacingEm: Float = 0f,
+    val lineHeightMultiplier: Float = 1.18f,
+    val minWords: Int = 2,
+    val maxWidthFraction: Float? = null,
+    val maxCharsPerLineOverride: Int? = null,
+    val pauseSplitMs: Long = 300L,
+    val allowOneWordPhrase: Boolean = false,
+    val preferBalancedTwoLinesForThreePlusWords: Boolean = false,
+    val stripAllPunctuationExceptApostrophes: Boolean = false,
+    val useExactBezierEasing: Boolean = false,
+    val groupLeadInMs: Long = 60L,
+    val exitHoldMs: Long? = null,
+    val exitFadeMs: Long? = null,
+    val instantExitNextPhrase: Boolean = false,
+    val singleWordFadePauseThresholdMs: Long? = null,
+    val singleWordFadeDelayMs: Long = 0L,
+    val wordFadeInDurMs: Long = 0L,
+    val popScaleStart: Float = 1.0f,
+    val popScalePeak: Float = 1.0f,
+    val popPhase1Ms: Long = 0L,
+    val popPhase2Ms: Long = 0L,
+    val popPhase2EaseInOut: Boolean = false,
+    val wordEnterScaleStart: Float = 1.0f,
+    val wordEnterAlphaStart: Float = 1.0f,
+    val wordEnterDurMs: Long = 0L,
+    val wordEnterBlurWidthFraction: Float = 0f,
+    val wordExitBlurWidthFraction: Float = 0f,
+    val slidingBoxUseEaseInOut: Boolean = false,
+    val slidingBoxCrossLineFadeMs: Long = 0L,
+    val boxCornerRadiusOfFontSize: Float? = null,
+    val boxPadHOfFontSize: Float? = null,
+    val boxPadVOfFontSize: Float? = null,
+    val boxGlowRadiusWidth: Float = 0f,
+    val boxGlowColor: Long? = null,
+    val boxGlowOpacity: Float = 0f,
+    val glowRadiusWidth: Float = 0f,
+    val glowOpacity: Float = 0f,
+    val multiGlowRampMs: Long = 0L,
+    val multiGlowDimColor: Long? = null,
+    val multiGlowLayer1RadiusWidth: Float = 0f,
+    val multiGlowLayer1Color: Long? = null,
+    val multiGlowLayer1Opacity: Float = 0f,
+    val multiGlowLayer2RadiusWidth: Float = 0f,
+    val multiGlowLayer2Color: Long? = null,
+    val multiGlowLayer2Opacity: Float = 0f,
+    val multiGlowLayer3RadiusWidth: Float = 0f,
+    val multiGlowLayer3Color: Long? = null,
+    val multiGlowLayer3Opacity: Float = 0f,
+    val gradientOnAllWords: Boolean = false,
+    val typewriterMinMsPerChar: Long = 0L,
+    val typewriterCursorBlinkMs: Long = 450L,
+    val typewriterExitHoldMs: Long = 0L,
+    val typewriterStartWithZeroChars: Boolean = false,
+    val typewriterDoneColor: Long? = null,
+    val glitchRevealMinMsPerChar: Long = 0L,
+    val glitchWindowMs: Long = 0L,
+    val glitchColor: Long? = null,
+    val glitchTopFraction: Float = 0.60f,
+    val glitchShiftWidthFraction: Float = 0.012f,
+    val spotlightEnabled: Boolean = false,
+    val spotlightDiameterWidthFraction: Float = 0.34f,
+    val spotlightActiveOpacity: Float = 0.85f,
+    val spotlightIdleOpacity: Float = 0.30f,
+    val spotlightFadeStopFraction: Float = 0.70f,
+    val haloEnabled: Boolean = false,
+    val haloWidthFraction: Float = 0.95f,
+    val haloHeightWidthFraction: Float = 0.50f,
+    val haloCenterOpacity: Float = 0.95f,
+    val haloMidOpacity: Float = 0.55f,
+    val haloMidStop: Float = 0.45f,
+    val haloEndStop: Float = 0.72f,
+    val haloBlurWidthFraction: Float = 0.02f,
+    val haloEnterMs: Long = 300L,
+    val haloExitMs: Long = 150L,
+    val underlineLinearOverWordDuration: Boolean = false,
+    val underlineHeightOfFontSize: Float? = null,
+    val underlineOffsetBelowBaselineOfFontSize: Float? = null,
     val variantA: CaptionStyleOverrides = CaptionStyleOverrides(),
     val variantB: CaptionStyleOverrides = CaptionStyleOverrides()
 )

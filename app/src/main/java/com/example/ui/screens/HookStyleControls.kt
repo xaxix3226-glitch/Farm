@@ -368,6 +368,38 @@ fun HookStyleControlsSection(
             )
         }
 
+        // Rotation slider (-45° to +45° — Rule 23: rotation only for added text items)
+        Column {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("Rotation", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                Text(
+                    text = String.format(Locale.US, "%+.0f°", hookTitle.rotationDeg),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Accent
+                )
+            }
+            Slider(
+                value = hookTitle.rotationDeg.coerceIn(-45f, 45f),
+                onValueChange = { deg ->
+                    onUpdateHook { it.copy(rotationDeg = deg.coerceIn(-45f, 45f), useCustomStyling = true) }
+                },
+                valueRange = -45f..45f,
+                enabled = controlsEnabled,
+                colors = SliderDefaults.colors(
+                    thumbColor = Accent,
+                    activeTrackColor = Accent,
+                    inactiveTrackColor = Raised
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("hook_rotation_slider")
+            )
+        }
+
         // Text solid & gradient swatches + full picker
         Row(
             modifier = Modifier.fillMaxWidth(),

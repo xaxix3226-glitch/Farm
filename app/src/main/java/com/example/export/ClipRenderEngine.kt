@@ -507,7 +507,8 @@ class ClipRenderEngine(
             (clip.hookTitle.enabled && clip.hookTitle.text.isNotBlank())
 
         val captionOverlay = if (hasOverlay) {
-            val template = BuiltInTemplates.getById(settings.captionSettings.templateId)
+            val templateId = clip.captionStyleOverrides?.templateId ?: settings.captionSettings.templateId
+            val template = BuiltInTemplates.getById(templateId)
             CaptionBitmapOverlay(
                 context = context,
                 words = clip.words,

@@ -240,6 +240,7 @@ class CaptionBitmapOverlay(
             runCatching { retriever?.release() }
             retriever = null
             luminanceBucketCache.evictAll()
+            CaptionRenderer.releaseExportBuffers()
         } catch (e: Exception) {
             AppErrorReporter.report("CaptionBitmapOverlay.release", e, AppErrorSeverity.WARNING, showBanner = false)
         }

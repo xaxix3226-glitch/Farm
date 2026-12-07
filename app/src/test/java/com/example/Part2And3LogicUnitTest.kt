@@ -99,11 +99,18 @@ class Part2And3LogicUnitTest {
         val calmTiming = CaptionTimingChecker.checkWords("Test", words, calmTpl)
         assertTrue("Expected zero timing violations for Calm Single Word: ${calmTiming.violations}", calmTiming.violations.isEmpty())
 
-        // 2. All other multi-word templates -> 2 to 4 words per group even if legacy wordsPerCaption=6 or 1
+        // 2. All other multi-word templates -> legacy 2..4 words per group; PDF templates honor their configured bounds
         for (tpl in BuiltInTemplates.TEMPLATES.filter { it.groupMode != CaptionGroupMode.SINGLE_WORD }) {
-            val gLegacy6 = CaptionGrouper.group(words, tpl, wordsPerCaption = 6)
-            assertTrue("${tpl.id} exceeded 4 words: ${gLegacy6.map { it.words.size }}", gLegacy6.all { it.words.size <= 4 })
-            assertTrue("${tpl.id} had group < 2 words unexpectedly: ${gLegacy6.map { it.words.size }}", gLegacy6.all { it.words.size >= 2 })
+            if (!tpl.usesPdfTimingSpec) {
+                val gLegacy6 = CaptionGrouper.group(words, tpl, wordsPerCaption = 6)
+                assertTrue("${tpl.id} exceeded 4 words: ${gLegacy6.map { it.words.size }}", gLegacy6.all { it.words.size <= 4 })
+                assertTrue("${tpl.id} had group < 2 words unexpectedly: ${gLegacy6.map { it.words.size }}", gLegacy6.all { it.words.size >= 2 })
+            } else {
+                val gPdf = CaptionGrouper.group(words, tpl)
+                val minExpected = if (tpl.allowOneWordPhrase) 1 else minOf(2, tpl.minWords)
+                assertTrue("${tpl.id} exceeded ${tpl.maxWords} words: ${gPdf.map { it.words.size }}", gPdf.all { it.words.size <= tpl.maxWords })
+                assertTrue("${tpl.id} had unexpected short group: ${gPdf.map { it.words.size }}", gPdf.all { it.words.size >= minExpected })
+            }
 
             val timing = CaptionTimingChecker.checkWords("Test", words, tpl)
             assertTrue("${tpl.id} timing violations: ${timing.violations}", timing.violations.isEmpty())

@@ -420,8 +420,9 @@ fun LayoutScreen(
                     // Captions & Hook overlay
                     val hasActiveHook = activeClip?.hookTitle?.enabled == true && activeClip.hookTitle.text.isNotBlank()
                     if (((settings.captionSettings.enabled && realWords.isNotEmpty()) || hasActiveHook) && !layoutGestureHudActive) {
-                        val template = remember(settings.captionSettings.templateId) {
-                            BuiltInTemplates.getById(settings.captionSettings.templateId)
+                        val resolvedTemplateId = activeOverrides.templateId ?: settings.captionSettings.templateId
+                        val template = remember(resolvedTemplateId) {
+                            BuiltInTemplates.getById(resolvedTemplateId)
                         }
                         Canvas(modifier = Modifier.fillMaxSize()) {
                             val relTimeMs = if (activeClip != null) {

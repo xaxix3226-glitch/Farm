@@ -9,11 +9,15 @@ import com.example.domain.model.DisplayMode
 import com.example.domain.model.EntryAnimation
 import com.example.domain.model.ExitAnimation
 import com.example.domain.model.GroupEntryAnimation
+import com.example.domain.model.HighlightTransitionMode
 import com.example.domain.model.ManualBreaks
 import com.example.domain.model.Word
 import com.example.domain.model.WordEntryAnimation
 import com.example.domain.model.WordRevealMode
+import androidx.core.graphics.ColorUtils
 import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.sin
 
 data class WordTimelineState(
@@ -34,7 +38,14 @@ data class WordTimelineState(
     val glowAlpha: Float = 0f,
     val gradientAlpha: Float = 0f,
     val karaokeFillFraction: Float = 0f,
-    val colorBlendFraction: Float = 1f
+    val colorBlendFraction: Float = 1f,
+    val blurWidthFraction: Float = 0f,
+    val underlineFraction: Float = 0f,
+    val multiGlowProgress: Float = 0f,
+    val glitchActiveCharIndices: Set<Int> = emptySet(),
+    val isDoneTyping: Boolean = false,
+    val glitchRgbOffsetFraction: Float = 0f,
+    val motionColorArgb: Int? = null
 )
 
 data class GroupTimelineState(
@@ -46,7 +57,12 @@ data class GroupTimelineState(
     val groupWipeFraction: Float,
     val wordStates: List<WordTimelineState>,
     val prevActiveWordIndex: Int = -1,
-    val slidingBoxProgress: Float = 1f
+    val slidingBoxProgress: Float = 1f,
+    val haloScale: Float = 1f,
+    val haloAlpha: Float = 1f,
+    val textBlurWidthFraction: Float = 0f,
+    val spotlightOpacity: Float = 0f,
+    val slidingBoxTimeSinceActiveMs: Long = 0L
 )
 
 data class CaptionTimingViolation(
@@ -78,9 +94,105 @@ object CaptionTimeline {
     private const val POP_EASE_BACK_MS = 120L
     private const val MAX_TRANSITION_MS = 200L
 
+    private data class MotionEffectDelta(
+        val alphaMult: Float = 1f,
+        val scaleMult: Float = 1f,
+        val dx: Float = 0f,
+        val dy: Float = 0f,
+        val glitchRgbOffsetFraction: Float = 0f,
+        val motionColorArgb: Int? = null
+    )
+
+    private fun computeMotionEffectDelta(
+        template: CaptionTemplate,
+        overrides: CaptionStyleOverrides?,
+        timeMs: Long,
+        wordIndex: Int
+    ): MotionEffectDelta {
+        val motionId = overrides?.motionEffectId
+        if (motionId.isNullOrBlank() || motionId == "none") return MotionEffectDelta()
+        if (CaptionCustomizationPresets.isLookMotionConflict(overrides.lookEffectId, motionId)) return MotionEffectDelta()
+        if (!CaptionCustomizationPresets.isMotionEffectAllowed(template, motionId)) return MotionEffectDelta()
+
+        val intensity = (overrides.motionIntensity ?: 70f).coerceIn(0f, 100f)
+        val amp = intensity / 70f
+        val tSec = timeMs.toFloat() * 0.001f
+
+        return when (motionId) {
+            "wave" -> MotionEffectDelta(
+                dy = 0.007f * amp * sin(tSec * 5.2f + wordIndex * 0.85f)
+            )
+            "float_drift" -> MotionEffectDelta(
+                dx = 0.005f * amp * sin(tSec * 2.1f + wordIndex * 0.6f),
+                dy = 0.0045f * amp * cos(tSec * 1.7f + wordIndex * 0.45f)
+            )
+            "pulse" -> MotionEffectDelta(
+                scaleMult = 1.0f + (0.06f * amp) * sin(tSec * 8f + wordIndex * 0.5f)
+            )
+            "bounce" -> MotionEffectDelta(
+                dy = -abs(sin(tSec * 6.5f + wordIndex * 0.7f)) * (0.011f * amp)
+            )
+            "flicker" -> {
+                val wave = 0.5f + 0.5f * sin(tSec * 22f + wordIndex * 0.9f)
+                MotionEffectDelta(
+                    alphaMult = (1f - 0.38f * amp * (1f - wave)).coerceIn(0.15f, 1f)
+                )
+            }
+            "jitter" -> MotionEffectDelta(
+                dx = (0.0035f * amp) * sin(tSec * 42f + wordIndex * 1.7f),
+                dy = (0.0025f * amp) * cos(tSec * 50f + wordIndex * 2.3f)
+            )
+            "shake" -> MotionEffectDelta(
+                dx = (0.006f * amp) * sin(tSec * 34f + wordIndex * 1.3f)
+            )
+            "glitch_rgb" -> {
+                val phase = (timeMs + wordIndex * 90L) % 380L
+                val shift = if (phase < 95L) 0.008f * amp else 0f
+                MotionEffectDelta(glitchRgbOffsetFraction = shift)
+            }
+            "strobe" -> {
+                val off = ((timeMs / 85L + wordIndex) % 2L) == 1L
+                MotionEffectDelta(
+                    alphaMult = if (off) (1f - 0.75f * amp).coerceIn(0.10f, 1f) else 1f
+                )
+            }
+            "rainbow" -> {
+                val hue = (((timeMs.toFloat() * 0.14f) + wordIndex * 52f) % 360f + 360f) % 360f
+                val argb = ColorUtils.HSLToColor(floatArrayOf(hue, 0.95f, 0.62f))
+                MotionEffectDelta(motionColorArgb = argb)
+            }
+            else -> MotionEffectDelta()
+        }
+    }
+
     private fun easeOutCubic(t: Float): Float {
         val u = 1f - t.coerceIn(0f, 1f)
         return 1f - u * u * u
+    }
+
+    /** Exact cubic-bezier(0.16, 1, 0.3, 1) specified across all 3 PDFs. */
+    fun pdfEaseOut(t: Float): Float = solveCubicBezier(0.16f, 1f, 0.3f, 1f, t)
+
+    /** Exact cubic-bezier(0.65, 0, 0.35, 1) specified across all 3 PDFs. */
+    fun pdfEaseInOut(t: Float): Float = solveCubicBezier(0.65f, 0f, 0.35f, 1f, t)
+
+    private fun cubicBezierCoord(u: Float, p1: Float, p2: Float): Float {
+        val inv = 1f - u
+        return 3f * inv * inv * u * p1 + 3f * inv * u * u * p2 + u * u * u
+    }
+
+    private fun solveCubicBezier(x1: Float, y1: Float, x2: Float, y2: Float, t: Float): Float {
+        val clamped = t.coerceIn(0f, 1f)
+        if (clamped <= 0f) return 0f
+        if (clamped >= 1f) return 1f
+        var lo = 0f
+        var hi = 1f
+        for (i in 0 until 18) {
+            val mid = (lo + hi) * 0.5f
+            val x = cubicBezierCoord(mid, x1, x2)
+            if (x < clamped) lo = mid else hi = mid
+        }
+        return cubicBezierCoord((lo + hi) * 0.5f, y1, y2).coerceIn(0f, 1.5f)
     }
 
     fun wordStatesAt(
@@ -100,6 +212,10 @@ object CaptionTimeline {
                 groupWipeFraction = 0f,
                 wordStates = emptyList()
             )
+        }
+
+        if (template.usesPdfTimingSpec) {
+            return evaluatePdfWordStatesAt(group, template, overrides, timeMs)
         }
 
         val wordSyncMs = overrides?.syncMs ?: group.syncMs
@@ -218,13 +334,18 @@ object CaptionTimeline {
         }
         groupAlpha = groupAlpha.coerceIn(0f, 1f)
 
+        val resolvedTransition = overrides?.highlightTransition
+
         // Sliding active-word pill interpolation (#3 Boxed Highlight)
-        val slidingBoxProgress = if (template.slidingActiveBoxMs > 0L && activeWordIndex >= 0 && prevActiveWordIndex >= 0) {
-            val slideDur = (template.slidingActiveBoxMs * speedMultiplier).toLong().coerceIn(1L, MAX_TRANSITION_MS)
-            val sinceActive = (timeMs - effectiveStarts[activeWordIndex]).coerceAtLeast(0L)
-            easeOutCubic((sinceActive.toFloat() / slideDur.toFloat()).coerceIn(0f, 1f))
-        } else {
-            1f
+        val slidingBoxProgress = when {
+            resolvedTransition == HighlightTransitionMode.INSTANT -> 1f
+            resolvedTransition == HighlightTransitionMode.SMOOTH -> 1f
+            template.slidingActiveBoxMs > 0L && activeWordIndex >= 0 && prevActiveWordIndex >= 0 -> {
+                val slideDur = (template.slidingActiveBoxMs * speedMultiplier).toLong().coerceIn(1L, MAX_TRANSITION_MS)
+                val sinceActive = (timeMs - effectiveStarts[activeWordIndex]).coerceAtLeast(0L)
+                easeOutCubic((sinceActive.toFloat() / slideDur.toFloat()).coerceIn(0f, 1f))
+            }
+            else -> 1f
         }
 
         val isStackedKeyWord = template.stackedKeyWord || template.id == "stacked_key_word" || template.id == "typographic"
@@ -288,21 +409,28 @@ object CaptionTimeline {
             var wordWobbleDeg = 0f
 
             // 1. Template per-word reveal animation (Typewriter or WORD_BY_WORD / SINGLE_WORD)
+            val nonEmojiCount = countNonEmojiGraphemes(w.text)
             if (isTypewriter) {
-                val rawTypeEndMs = if (k < group.words.lastIndex) {
-                    maxOf(effectiveStarts[k + 1], wStart + 1L)
+                if (nonEmojiCount == 0) {
+                    visibleCharCount = null
+                    wordProgress = 1f
+                    showTypewriterCursor = false
                 } else {
-                    maxOf(wEnd, wStart + 1L)
+                    val rawTypeEndMs = if (k < group.words.lastIndex) {
+                        maxOf(effectiveStarts[k + 1], wStart + 1L)
+                    } else {
+                        maxOf(wEnd, wStart + 1L)
+                    }
+                    val typeEndMs = minOf(rawTypeEndMs, maxOf(groupEnd, wStart + 1L))
+                    val elapsedWordMs = (timeMs - wStart).coerceAtLeast(0L)
+                    val typeDurMs = (typeEndMs - wStart).coerceAtLeast(1L)
+                    val frac = (elapsedWordMs.toFloat() / typeDurMs.toFloat()).coerceIn(0f, 1f)
+                    val len = countGraphemes(w.text).coerceAtLeast(1)
+                    visibleCharCount = kotlin.math.ceil(frac * len).toInt().coerceIn(1, len)
+                    wordProgress = frac
+                    val finishedTypingGroup = (k == group.words.lastIndex && timeMs >= typeEndMs)
+                    showTypewriterCursor = isWordActive && !finishedTypingGroup && typewriterCursorOn
                 }
-                val typeEndMs = minOf(rawTypeEndMs, maxOf(groupEnd, wStart + 1L))
-                val elapsedWordMs = (timeMs - wStart).coerceAtLeast(0L)
-                val typeDurMs = (typeEndMs - wStart).coerceAtLeast(1L)
-                val frac = (elapsedWordMs.toFloat() / typeDurMs.toFloat()).coerceIn(0f, 1f)
-                val len = countGraphemes(w.text).coerceAtLeast(1)
-                visibleCharCount = kotlin.math.ceil(frac * len).toInt().coerceIn(1, len)
-                wordProgress = frac
-                val finishedTypingGroup = (k == group.words.lastIndex && timeMs >= typeEndMs)
-                showTypewriterCursor = isWordActive && !finishedTypingGroup && typewriterCursorOn
             } else if (resolvedReveal == WordRevealMode.WORD_BY_WORD) {
                 val elapsedWordMs = (timeMs - wStart).coerceAtLeast(0L)
                 wordProgress = if (wordEntryDurMs <= 0L) {
@@ -318,16 +446,18 @@ object CaptionTimeline {
                         wordAlpha *= eased
                     }
                     WordEntryAnimation.POP -> {
-                        val startScale = if (template.entryStartScale < 0.99f) template.entryStartScale else 0.80f
-                        val peakScale = if (template.entryBounce) 1.04f else 1.06f
-                        val popCurve = if (wordProgress < 0.65f) {
-                            val t = easeOutCubic(wordProgress / 0.65f)
-                            startScale + (peakScale - startScale) * t
-                        } else {
-                            val t = easeOutCubic((wordProgress - 0.65f) / 0.35f)
-                            peakScale - (peakScale - 1.0f) * t
+                        if (resolvedActiveWordMode != ActiveWordMode.SCALE) {
+                            val startScale = if (template.entryStartScale < 0.99f) template.entryStartScale else 0.80f
+                            val peakScale = if (template.entryBounce) 1.04f else 1.06f
+                            val popCurve = if (wordProgress < 0.65f) {
+                                val t = easeOutCubic(wordProgress / 0.65f)
+                                startScale + (peakScale - startScale) * t
+                            } else {
+                                val t = easeOutCubic((wordProgress - 0.65f) / 0.35f)
+                                peakScale - (peakScale - 1.0f) * t
+                            }
+                            wordScale *= popCurve
                         }
-                        wordScale *= popCurve
                         wordAlpha *= easeOutCubic((wordProgress * 2.5f).coerceIn(0f, 1f))
                     }
                     WordEntryAnimation.SLIDE_UP -> {
@@ -407,6 +537,11 @@ object CaptionTimeline {
             // 5. Color crossfade / hard-cut / karaoke sweep / glow / gradient progress
             val colorBlendFraction = if (isWordActive) {
                 when {
+                    resolvedTransition == HighlightTransitionMode.INSTANT -> 1f
+                    resolvedTransition == HighlightTransitionMode.SMOOTH -> {
+                        val smoothDur = (120L * speedMultiplier).toLong().coerceIn(1L, MAX_TRANSITION_MS)
+                        pdfEaseOut(((timeMs - wStart).coerceAtLeast(0L).toFloat() / smoothDur.toFloat()).coerceIn(0f, 1f))
+                    }
                     template.hardCutMs > 0L -> {
                         val cutDur = (template.hardCutMs * speedMultiplier).toLong().coerceIn(1L, MAX_TRANSITION_MS)
                         if ((timeMs - wStart) >= 0L) easeOutCubic(((timeMs - wStart).toFloat() / cutDur.toFloat()).coerceIn(0f, 1f)) else 1f
@@ -486,14 +621,18 @@ object CaptionTimeline {
                     val easedWs = easeOutCubic(wsProg)
                     when (wsAnim) {
                         EntryAnimation.POP_IN -> {
-                            wordScale *= if (resolvedReveal == WordRevealMode.WORD_BY_WORD) {
-                                1.0f + 0.14f * sin(easedWs * PI.toFloat())
-                            } else {
-                                1.0f + 0.22f * sin(easedWs * PI.toFloat())
+                            if (resolvedActiveWordMode != ActiveWordMode.SCALE) {
+                                wordScale *= if (resolvedReveal == WordRevealMode.WORD_BY_WORD) {
+                                    1.0f + 0.14f * sin(easedWs * PI.toFloat())
+                                } else {
+                                    1.0f + 0.22f * sin(easedWs * PI.toFloat())
+                                }
                             }
                         }
                         EntryAnimation.ZOOM_IN -> {
-                            wordScale *= (1.0f + 0.25f * sin(easedWs * PI.toFloat()))
+                            if (resolvedActiveWordMode != ActiveWordMode.SCALE) {
+                                wordScale *= (1.0f + 0.25f * sin(easedWs * PI.toFloat()))
+                            }
                         }
                         EntryAnimation.BOUNCE -> {
                             wordTranslateY += -sin(easedWs * PI.toFloat()) * 0.016f
@@ -515,8 +654,21 @@ object CaptionTimeline {
                 }
             }
 
-            val combinedAlpha = (groupAlpha * wordAlpha).coerceIn(0f, 1f)
+            var combinedAlpha = (groupAlpha * wordAlpha).coerceIn(0f, 1f)
             val combinedWipe = minOf(groupWipeFraction, wordWipe).coerceIn(0f, 1f)
+
+            // 7. Layer 7 Motion Effect (applied after template animation only when word has started)
+            var glitchRgbOffsetFraction = 0f
+            var motionColorArgb: Int? = null
+            if (timeMs >= wStart) {
+                val delta = computeMotionEffectDelta(template, overrides, timeMs, k)
+                combinedAlpha = (combinedAlpha * delta.alphaMult).coerceIn(0f, 1f)
+                wordScale *= delta.scaleMult
+                wordTranslateX += delta.dx
+                wordTranslateY += delta.dy
+                glitchRgbOffsetFraction = delta.glitchRgbOffsetFraction
+                motionColorArgb = delta.motionColorArgb
+            }
 
             states.add(
                 WordTimelineState(
@@ -537,7 +689,9 @@ object CaptionTimeline {
                     glowAlpha = glowAlpha,
                     gradientAlpha = gradientAlpha,
                     karaokeFillFraction = karaokeFillFraction,
-                    colorBlendFraction = colorBlendFraction
+                    colorBlendFraction = colorBlendFraction,
+                    glitchRgbOffsetFraction = glitchRgbOffsetFraction,
+                    motionColorArgb = motionColorArgb
                 )
             )
         }
@@ -552,6 +706,386 @@ object CaptionTimeline {
             wordStates = states,
             prevActiveWordIndex = prevActiveWordIndex,
             slidingBoxProgress = slidingBoxProgress
+        )
+    }
+
+    private fun evaluatePdfWordStatesAt(
+        group: CaptionGroup,
+        template: CaptionTemplate,
+        overrides: CaptionStyleOverrides?,
+        timeMs: Long
+    ): GroupTimelineState {
+        val wordSyncMs = overrides?.syncMs ?: group.syncMs
+        val extraGroupSyncMs = wordSyncMs - group.syncMs
+        val groupStart = (group.startMs + extraGroupSyncMs).coerceAtLeast(0L)
+        val groupEnd = (group.endMs + extraGroupSyncMs).coerceAtLeast(groupStart)
+        val contentEnd = (group.contentEndMs + extraGroupSyncMs).coerceAtLeast(groupStart)
+
+        val effectiveStarts = LongArray(group.words.size)
+        val effectiveEnds = LongArray(group.words.size)
+        for (k in group.words.indices) {
+            val w = group.words[k]
+            val shiftedStart = (w.startMs + wordSyncMs).coerceAtLeast(groupStart)
+            effectiveStarts[k] = if (k == 0) {
+                shiftedStart
+            } else {
+                maxOf(shiftedStart, effectiveStarts[k - 1] + 1L)
+            }
+            effectiveEnds[k] = maxOf(w.endMs + wordSyncMs, effectiveStarts[k] + 1L)
+        }
+
+        if (timeMs < groupStart || timeMs > groupEnd) {
+            return GroupTimelineState(
+                activeWordIndex = -1,
+                isGroupVisible = false,
+                groupAlpha = 0f,
+                groupScale = 1f,
+                groupTranslateY = 0f,
+                groupWipeFraction = 0f,
+                wordStates = group.words.indices.map { k ->
+                    WordTimelineState(
+                        wordIndex = k,
+                        visible = false,
+                        alpha = 0f,
+                        scale = 1f,
+                        translateY = 0f,
+                        translateX = 0f,
+                        wipeFraction = 0f,
+                        isActive = false,
+                        animProgress = 0f,
+                        effectiveStartMs = effectiveStarts[k],
+                        effectiveEndMs = effectiveEnds[k]
+                    )
+                }
+            )
+        }
+
+        var activeWordIndex = -1
+        for (k in group.words.indices) {
+            if (effectiveStarts[k] <= timeMs) {
+                activeWordIndex = k
+            } else {
+                break
+            }
+        }
+        val prevActiveWordIndex = if (activeWordIndex > 0) activeWordIndex - 1 else -1
+
+        val isSingleWordMode = template.groupMode == CaptionGroupMode.SINGLE_WORD ||
+            overrides?.maxWordsPerGroup == 1
+        val resolvedReveal = if (isSingleWordMode) {
+            WordRevealMode.WORD_BY_WORD
+        } else {
+            overrides?.wordReveal ?: template.wordReveal
+        }
+
+        // Compute exit fade factor if this group has a fade window
+        var exitFadeProgress = 0f
+        if (group.hasExitFade && group.exitFadeStartMs != null) {
+            val fadeStart = group.exitFadeStartMs + extraGroupSyncMs
+            val fadeDur = (template.exitFadeMs ?: (groupEnd - fadeStart)).coerceAtLeast(1L)
+            if (timeMs > fadeStart) {
+                exitFadeProgress = ((timeMs - fadeStart).toFloat() / fadeDur.toFloat()).coerceIn(0f, 1f)
+            }
+        }
+        val exitAlphaMultiplier = (1f - exitFadeProgress).coerceIn(0f, 1f)
+
+        // Halo (#12 Navy on White Halo)
+        var haloScale = 1f
+        var haloAlpha = 1f
+        var textBlurWidthFraction = 0f
+        var groupAlpha = exitAlphaMultiplier
+        if (template.haloEnabled) {
+            val elapsed = (timeMs - groupStart).coerceAtLeast(0L)
+            val enterDur = template.haloEnterMs.coerceAtLeast(1L)
+            val p = pdfEaseOut((elapsed.toFloat() / enterDur.toFloat()).coerceIn(0f, 1f))
+            haloScale = p
+            haloAlpha = exitAlphaMultiplier
+            groupAlpha = (p * exitAlphaMultiplier).coerceIn(0f, 1f)
+            textBlurWidthFraction = (template.haloBlurWidthFraction * (1f - p)).coerceAtLeast(0f)
+        }
+
+        val resolvedTransition = overrides?.highlightTransition
+
+        // Sliding box (#4 Green Box Highlight)
+        val slidingBoxTimeSinceActiveMs = if (activeWordIndex >= 0 && prevActiveWordIndex >= 0) {
+            (timeMs - effectiveStarts[activeWordIndex]).coerceAtLeast(0L)
+        } else {
+            Long.MAX_VALUE
+        }
+        val slidingBoxProgress = when {
+            resolvedTransition == HighlightTransitionMode.INSTANT -> 1f
+            resolvedTransition == HighlightTransitionMode.SMOOTH -> 1f
+            template.slidingActiveBoxMs > 0L && activeWordIndex >= 0 && prevActiveWordIndex >= 0 -> {
+                val raw = (slidingBoxTimeSinceActiveMs.toFloat() / template.slidingActiveBoxMs.toFloat()).coerceIn(0f, 1f)
+                if (template.slidingBoxUseEaseInOut) pdfEaseInOut(raw) else pdfEaseOut(raw)
+            }
+            else -> 1f
+        }
+
+        val isTypewriter = template.typewriterEffect && template.typewriterStartWithZeroChars
+        val isGlitch = template.glitchRevealMinMsPerChar > 0L
+        val blinkHalfCycle = template.typewriterCursorBlinkMs.coerceAtLeast(1L)
+        val cursorOn = isTypewriter && (((timeMs - groupStart) / blinkHalfCycle) % 2L == 0L)
+
+        var anyGlitchAppearingOrGlitching = false
+        val states = ArrayList<WordTimelineState>(group.words.size)
+
+        for (k in group.words.indices) {
+            val w = group.words[k]
+            val wStart = effectiveStarts[k]
+            val wEnd = effectiveEnds[k]
+            val isWordActive = (k == activeWordIndex)
+
+            val visible = when {
+                isSingleWordMode -> isWordActive && timeMs >= wStart
+                resolvedReveal == WordRevealMode.WORD_BY_WORD -> timeMs >= wStart
+                else -> true
+            }
+
+            if (!visible) {
+                states.add(
+                    WordTimelineState(
+                        wordIndex = k,
+                        visible = false,
+                        alpha = 0f,
+                        scale = 1f,
+                        translateY = 0f,
+                        translateX = 0f,
+                        wipeFraction = 0f,
+                        isActive = false,
+                        animProgress = 0f,
+                        effectiveStartMs = wStart,
+                        effectiveEndMs = wEnd
+                    )
+                )
+                continue
+            }
+
+            var wordAlpha = 1f
+            var wordScale = 1f
+            var wordBlur = textBlurWidthFraction
+            var wordProgress = 0f
+            var visibleCharCount: Int? = null
+            var showTypewriterCursor = false
+            var isDoneTyping = false
+            var underlineFraction = 0f
+            var multiGlowProgress = 0f
+            var colorBlendFraction = 1f
+            var glitchIndices: Set<Int> = emptySet()
+
+            val elapsedWordMs = (timeMs - wStart).coerceAtLeast(0L)
+            val nonEmojiCount = countNonEmojiGraphemes(w.text)
+
+            // 1. Typewriter with Yellow Cursor (#6)
+            if (isTypewriter) {
+                if (nonEmojiCount == 0) {
+                    visibleCharCount = null
+                    isDoneTyping = true
+                    wordProgress = 1f
+                    showTypewriterCursor = false
+                } else {
+                    val len = countGraphemes(w.text).coerceAtLeast(1)
+                    val minCharEnd = wStart + len * template.typewriterMinMsPerChar
+                    val rawEnd = maxOf(wEnd, minCharEnd)
+                    val typeEndMs = if (k < group.words.lastIndex) {
+                        minOf(rawEnd, effectiveStarts[k + 1])
+                    } else {
+                        minOf(rawEnd, contentEnd)
+                    }.coerceAtLeast(wStart + 1L)
+                    val typeDur = (typeEndMs - wStart).coerceAtLeast(1L)
+                    val frac = (elapsedWordMs.toFloat() / typeDur.toFloat()).coerceIn(0f, 1f)
+                    val revealed = kotlin.math.floor(frac * len).toInt().coerceIn(0, len)
+                    visibleCharCount = revealed
+                    isDoneTyping = revealed >= len || timeMs >= typeEndMs
+                    wordProgress = frac
+                    showTypewriterCursor = isWordActive && cursorOn
+                }
+            }
+
+            // 2. Red Glitch Spotlight (#8)
+            if (isGlitch && nonEmojiCount > 0) {
+                val len = countGraphemes(w.text).coerceAtLeast(1)
+                val minCharEnd = wStart + len * template.glitchRevealMinMsPerChar
+                val rawEnd = maxOf(wEnd, minCharEnd)
+                val revealEndMs = if (k < group.words.lastIndex) {
+                    minOf(rawEnd, effectiveStarts[k + 1])
+                } else {
+                    minOf(rawEnd, contentEnd)
+                }.coerceAtLeast(wStart + 1L)
+                val revealDur = (revealEndMs - wStart).coerceAtLeast(1L)
+                val frac = (elapsedWordMs.toFloat() / revealDur.toFloat()).coerceIn(0f, 1f)
+                val revealed = kotlin.math.floor(frac * len).toInt().coerceIn(0, len)
+                visibleCharCount = revealed
+                wordProgress = frac
+
+                val glitchWindow = template.glitchWindowMs.coerceAtLeast(1L)
+                val stepMs = revealDur.toFloat() / len.toFloat()
+                val activeGlitch = HashSet<Int>(2)
+                for (cIdx in 0 until revealed) {
+                    val revealAt = wStart + kotlin.math.ceil((cIdx + 1) * stepMs).toLong().coerceAtMost(revealDur)
+                    val sinceReveal = timeMs - revealAt
+                    if (sinceReveal in 0L until glitchWindow) {
+                        activeGlitch.add(cIdx)
+                    }
+                }
+                glitchIndices = activeGlitch
+                if ((revealed in 1 until len) || activeGlitch.isNotEmpty() || (revealed == 0 && timeMs > wStart)) {
+                    anyGlitchAppearingOrGlitching = true
+                }
+            }
+
+            // 3. Multi-layer Neon Glow (#5 Neon Yellow Word)
+            if (template.multiGlowRampMs > 0L) {
+                val rampFrac = (elapsedWordMs.toFloat() / template.multiGlowRampMs.toFloat()).coerceIn(0f, 1f)
+                val enterGlow = pdfEaseOut(rampFrac)
+                multiGlowProgress = (enterGlow * exitAlphaMultiplier).coerceIn(0f, 1f)
+                colorBlendFraction = enterGlow.coerceIn(0f, 1f)
+                wordProgress = rampFrac
+            }
+
+            // 4. Two-phase Pop Scale (#2 Rounded Pop Word, #11 Bouncy Black Word)
+            if (template.popPhase1Ms > 0L) {
+                val p1 = template.popPhase1Ms
+                val p2 = template.popPhase2Ms.coerceAtLeast(1L)
+                val totalPop = p1 + p2
+                if (elapsedWordMs < p1) {
+                    val f = pdfEaseOut(elapsedWordMs.toFloat() / p1.toFloat())
+                    wordScale = template.popScaleStart + (template.popScalePeak - template.popScaleStart) * f
+                } else if (elapsedWordMs < totalPop) {
+                    val raw2 = (elapsedWordMs - p1).toFloat() / p2.toFloat()
+                    val f = if (template.popPhase2EaseInOut) pdfEaseInOut(raw2) else pdfEaseOut(raw2)
+                    wordScale = template.popScalePeak + (1.0f - template.popScalePeak) * f
+                } else {
+                    wordScale = 1.0f
+                }
+                wordProgress = (elapsedWordMs.toFloat() / totalPop.toFloat()).coerceIn(0f, 1f)
+            }
+
+            // 5. Per-word enter blur/alpha/scale (#7 Chrome Glow Reveal, #9 Blur-In Heavy Word)
+            if (template.wordEnterDurMs > 0L) {
+                val raw = (elapsedWordMs.toFloat() / template.wordEnterDurMs.toFloat()).coerceIn(0f, 1f)
+                val p = pdfEaseOut(raw)
+                val enterBlur = template.wordEnterBlurWidthFraction * (1f - p)
+                val enterAlpha = template.wordEnterAlphaStart + (1f - template.wordEnterAlphaStart) * p
+                val enterScale = template.wordEnterScaleStart + (1f - template.wordEnterScaleStart) * p
+                wordBlur = maxOf(wordBlur, enterBlur)
+                wordAlpha *= enterAlpha
+                wordScale *= enterScale
+                wordProgress = maxOf(wordProgress, raw)
+            } else if (template.wordFadeInDurMs > 0L) {
+                // #10 Handwritten Underline (80ms fade-in per word)
+                val raw = (elapsedWordMs.toFloat() / template.wordFadeInDurMs.toFloat()).coerceIn(0f, 1f)
+                wordAlpha *= pdfEaseOut(raw)
+                wordProgress = maxOf(wordProgress, raw)
+            }
+
+            // Exit blur (#9 Blur-In Heavy Word)
+            if (exitFadeProgress > 0f && template.wordExitBlurWidthFraction > 0f) {
+                wordBlur = maxOf(wordBlur, template.wordExitBlurWidthFraction * exitFadeProgress)
+            }
+
+            // 6. Active word linear underline (#10 Handwritten Underline)
+            if (template.underlineLinearOverWordDuration && isWordActive) {
+                when (resolvedTransition) {
+                    HighlightTransitionMode.INSTANT -> {
+                        underlineFraction = 1f
+                        wordProgress = maxOf(wordProgress, 1f)
+                    }
+                    HighlightTransitionMode.SMOOTH -> {
+                        val f = pdfEaseOut((elapsedWordMs.toFloat() / 120f).coerceIn(0f, 1f))
+                        underlineFraction = f
+                        wordProgress = maxOf(wordProgress, f)
+                    }
+                    else -> {
+                        val wordDur = (wEnd - wStart).coerceAtLeast(1L)
+                        underlineFraction = (elapsedWordMs.toFloat() / wordDur.toFloat()).coerceIn(0f, 1f)
+                        wordProgress = maxOf(wordProgress, underlineFraction)
+                    }
+                }
+            }
+
+            if (isWordActive && template.multiGlowRampMs <= 0L) {
+                when (resolvedTransition) {
+                    HighlightTransitionMode.SMOOTH -> {
+                        colorBlendFraction = pdfEaseOut((elapsedWordMs.toFloat() / 120f).coerceIn(0f, 1f))
+                    }
+                    HighlightTransitionMode.INSTANT -> {
+                        colorBlendFraction = 1f
+                    }
+                    else -> Unit
+                }
+            }
+
+            var combinedAlpha = (groupAlpha * wordAlpha).coerceIn(0f, 1f)
+            var extraTranslateX = 0f
+            var extraTranslateY = 0f
+            var glitchRgbOffsetFraction = 0f
+            var motionColorArgb: Int? = null
+            if (timeMs >= wStart) {
+                val delta = computeMotionEffectDelta(template, overrides, timeMs, k)
+                combinedAlpha = (combinedAlpha * delta.alphaMult).coerceIn(0f, 1f)
+                wordScale *= delta.scaleMult
+                extraTranslateX += delta.dx
+                extraTranslateY += delta.dy
+                glitchRgbOffsetFraction = delta.glitchRgbOffsetFraction
+                motionColorArgb = delta.motionColorArgb
+            }
+
+            states.add(
+                WordTimelineState(
+                    wordIndex = k,
+                    visible = true,
+                    alpha = combinedAlpha,
+                    scale = wordScale,
+                    translateY = extraTranslateY,
+                    translateX = extraTranslateX,
+                    wipeFraction = 1f,
+                    isActive = isWordActive,
+                    animProgress = wordProgress,
+                    effectiveStartMs = wStart,
+                    effectiveEndMs = wEnd,
+                    visibleCharCount = visibleCharCount,
+                    showTypewriterCursor = showTypewriterCursor,
+                    glowAlpha = if (template.multiGlowRampMs > 0L) multiGlowProgress else 1f,
+                    gradientAlpha = if (template.gradientOnAllWords) 1f else 0f,
+                    colorBlendFraction = colorBlendFraction,
+                    blurWidthFraction = wordBlur,
+                    underlineFraction = underlineFraction,
+                    multiGlowProgress = multiGlowProgress,
+                    glitchActiveCharIndices = glitchIndices,
+                    isDoneTyping = isDoneTyping,
+                    glitchRgbOffsetFraction = glitchRgbOffsetFraction,
+                    motionColorArgb = motionColorArgb
+                )
+            )
+        }
+
+        val spotlightOpacity = if (template.spotlightEnabled) {
+            val baseOp = if (anyGlitchAppearingOrGlitching) {
+                template.spotlightActiveOpacity
+            } else {
+                template.spotlightIdleOpacity
+            }
+            (baseOp * exitAlphaMultiplier).coerceIn(0f, 1f)
+        } else {
+            0f
+        }
+
+        return GroupTimelineState(
+            activeWordIndex = activeWordIndex,
+            isGroupVisible = true,
+            groupAlpha = groupAlpha,
+            groupScale = 1f,
+            groupTranslateY = 0f,
+            groupWipeFraction = 1f,
+            wordStates = states,
+            prevActiveWordIndex = prevActiveWordIndex,
+            slidingBoxProgress = slidingBoxProgress,
+            haloScale = haloScale,
+            haloAlpha = haloAlpha,
+            textBlurWidthFraction = textBlurWidthFraction,
+            spotlightOpacity = spotlightOpacity,
+            slidingBoxTimeSinceActiveMs = slidingBoxTimeSinceActiveMs
         )
     }
 
@@ -574,6 +1108,31 @@ object CaptionTimeline {
         var count = 0
         while (it.next() != java.text.BreakIterator.DONE) {
             count++
+        }
+        return count
+    }
+
+    internal fun countNonEmojiGraphemes(text: String): Int {
+        if (text.isEmpty()) return 0
+        val it = java.text.BreakIterator.getCharacterInstance()
+        it.setText(text)
+        var start = it.first()
+        var end = it.next()
+        var count = 0
+        while (end != java.text.BreakIterator.DONE) {
+            var isEmoji = false
+            var idx = start
+            while (idx < end) {
+                val cp = Character.codePointAt(text, idx)
+                if (cp >= 0x1F000 || cp == 0xFE0F || cp == 0x20E3 || cp in 0x2600..0x27BF || cp in 0x231A..0x23FF) {
+                    isEmoji = true
+                    break
+                }
+                idx += Character.charCount(cp)
+            }
+            if (!isEmoji) count++
+            start = end
+            end = it.next()
         }
         return count
     }
@@ -612,6 +1171,8 @@ object CaptionTimingChecker {
         val effectiveSyncMs = overrides?.syncMs ?: syncMs
         val effectiveMaxWords = if (template.groupMode == CaptionGroupMode.SINGLE_WORD) {
             1
+        } else if (template.usesPdfTimingSpec) {
+            (overrides?.maxWordsPerGroup ?: wordsPerCaption ?: template.maxWords).coerceIn(1, 5)
         } else {
             (overrides?.maxWordsPerGroup ?: wordsPerCaption ?: template.maxWords).coerceIn(2, 4)
         }
@@ -685,7 +1246,7 @@ object CaptionTimingChecker {
                             details = "Group starts at ${g.startMs}ms <= previous group end ${groups[gIdx - 1].endMs}ms"
                         )
                     )
-                } else if (gapMs < CaptionGrouper.MIN_GROUP_GAP_MS) {
+                } else if (!effTemplate.usesPdfTimingSpec && gapMs < CaptionGrouper.MIN_GROUP_GAP_MS) {
                     violations.add(
                         CaptionTimingViolation(
                             wordText = g.words.firstOrNull()?.text ?: g.text,

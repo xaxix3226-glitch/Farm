@@ -58,7 +58,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
@@ -120,8 +122,9 @@ fun HookScreen(viewModel: MainViewModel) {
     val geminiAnalysis = activeClip.geminiAnalysis
     val activeLayout = activeClip.layoutOverride ?: settings.layout
     val activeOverrides = activeClip.captionStyleOverrides ?: settings.captionStyleOverrides
-    val captionTemplate = remember(settings.captionSettings.templateId) {
-        BuiltInTemplates.getById(settings.captionSettings.templateId)
+    val resolvedTemplateId = activeOverrides.templateId ?: settings.captionSettings.templateId
+    val captionTemplate = remember(resolvedTemplateId) {
+        BuiltInTemplates.getById(resolvedTemplateId)
     }
     val previewTimeMs = (currentPositionMs - activeClip.startMs).coerceAtLeast(0L)
     val clipDurationMs = (activeClip.endMs - activeClip.startMs).coerceAtLeast(100L)
@@ -335,6 +338,46 @@ fun HookScreen(viewModel: MainViewModel) {
                                 backgroundLuminance = if (resolvedAutoContrast) sampledLuminance else null,
                                 clipDurationMs = clipDurationMs
                             )
+                        }
+                        if (settings.captionSettings.enabled && hasVisibleHook && hookPlacement.boundsPx != null) {
+                            val capNorm = CaptionRenderer.computeCaptionBoundingBoxNorm(
+                                context = context,
+                                words = activeClip.words,
+                                template = captionTemplate,
+                                settings = settings.captionSettings,
+                                timeMs = previewTimeMs,
+                                frameW = size.width.toInt(),
+                                frameH = size.height.toInt(),
+                                manualBreaks = activeClip.manualBreaks,
+                                overrides = activeOverrides
+                            )
+                            val capPx = capNorm?.let {
+                                android.graphics.RectF(
+                                    it.left * size.width,
+                                    it.top * size.height,
+                                    it.right * size.width,
+                                    it.bottom * size.height
+                                )
+                            }
+                            val hookPx = hookPlacement.boundsPx
+                            if (CaptionRenderer.computeOverlapFraction(capPx, hookPx) > 0.20f) {
+                                val orangeOutline = Color(0xFFFF9500)
+                                val strokePx = Stroke(width = 2.dp.toPx())
+                                capPx?.let { r ->
+                                    drawRect(
+                                        color = orangeOutline,
+                                        topLeft = Offset(r.left, r.top),
+                                        size = Size(r.width().coerceAtLeast(1f), r.height().coerceAtLeast(1f)),
+                                        style = strokePx
+                                    )
+                                }
+                                drawRect(
+                                    color = orangeOutline,
+                                    topLeft = Offset(hookPx.left, hookPx.top),
+                                    size = Size(hookPx.width().coerceAtLeast(1f), hookPx.height().coerceAtLeast(1f)),
+                                    style = strokePx
+                                )
+                            }
                         }
                     }
 

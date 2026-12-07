@@ -104,7 +104,8 @@ object HookTitleRenderer {
             abs(hookTitle.opacity - 1.0f) > 0.001f ||
             hookTitle.durationSec != null ||
             hookTitle.entranceAnimation != HookEntranceAnimation.FADE ||
-            abs(hookTitle.positionX - 0.5f) > 0.001f
+            abs(hookTitle.positionX - 0.5f) > 0.001f ||
+            abs(hookTitle.rotationDeg) > 0.05f
     }
 
     private fun resolveRawTargetYFrac(hookTitle: HookTitle): Float {
@@ -497,12 +498,13 @@ object HookTitleRenderer {
             captionsEnabled = captionsEnabled,
             captionAvoidRectPx = captionAvoidRectPx
         )
-        val bounds = RectF(
+        val unrotated = RectF(
             res.centerX - measured.boxHalfW,
             res.centerY - measured.boxHalfH,
             res.centerX + measured.boxHalfW,
             res.centerY + measured.boxHalfH
         )
+        val bounds = rotateRectAabb(unrotated, hookTitle.rotationDeg, res.centerX, res.centerY)
         val warnMsg = if (res.hasCollisionWarning) {
             "Hook and captions overlap — drag the hook or captions, or tap None."
         } else null
@@ -512,6 +514,34 @@ object HookTitleRenderer {
             hasCollisionWarning = res.hasCollisionWarning,
             warningMessage = warnMsg
         )
+    }
+
+    private fun rotateRectAabb(rect: RectF, deg: Float, cx: Float, cy: Float): RectF {
+        if (abs(deg) <= 0.05f) return rect
+        val rad = Math.toRadians(deg.toDouble())
+        val cosA = kotlin.math.cos(rad).toFloat()
+        val sinA = kotlin.math.sin(rad).toFloat()
+        val corners = listOf(
+            rect.left to rect.top,
+            rect.right to rect.top,
+            rect.right to rect.bottom,
+            rect.left to rect.bottom
+        )
+        var minX = Float.POSITIVE_INFINITY
+        var maxX = Float.NEGATIVE_INFINITY
+        var minY = Float.POSITIVE_INFINITY
+        var maxY = Float.NEGATIVE_INFINITY
+        for ((px, py) in corners) {
+            val dx = px - cx
+            val dy = py - cy
+            val rx = cx + dx * cosA - dy * sinA
+            val ry = cy + dx * sinA + dy * cosA
+            if (rx < minX) minX = rx
+            if (rx > maxX) maxX = rx
+            if (ry < minY) minY = ry
+            if (ry > maxY) maxY = ry
+        }
+        return RectF(minX, minY, maxX, maxY)
     }
 
     /**
@@ -683,6 +713,9 @@ object HookTitleRenderer {
         if (abs(animScale - 1.0f) > 0.001f) {
             canvas.scale(animScale, animScale, centerX, centerY)
         }
+        if (abs(hookTitle.rotationDeg) > 0.05f) {
+            canvas.rotate(hookTitle.rotationDeg, centerX, centerY)
+        }
 
         textPaint.typeface = measured.typeface
         textPaint.textSize = measured.fontSizePx
@@ -702,7 +735,7 @@ object HookTitleRenderer {
         bgPaint.shader = null
         canvas.restore()
 
-        return finalRect
+        return rotateRectAabb(finalRect, hookTitle.rotationDeg, centerX, centerY)
     }
 
     private fun drawLineWithEmojiRuns(

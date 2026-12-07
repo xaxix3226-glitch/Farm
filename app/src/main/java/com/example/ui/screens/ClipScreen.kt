@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.Delete
@@ -77,6 +78,8 @@ fun ClipScreen(
     val selectedSegmentId by viewModel.selectedClipSegmentId.collectAsState()
     val canContinue by viewModel.canContinueFromClip.collectAsState()
     val clipContinueLengthMs by viewModel.clipContinueLengthMs.collectAsState()
+    val domain by viewModel.clipTimelineDomain.collectAsState()
+    val canUndo by viewModel.canUndoClipTimeline.collectAsState()
 
     val currentJob = job ?: return
     val activeClip = currentJob.clips.find { it.id == currentJob.activeClipId }
@@ -248,44 +251,86 @@ fun ClipScreen(
             }
         }
 
-        // 3. FIXED-CENTER-PLAYHEAD SCROLLING TIMELINE (visual trim & scrub)
-        ClipTimeline(
-            sourceUri = currentJob.sourceUri,
-            totalDurationMs = totalDuration,
-            sourceFps = currentJob.sourceFrameRate,
-            segments = segments,
-            selectedSegmentId = selectedSegment?.id,
-            playheadMs = currentPositionMs,
-            waveformState = waveformState,
-            thumbnailRepository = viewModel.thumbnailRepository,
-            onSelectSegment = { segId -> viewModel.selectClipSegment(segId) },
-            onSeekTo = { targetMs -> viewModel.clipPlayer.seekTo(targetMs) },
-            onScrubStart = {
-                isScrubbingTimeline = true
-                viewModel.clipPlayer.onScrubStart()
-            },
-            onScrubProgress = { targetMs ->
-                viewModel.clipPlayer.onScrubProgress(targetMs)
-            },
-            onScrubEnd = { exactMs ->
-                isScrubbingTimeline = false
-                viewModel.clipPlayer.onScrubEnd(exactMs)
-            },
-            onTrimStart = {
-                isScrubbingTimeline = true
-                viewModel.beginClipSegmentTrim()
-                viewModel.clipPlayer.onScrubStart()
-            },
-            onTrimStartEdge = { newStartMs ->
-                viewModel.trimSelectedClipSegment(newStartMs = newStartMs)
-            },
-            onTrimEndEdge = { newEndMs ->
-                viewModel.trimSelectedClipSegment(newEndMs = newEndMs)
-            },
-            onZoomChanged = { scale ->
-                timelineZoomScale = scale
+        // 3. UNDO BUTTON + FIXED-CENTER-PLAYHEAD SCROLLING TIMELINE (visual trim & scrub)
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .clickable(enabled = canUndo) { viewModel.undoClipTimelineEdit() }
+                        .testTag("clip_undo_button"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(if (canUndo) Surface else Ground)
+                            .border(
+                                width = if (canUndo) 1.5.dp else 1.dp,
+                                color = if (canUndo) Accent else DividerColor.copy(alpha = 0.4f),
+                                shape = CircleShape
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Undo,
+                            contentDescription = "Undo",
+                            tint = if (canUndo) TextPrimary else TextSecondary.copy(alpha = 0.35f),
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
             }
-        )
+
+            ClipTimeline(
+                sourceUri = currentJob.sourceUri,
+                totalDurationMs = totalDuration,
+                sourceFps = currentJob.sourceFrameRate,
+                segments = segments,
+                selectedSegmentId = selectedSegment?.id,
+                playheadMs = currentPositionMs,
+                waveformState = waveformState,
+                thumbnailRepository = viewModel.thumbnailRepository,
+                onSelectSegment = { segId -> viewModel.selectClipSegment(segId) },
+                onSeekTo = { targetMs -> viewModel.clipPlayer.seekTo(targetMs) },
+                onScrubStart = {
+                    isScrubbingTimeline = true
+                    viewModel.clipPlayer.onScrubStart()
+                },
+                onScrubProgress = { targetMs ->
+                    viewModel.clipPlayer.onScrubProgress(targetMs)
+                },
+                onScrubEnd = { exactMs ->
+                    isScrubbingTimeline = false
+                    viewModel.clipPlayer.onScrubEnd(exactMs)
+                },
+                onTrimStart = {
+                    isScrubbingTimeline = true
+                    viewModel.beginClipSegmentTrim()
+                    viewModel.clipPlayer.onScrubStart()
+                },
+                onTrimStartEdge = { newStartMs ->
+                    viewModel.trimSelectedClipSegment(newStartMs = newStartMs)
+                },
+                onTrimEndEdge = { newEndMs ->
+                    viewModel.trimSelectedClipSegment(newEndMs = newEndMs)
+                },
+                onZoomChanged = { scale ->
+                    timelineZoomScale = scale
+                },
+                domainStartMs = domain?.first ?: 0L,
+                domainEndMs = domain?.second ?: totalDuration
+            )
+        }
 
         // 4. TOOLS ROW: Split | Delete | Clean audio
         Row(

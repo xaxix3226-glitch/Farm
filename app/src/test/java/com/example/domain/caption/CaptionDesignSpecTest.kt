@@ -33,7 +33,7 @@ class CaptionDesignSpecTest {
     }
 
     @Test
-    fun builtInTemplates_containsExact16PdfTemplatesWithUniqueIdsAndVariants() {
+    fun builtInTemplates_containsExact28TemplatesWithUniqueIdsAndVariants() {
         val expectedIds = listOf(
             "creator_clean",
             "bold_outline",
@@ -50,15 +50,30 @@ class CaptionDesignSpecTest {
             "sticker",
             "retro_comic",
             "editorial_italic",
-            "calm_single_word"
+            "calm_single_word",
+            "yellow_word_highlight",
+            "rounded_pop_word",
+            "cyan_heavy_caps",
+            "green_box_highlight",
+            "neon_yellow_word",
+            "typewriter_yellow_cursor",
+            "chrome_glow_reveal",
+            "red_glitch_spotlight",
+            "blur_in_heavy_word",
+            "handwritten_underline",
+            "bouncy_black_word",
+            "navy_on_white_halo"
         )
-        assertEquals(16, BuiltInTemplates.TEMPLATES.size)
+        assertEquals(28, BuiltInTemplates.TEMPLATES.size)
         assertEquals(expectedIds, BuiltInTemplates.TEMPLATES.map { it.id })
-        assertEquals(16, BuiltInTemplates.TEMPLATES.map { it.name }.toSet().size)
+        assertEquals(28, BuiltInTemplates.TEMPLATES.map { it.name }.toSet().size)
 
         for (tpl in BuiltInTemplates.TEMPLATES) {
             assertTrue("${tpl.id} must define non-blank samplePhrase", tpl.samplePhrase.isNotBlank())
-            assertTrue("${tpl.id} must have shadow enabled for legibility", tpl.shadow)
+            assertTrue(
+                "${tpl.id} must have shadow enabled for legibility",
+                tpl.shadow || tpl.usesPdfTimingSpec
+            )
             assertNotEquals(
                 "${tpl.id} must define distinct A and B variants",
                 tpl.variantA,
@@ -104,6 +119,8 @@ class CaptionDesignSpecTest {
             FontRef.POPPINS_EXTRABOLD to "poppins_bold",
             FontRef.POPPINS_SEMIBOLD to "poppins_bold",
             FontRef.MONTSERRAT_BLACK to "montserrat_extrabold",
+            FontRef.MONTSERRAT_SEMIBOLD_ITALIC to "montserrat",
+            FontRef.FREDOKA_SEMIBOLD to "fredoka",
             FontRef.DM_SANS_MEDIUM to "dm_sans",
             FontRef.JETBRAINS_MONO_BOLD to "jetbrains_mono"
         )

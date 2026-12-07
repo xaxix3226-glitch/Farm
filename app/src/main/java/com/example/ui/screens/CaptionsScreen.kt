@@ -20,19 +20,21 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.activity.compose.BackHandler
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.CloseFullscreen
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SignalCellularAlt
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Wifi
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -59,14 +61,18 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
@@ -81,14 +87,19 @@ import androidx.compose.ui.zIndex
 import com.example.domain.caption.BuiltInTemplates
 import com.example.domain.caption.CaptionRenderer
 import com.example.domain.caption.CaptionSafeZones
+import com.example.domain.caption.HookTitleRenderer
+import com.example.domain.model.AspectRatio
 import com.example.domain.model.GeminiAnalysisStatus
 import com.example.domain.model.TranscriptionMode
 import com.example.ui.MainViewModel
 import com.example.ui.components.AspectRatioPreviewContainer
 import com.example.ui.components.CaptionsStatusBanner
+import com.example.ui.components.EditWordsSheet
+import com.example.ui.components.FullColorPickerDialog
 import com.example.ui.components.LayoutPreviewFrame
 import com.example.ui.components.TranscriptionSettingsSheet
 import com.example.ui.screens.captions.AllFontsHalfSheet
+import com.example.ui.screens.captions.ColorSlotSelection
 import com.example.ui.screens.captions.FontTabContent
 import com.example.ui.screens.captions.HighlightTabContent
 import com.example.ui.screens.captions.TemplatesTabStripContent
@@ -105,6 +116,7 @@ import com.example.ui.theme.TextSecondary
 import com.example.util.FontRepository
 import com.example.util.NetworkStatus
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 
 /**
@@ -132,6 +144,9 @@ fun CaptionsScreen(
     val pendingRegenerateClipId by viewModel.pendingRegenerateConfirmationClipId.collectAsState()
     val transcriptionKeyStatus by viewModel.transcriptionKeyStatus.collectAsState()
     val fontWarnings by FontRepository.activeFontWarnings.collectAsState()
+    val brandColors by viewModel.brandColors.collectAsState()
+    val captionCustomNotice by viewModel.captionCustomNotice.collectAsState()
+    val applyAllConfirmCount by viewModel.applyAllConfirmCount.collectAsState()
 
     val currentJob = job ?: return
     val activeClip = currentJob.clips.find { it.id == currentJob.activeClipId }
@@ -142,14 +157,21 @@ fun CaptionsScreen(
         ?: currentJob.captionStyleOverrides
         ?: currentJob.settings.captionStyleOverrides
     val activeLayout = activeClip.layoutOverride ?: currentJob.settings.layout
-    val activeTemplate = remember(settings.templateId) { BuiltInTemplates.getById(settings.templateId) }
+    val activeTemplateId = activeOverrides.templateId ?: settings.templateId
+    val activeTemplate = remember(activeTemplateId) { BuiltInTemplates.getById(activeTemplateId) }
     val hasTranscriptionKey = remember(transcriptionKeyStatus, settings.mode) {
         viewModel.hasTranscriptionApiKey()
     }
 
-    var selectedTabIndex by remember { mutableIntStateOf(0) }
+    val coroutineScope = rememberCoroutineScope()
+    var selectedTabIndex by rememberSaveable { mutableIntStateOf(0) }
     var showFontSheet by remember { mutableStateOf(false) }
-    var isFullscreenPreview by remember { mutableStateOf(false) }
+    var showEditWordsSheet by remember { mutableStateOf(false) }
+    val editWordsSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var eyedropperSlotTarget by remember { mutableStateOf<ColorSlotSelection?>(null) }
+    var eyedropperFallbackWheel by remember { mutableStateOf<ColorSlotSelection?>(null) }
+    var isPreviewExpanded by rememberSaveable { mutableStateOf(false) }
+    BackHandler(enabled = isPreviewExpanded) { isPreviewExpanded = false }
     var showTranscriptionSheet by remember { mutableStateOf(false) }
     val transcriptionSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var showManualCaptionDialog by remember { mutableStateOf(false) }
@@ -159,6 +181,27 @@ fun CaptionsScreen(
     var showCenterSnapGuide by remember { mutableStateOf(false) }
     var lastSnapActivityMs by remember { mutableLongStateOf(0L) }
     var sampledLuminance by remember(activeClip.id) { mutableStateOf<Float?>(null) }
+
+    // Look Rule 11 & Check #99: latch low-FPS fallback once triggered until playback pauses or look/glow changes
+    val recentFrameIntervalsMs = remember { ArrayDeque<Long>(6) }
+    var lastDrawNano by remember { mutableLongStateOf(0L) }
+    var consecutiveSlowAverages by remember { mutableIntStateOf(0) }
+    var isLowFpsPreview by remember { mutableStateOf(false) }
+
+    LaunchedEffect(
+        isPlaying,
+        activeTemplateId,
+        activeOverrides.lookEffectId,
+        activeOverrides.glowEnabled,
+        activeOverrides.glowStrength
+    ) {
+        isLowFpsPreview = false
+        consecutiveSlowAverages = 0
+        recentFrameIntervalsMs.clear()
+        if (!isPlaying) {
+            lastDrawNano = 0L
+        }
+    }
 
     val resolvedAutoContrast = activeOverrides.autoContrast ?: settings.autoContrast
     val currentFontId = remember(activeOverrides.fontId, settings.fontIdOverride, activeTemplate.fontRef) {
@@ -203,22 +246,13 @@ fun CaptionsScreen(
     val latestPosY by rememberUpdatedState(resolvedPosY)
     val latestSizeScale by rememberUpdatedState(resolvedSizeScale)
     val latestPreviewSize by rememberUpdatedState(previewSize)
-    val latestApplyAll by rememberUpdatedState(currentJob.studioApplyToAllClips)
 
     fun applyCaptionDragPosition(x: Float, y: Float) {
-        val (clampedX, clampedY) = CaptionSafeZones.clampCaptionPosition(x, y)
-        viewModel.updateStudioOverrides { it.copy(positionX = clampedX, positionY = clampedY) }
-        if (latestApplyAll) {
-            viewModel.setCaptionPosition(clampedX, clampedY)
-        }
+        viewModel.setCaptionPosition(x, y)
     }
 
     fun applyCaptionScale(scale: Float) {
-        val clampedScale = scale.coerceIn(0.7f, 1.5f)
-        viewModel.updateStudioOverrides { it.copy(sizeScale = clampedScale) }
-        if (latestApplyAll) {
-            viewModel.setCaptionSizeScale(clampedScale)
-        }
+        viewModel.setCaptionSizeScale(scale)
     }
 
     fun startTranscriptionFlow() {
@@ -346,131 +380,292 @@ fun CaptionsScreen(
             val halfSheetMaxHeightDp = (maxHeight * 0.44f).coerceAtLeast(180.dp)
 
             Column(modifier = Modifier.fillMaxSize()) {
-                // LIVE VIDEO PREVIEW (>= 50% of total screen height)
-                Box(
+                // LIVE VIDEO PREVIEW (centered 9:16 phone-shaped frame, collapsed or expanded)
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(previewHeightDp)
+                        .then(
+                            if (isPreviewExpanded) {
+                                Modifier.weight(1f)
+                            } else {
+                                Modifier.height(previewHeightDp)
+                            }
+                        ),
+                    horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    AspectRatioPreviewContainer(
-                        aspect = currentJob.settings.aspect,
+                    Box(
                         modifier = Modifier
-                            .fillMaxSize()
-                            .padding(horizontal = 16.dp, vertical = 4.dp),
-                        frameModifier = Modifier
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(Color(0xFF000000))
-                            .border(1.dp, Raised, RoundedCornerShape(16.dp))
-                            .onSizeChanged { previewSize = it }
-                            .testTag("captions_preview_container")
+                            .weight(1f)
+                            .fillMaxWidth()
                     ) {
-                        LayoutPreviewFrame(
-                            exoPlayer = viewModel.clipPlayer.exoPlayer,
-                            sourceUri = currentJob.sourceUri,
-                            thumbnailRepository = viewModel.thumbnailRepository,
-                            layout = activeLayout,
-                            sourceWidth = currentJob.sourceWidth,
-                            sourceHeight = currentJob.sourceHeight,
-                            aspect = currentJob.settings.aspect,
-                            isPlaying = isPlaying,
-                            currentPositionMs = currentPositionMs,
-                            onTogglePlayPause = { viewModel.clipPlayer.togglePlayPause() },
-                            showSafeZones = false,
-                            safeZoneWarning = false,
-                            sampleAutoContrastLuminance = resolvedAutoContrast,
-                            captionPosX = resolvedPosX,
-                            captionPosY = resolvedPosY,
-                            onSampledLuminance = { sampledLuminance = it },
-                            modifier = Modifier.fillMaxSize()
-                        )
-
-                        // Direct gesture layer: tap = play/pause, double-tap = reset center, 1-finger drag = move, pinch = resize
-                        Box(
+                        AspectRatioPreviewContainer(
+                            aspect = AspectRatio.NINE_SIXTEEN,
                             modifier = Modifier
                                 .fillMaxSize()
-                                .pointerInput(Unit) {
-                                    detectTapGestures(
-                                        onTap = { isFullscreenPreview = true },
-                                        onDoubleTap = {
-                                            applyCaptionDragPosition(
-                                                CaptionSafeZones.DEFAULT_SAFE_CAPTION_X,
-                                                CaptionSafeZones.DEFAULT_SAFE_CAPTION_Y
-                                            )
+                                .padding(horizontal = 16.dp, vertical = 4.dp),
+                            frameModifier = Modifier
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(Color(0xFF000000))
+                                .border(1.dp, Raised, RoundedCornerShape(16.dp))
+                                .onSizeChanged { previewSize = it }
+                                .testTag("captions_preview_container")
+                        ) {
+                            LayoutPreviewFrame(
+                                exoPlayer = viewModel.clipPlayer.exoPlayer,
+                                sourceUri = currentJob.sourceUri,
+                                thumbnailRepository = viewModel.thumbnailRepository,
+                                layout = activeLayout,
+                                sourceWidth = currentJob.sourceWidth,
+                                sourceHeight = currentJob.sourceHeight,
+                                aspect = currentJob.settings.aspect,
+                                isPlaying = isPlaying,
+                                currentPositionMs = currentPositionMs,
+                                onTogglePlayPause = { viewModel.clipPlayer.togglePlayPause() },
+                                showSafeZones = false,
+                                safeZoneWarning = false,
+                                sampleAutoContrastLuminance = resolvedAutoContrast,
+                                captionPosX = resolvedPosX,
+                                captionPosY = resolvedPosY,
+                                onSampledLuminance = { sampledLuminance = it },
+                                modifier = Modifier.fillMaxSize()
+                            )
+
+                            // Direct gesture layer: eyedropper sample OR tap = play/pause, double-tap = reset center, 1-finger drag = move, pinch = resize
+                            val latestEyedropperTarget by rememberUpdatedState(eyedropperSlotTarget)
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .pointerInput(Unit) {
+                                        detectTapGestures(
+                                            onTap = { tapOffset ->
+                                                val targetSlot = latestEyedropperTarget
+                                                if (targetSlot != null) {
+                                                    val w = size.width.toFloat().coerceAtLeast(1f)
+                                                    val h = size.height.toFloat().coerceAtLeast(1f)
+                                                    val nx = (tapOffset.x / w).coerceIn(0f, 1f)
+                                                    val ny = (tapOffset.y / h).coerceIn(0f, 1f)
+                                                    eyedropperSlotTarget = null
+                                                    coroutineScope.launch {
+                                                        val bmp = viewModel.thumbnailRepository.getFrameAt(
+                                                            currentJob.sourceUri,
+                                                            currentPositionMs,
+                                                            320,
+                                                            568
+                                                        )
+                                                        if (bmp != null && bmp.width > 0 && bmp.height > 0) {
+                                                            val px = (nx * (bmp.width - 1)).toInt().coerceIn(0, bmp.width - 1)
+                                                            val py = (ny * (bmp.height - 1)).toInt().coerceIn(0, bmp.height - 1)
+                                                            val sampled = (bmp.getPixel(px, py).toLong() and 0x00FFFFFFL) or 0xFF000000L
+                                                            if (targetSlot == ColorSlotSelection.PRIMARY) viewModel.updatePrimaryColor(sampled)
+                                                            else viewModel.updateSecondaryColor(sampled)
+                                                        } else {
+                                                            eyedropperFallbackWheel = targetSlot
+                                                        }
+                                                    }
+                                                } else {
+                                                    viewModel.clipPlayer.togglePlayPause()
+                                                }
+                                            },
+                                            onDoubleTap = {
+                                                applyCaptionDragPosition(
+                                                    CaptionSafeZones.DEFAULT_SAFE_CAPTION_X,
+                                                    CaptionSafeZones.DEFAULT_SAFE_CAPTION_Y
+                                                )
+                                            }
+                                        )
+                                    }
+                                    .pointerInput(settings.enabled) {
+                                        if (!settings.enabled) return@pointerInput
+                                        detectTransformGestures(panZoomLock = false) { _, pan, zoom, _ ->
+                                            if (pan != Offset.Zero) {
+                                                val w = latestPreviewSize.width.coerceAtLeast(1).toFloat()
+                                                val h = latestPreviewSize.height.coerceAtLeast(1).toFloat()
+                                                val (clampedX, clampedY) = CaptionSafeZones.clampCaptionPosition(
+                                                    latestPosX + pan.x / w,
+                                                    latestPosY + pan.y / h
+                                                )
+                                                val nearCenter = abs(clampedX - 0.5f) < 0.025f
+                                                showCenterSnapGuide = nearCenter
+                                                lastSnapActivityMs = System.currentTimeMillis()
+                                                applyCaptionDragPosition(
+                                                    if (nearCenter) 0.5f else clampedX,
+                                                    clampedY
+                                                )
+                                            }
+                                            if (abs(zoom - 1f) > 0.002f) {
+                                                applyCaptionScale(latestSizeScale * zoom)
+                                            }
                                         }
-                                    )
-                                }
-                                .pointerInput(settings.enabled) {
-                                    if (!settings.enabled) return@pointerInput
-                                    detectTransformGestures(panZoomLock = false) { _, pan, zoom, _ ->
-                                        if (pan != Offset.Zero) {
-                                            val w = latestPreviewSize.width.coerceAtLeast(1).toFloat()
-                                            val h = latestPreviewSize.height.coerceAtLeast(1).toFloat()
-                                            val (clampedX, clampedY) = CaptionSafeZones.clampCaptionPosition(
-                                                latestPosX + pan.x / w,
-                                                latestPosY + pan.y / h
-                                            )
-                                            val nearCenter = abs(clampedX - 0.5f) < 0.025f
-                                            showCenterSnapGuide = nearCenter
-                                            lastSnapActivityMs = System.currentTimeMillis()
-                                            applyCaptionDragPosition(
-                                                if (nearCenter) 0.5f else clampedX,
-                                                clampedY
-                                            )
+                                    }
+                            ) {
+                                Canvas(modifier = Modifier.fillMaxSize()) {
+                                    if (isPlaying) {
+                                        val nowNano = System.nanoTime()
+                                        if (lastDrawNano > 0L) {
+                                            val dtMs = ((nowNano - lastDrawNano) / 1_000_000L).coerceIn(1L, 1000L)
+                                            if (recentFrameIntervalsMs.size >= 5) recentFrameIntervalsMs.removeFirst()
+                                            recentFrameIntervalsMs.addLast(dtMs)
+                                            if (recentFrameIntervalsMs.size >= 5 && !isLowFpsPreview) {
+                                                val avgDt = recentFrameIntervalsMs.average().toFloat().coerceAtLeast(1f)
+                                                if ((1000f / avgDt) < 24f) {
+                                                    consecutiveSlowAverages++
+                                                    if (consecutiveSlowAverages >= 2) {
+                                                        isLowFpsPreview = true
+                                                    }
+                                                } else {
+                                                    consecutiveSlowAverages = 0
+                                                }
+                                            }
                                         }
-                                        if (abs(zoom - 1f) > 0.002f) {
-                                            applyCaptionScale(latestSizeScale * zoom)
+                                        lastDrawNano = nowNano
+                                    } else {
+                                        lastDrawNano = 0L
+                                    }
+
+                                    if (showCenterSnapGuide) {
+                                        drawLine(
+                                            color = Accent.copy(alpha = 0.75f),
+                                            start = Offset(size.width * 0.5f, 0f),
+                                            end = Offset(size.width * 0.5f, size.height),
+                                            strokeWidth = 2.dp.toPx()
+                                        )
+                                    }
+
+                                    val hasActiveHook = activeClip.hookTitle.enabled && activeClip.hookTitle.text.isNotBlank()
+                                    if ((settings.enabled && hasPreviewWords) || hasActiveHook) {
+                                        CaptionRenderer.drawCaptions(
+                                            context = context,
+                                            canvas = drawContext.canvas.nativeCanvas,
+                                            words = previewWords,
+                                            template = activeTemplate,
+                                            settings = settings,
+                                            timeMs = previewTimeMs,
+                                            frameW = size.width.toInt(),
+                                            frameH = size.height.toInt(),
+                                            manualBreaks = activeClip.manualBreaks,
+                                            overrides = activeOverrides,
+                                            hookTitle = activeClip.hookTitle,
+                                            backgroundLuminance = if (resolvedAutoContrast) sampledLuminance else null,
+                                            clipDurationMs = (activeClip.endMs - activeClip.startMs).coerceAtLeast(100L),
+                                            lowFpsFallback = isLowFpsPreview
+                                        )
+
+                                        // Rule 23: orange outline on both visible text items if overlapping > 20%
+                                        if (settings.enabled && hasPreviewWords && hasActiveHook) {
+                                            val capNorm = CaptionRenderer.computeCaptionBoundingBoxNorm(
+                                                context = context,
+                                                words = previewWords,
+                                                template = activeTemplate,
+                                                settings = settings,
+                                                timeMs = previewTimeMs,
+                                                frameW = size.width.toInt(),
+                                                frameH = size.height.toInt(),
+                                                manualBreaks = activeClip.manualBreaks,
+                                                overrides = activeOverrides
+                                            )
+                                            val capPx = capNorm?.let {
+                                                android.graphics.RectF(
+                                                    it.left * size.width,
+                                                    it.top * size.height,
+                                                    it.right * size.width,
+                                                    it.bottom * size.height
+                                                )
+                                            }
+                                            val hookPx = HookTitleRenderer.computeHookBoundingBoxPx(
+                                                context = context,
+                                                hookTitle = activeClip.hookTitle,
+                                                frameW = size.width.toInt(),
+                                                frameH = size.height.toInt(),
+                                                captionPosY = resolvedPosY,
+                                                captionsEnabled = true,
+                                                captionAvoidRectPx = capPx
+                                            )
+                                            if (CaptionRenderer.computeOverlapFraction(capPx, hookPx) > 0.20f) {
+                                                val orangeOutline = Color(0xFFFF9500)
+                                                val strokePx = Stroke(width = 2.dp.toPx())
+                                                capPx?.let { r ->
+                                                    drawRect(
+                                                        color = orangeOutline,
+                                                        topLeft = Offset(r.left, r.top),
+                                                        size = Size(r.width().coerceAtLeast(1f), r.height().coerceAtLeast(1f)),
+                                                        style = strokePx
+                                                    )
+                                                }
+                                                hookPx?.let { r ->
+                                                    drawRect(
+                                                        color = orangeOutline,
+                                                        topLeft = Offset(r.left, r.top),
+                                                        size = Size(r.width().coerceAtLeast(1f), r.height().coerceAtLeast(1f)),
+                                                        style = strokePx
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
                                 }
-                        ) {
-                            Canvas(modifier = Modifier.fillMaxSize()) {
-                                if (showCenterSnapGuide) {
-                                    drawLine(
-                                        color = Accent.copy(alpha = 0.75f),
-                                        start = Offset(size.width * 0.5f, 0f),
-                                        end = Offset(size.width * 0.5f, size.height),
-                                        strokeWidth = 2.dp.toPx()
-                                    )
-                                }
 
-                                val hasActiveHook = activeClip.hookTitle.enabled && activeClip.hookTitle.text.isNotBlank()
-                                if ((settings.enabled && hasPreviewWords) || hasActiveHook) {
-                                    CaptionRenderer.drawCaptions(
-                                        context = context,
-                                        canvas = drawContext.canvas.nativeCanvas,
-                                        words = previewWords,
-                                        template = activeTemplate,
-                                        settings = settings,
-                                        timeMs = previewTimeMs,
-                                        frameW = size.width.toInt(),
-                                        frameH = size.height.toInt(),
-                                        manualBreaks = activeClip.manualBreaks,
-                                        overrides = activeOverrides,
-                                        hookTitle = activeClip.hookTitle,
-                                        backgroundLuminance = if (resolvedAutoContrast) sampledLuminance else null,
-                                        clipDurationMs = (activeClip.endMs - activeClip.startMs).coerceAtLeast(100L)
-                                    )
+                                if (eyedropperSlotTarget != null) {
+                                    Row(
+                                        modifier = Modifier
+                                            .align(Alignment.BottomCenter)
+                                            .padding(bottom = 8.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(Color(0xE614161A))
+                                            .border(1.dp, Accent, RoundedCornerShape(10.dp))
+                                            .clickable { eyedropperSlotTarget = null }
+                                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = "Tap video to pick color · Cancel",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = Accent
+                                        )
+                                    }
                                 }
                             }
-                        }
 
-                        if (settings.enabled && hasPreviewWords) {
+                            // Top-right expand/collapse icon button (48dp touch target, lime square badge)
                             Box(
                                 modifier = Modifier
-                                    .align(Alignment.BottomCenter)
-                                    .padding(bottom = 8.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(Ground.copy(alpha = 0.65f))
-                                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                                    .align(Alignment.TopEnd)
+                                    .zIndex(2f)
+                                    .size(48.dp)
+                                    .clickable {
+                                        isPreviewExpanded = !isPreviewExpanded
+                                        if (isPreviewExpanded) {
+                                            showFontSheet = false
+                                        }
+                                    }
+                                    .testTag("captions_preview_expand_button"),
+                                contentAlignment = Alignment.Center
                             ) {
-                                Text(
-                                    text = "Drag to move · Pinch to resize",
-                                    fontSize = 10.sp,
-                                    color = TextSecondary
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(28.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(Accent),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = if (isPreviewExpanded) {
+                                            Icons.Default.CloseFullscreen
+                                        } else {
+                                            Icons.Default.OpenInFull
+                                        },
+                                        contentDescription = if (isPreviewExpanded) {
+                                            "Collapse preview"
+                                        } else {
+                                            "Expand preview"
+                                        },
+                                        tint = OnAccent,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
                             }
                         }
-                    }
 
                     // Floating compact status overlays (never push or shrink preview height)
                     Column(
@@ -703,13 +898,29 @@ fun CaptionsScreen(
                             GeminiAnalysisStatus.READY -> Unit
                         }
                     }
+                    }
+
+                    if (settings.enabled && hasPreviewWords) {
+                        Text(
+                            text = "Drag to move · Pinch to resize",
+                            fontSize = 10.sp,
+                            color = TextSecondary,
+                            modifier = Modifier.padding(top = 2.dp, bottom = 6.dp)
+                        )
+                    }
                 }
 
                 // 3-TAB BOTTOM PANEL: Templates | Font | Highlight
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .weight(1f)
+                        .then(
+                            if (isPreviewExpanded) {
+                                Modifier
+                            } else {
+                                Modifier.weight(1f)
+                            }
+                        )
                         .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
                         .background(Surface)
                         .border(
@@ -752,53 +963,101 @@ fun CaptionsScreen(
                         }
                     }
 
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                    ) {
-                        when (selectedTabIndex) {
-                            0 -> TemplatesTabStripContent(
-                                selectedTemplateId = settings.templateId,
-                                hasWords = hasPreviewWords,
-                                isTranscribing = clipTranscriptionState is MainViewModel.ClipTranscriptionState.Running,
-                                onSelectTemplate = { tpl -> viewModel.setCaptionTemplate(tpl.id) },
-                                onTranscribeNow = { startTranscriptionFlow() },
-                                onAddManualWords = {
-                                    manualCaptionDraft = ""
-                                    showManualCaptionDialog = true
-                                }
-                            )
+                    if (!isPreviewExpanded) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                        ) {
+                            when (selectedTabIndex) {
+                                0 -> TemplatesTabStripContent(
+                                    selectedTemplateId = activeTemplateId,
+                                    activeOverrides = activeOverrides,
+                                    previewWords = previewWords,
+                                    hasWords = hasPreviewWords,
+                                    isTranscribing = clipTranscriptionState is MainViewModel.ClipTranscriptionState.Running,
+                                    captionCustomNotice = captionCustomNotice,
+                                    onSelectTemplate = { tpl -> viewModel.setCaptionTemplate(tpl.id) },
+                                    onSelectStylePreset = { styleId -> viewModel.applyStylePreset(styleId) },
+                                    onSelectLookEffect = { effId -> viewModel.selectLookEffect(effId) },
+                                    onLookEffectStrengthChange = { str -> viewModel.setLookEffectStrength(str) },
+                                    onSelectMotionEffect = { motId -> viewModel.setMotionEffect(motId) },
+                                    onMotionIntensityChange = { intensity -> viewModel.setMotionIntensity(intensity) },
+                                    onSelectBubblePreset = { bubId -> viewModel.selectBubblePreset(bubId) },
+                                    onResetAllOverrides = { viewModel.resetAllCaptionOverrides() },
+                                    onDismissNotice = { viewModel.dismissCaptionCustomNotice() },
+                                    onTranscribeNow = { startTranscriptionFlow() },
+                                    onAddManualWords = {
+                                        manualCaptionDraft = ""
+                                        showManualCaptionDialog = true
+                                    }
+                                )
 
-                            1 -> FontTabContent(
-                                activeTemplate = activeTemplate,
-                                activeOverrides = activeOverrides,
-                                resolvedFontId = currentFontId,
-                                onSelectFont = { fontId -> viewModel.setCaptionFont(fontId) },
-                                onOpenAllFonts = { showFontSheet = true },
-                                onSelectColor = { argb -> viewModel.setCaptionTextColor(argb) },
-                                onOpacityChange = { opacity -> viewModel.setCaptionTextOpacity(opacity) },
-                                onSelectCase = { textCase -> viewModel.setCaptionTextCase(textCase) },
-                                onToggleBold = { bold -> viewModel.setCaptionBold(bold) },
-                                onToggleShadow = { enabled -> viewModel.setCaptionShadowEnabled(enabled) }
-                            )
+                                1 -> FontTabContent(
+                                    activeTemplate = activeTemplate,
+                                    activeOverrides = activeOverrides,
+                                    resolvedFontId = currentFontId,
+                                    brandColors = brandColors,
+                                    onSelectFont = { fontId -> viewModel.setCaptionFont(fontId) },
+                                    onOpenAllFonts = { showFontSheet = true },
+                                    onUpdatePrimaryColor = { argb -> viewModel.updatePrimaryColor(argb) },
+                                    onUpdatePrimaryGradient = { t, b -> viewModel.updatePrimaryGradient(t, b) },
+                                    onUpdateSecondaryColor = { argb -> viewModel.updateSecondaryColor(argb) },
+                                    onResetPrimaryColor = { viewModel.resetPrimaryColorToTemplate() },
+                                    onResetSecondaryColor = { viewModel.resetSecondaryColorToTemplate() },
+                                    onSwapPrimarySecondary = { viewModel.swapPrimarySecondary() },
+                                    onRelinkSecondary = { viewModel.relinkSecondaryToPrimary() },
+                                    onSelectPair = { p, s -> viewModel.applyColorPair(p, s) },
+                                    onSelectHighlightTransition = { mode -> viewModel.setHighlightTransition(mode) },
+                                    onSizeScaleChange = { scale -> viewModel.setCaptionSizeScale(scale) },
+                                    onOpacityChange = { opacity -> viewModel.setCaptionTextOpacity(opacity) },
+                                    onWordSpacingChange = { spacing -> viewModel.setCaptionWordSpacing(spacing) },
+                                    onLetterSpacingChange = { em -> viewModel.setCaptionLetterSpacing(em) },
+                                    onSelectCase = { textCase -> viewModel.setCaptionTextCase(textCase) },
+                                    onToggleBold = { bold -> viewModel.setCaptionBold(bold) },
+                                    onToggleItalic = { italic -> viewModel.setCaptionItalic(italic) },
+                                    onToggleShadow = { enabled -> viewModel.setCaptionShadowEnabled(enabled) },
+                                    onShadowOverride = { c, op, blur, dx, dy -> viewModel.setCaptionShadowOverride(c, op, blur, dx, dy) },
+                                    onStrokeChange = { c, w -> viewModel.setCaptionStrokeOverride(c, w) },
+                                    onGlowToggle = { en -> viewModel.setGlowEnabled(en) },
+                                    onGlowColorChange = { c -> viewModel.setGlowColor(c) },
+                                    onGlowStrengthChange = { str -> viewModel.setGlowStrength(str) },
+                                    onGlowLinkedToggle = { linked -> viewModel.setGlowLinkedToText(linked) },
+                                    onSelectBubble = { bubId -> viewModel.selectBubblePreset(bubId) },
+                                    onBackgroundChange = { c, op -> viewModel.setBackgroundColorAndOpacity(color = c, opacity = op) },
+                                    onCurveChange = { curve -> viewModel.setCaptionCurveAmount(curve) },
+                                    onAddBrandColor = { argb -> viewModel.addBrandColor(argb) },
+                                    onRemoveBrandColor = { argb -> viewModel.removeBrandColor(argb) },
+                                    onRequestEyedropper = { slot -> eyedropperSlotTarget = slot },
+                                    onResetPosition = { viewModel.resetCaptionPosition() },
+                                    onResetAllOverrides = { viewModel.resetAllCaptionOverrides() }
+                                )
 
-                            else -> HighlightTabContent(
-                                words = activeClip.words,
-                                activeTemplate = activeTemplate,
-                                activeOverrides = activeOverrides,
-                                isTranscribing = clipTranscriptionState is MainViewModel.ClipTranscriptionState.Running,
-                                onToggleWordHighlight = { wordIndex ->
-                                    viewModel.toggleWordHighlightSimple(activeClip.id, wordIndex)
-                                },
-                                onSelectHighlightColor = { argb -> viewModel.setCaptionHighlightColor(argb) },
-                                onTranscribeNow = { startTranscriptionFlow() },
-                                onAddManualWords = {
-                                    manualCaptionDraft = ""
-                                    showManualCaptionDialog = true
-                                }
-                            )
+                                else -> HighlightTabContent(
+                                    words = activeClip.words,
+                                    activeTemplate = activeTemplate,
+                                    activeOverrides = activeOverrides,
+                                    brandColors = brandColors,
+                                    isTranscribing = clipTranscriptionState is MainViewModel.ClipTranscriptionState.Running,
+                                    onToggleWordHighlight = { wordIndex ->
+                                        viewModel.toggleWordHighlightSimple(activeClip.id, wordIndex)
+                                    },
+                                    onSelectHighlightColor = { argb -> viewModel.setCaptionHighlightColor(argb) },
+                                    onSelectHighlightTransition = { mode -> viewModel.setHighlightTransition(mode) },
+                                    onAddBrandColor = { argb -> viewModel.addBrandColor(argb) },
+                                    onRemoveBrandColor = { argb -> viewModel.removeBrandColor(argb) },
+                                    onRequestEyedropper = { eyedropperSlotTarget = ColorSlotSelection.SECONDARY },
+                                    onOpenEditWordsSheet = { showEditWordsSheet = true },
+                                    onTranscribeNow = { startTranscriptionFlow() },
+                                    onAddManualWords = {
+                                        manualCaptionDraft = ""
+                                        showManualCaptionDialog = true
+                                    }
+                                )
+                            }
                         }
+                    } else {
+                        Spacer(modifier = Modifier.height(6.dp))
                     }
                 }
             }
@@ -813,100 +1072,6 @@ fun CaptionsScreen(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .zIndex(10f)
-                )
-            }
-        }
-    }
-
-    if (isFullscreenPreview) {
-        androidx.activity.compose.BackHandler { isFullscreenPreview = false }
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .zIndex(100f)
-                .background(Color.Black)
-                .testTag("captions_fullscreen_preview")
-        ) {
-            LayoutPreviewFrame(
-                exoPlayer = viewModel.clipPlayer.exoPlayer,
-                sourceUri = currentJob.sourceUri,
-                thumbnailRepository = viewModel.thumbnailRepository,
-                layout = activeLayout,
-                sourceWidth = currentJob.sourceWidth,
-                sourceHeight = currentJob.sourceHeight,
-                aspect = currentJob.settings.aspect,
-                isPlaying = isPlaying,
-                currentPositionMs = currentPositionMs,
-                onTogglePlayPause = { viewModel.clipPlayer.togglePlayPause() },
-                showSafeZones = true,
-                safeZoneWarning = false,
-                sampleAutoContrastLuminance = resolvedAutoContrast,
-                captionPosX = resolvedPosX,
-                captionPosY = resolvedPosY,
-                onSampledLuminance = { sampledLuminance = it },
-                modifier = Modifier
-                    .fillMaxSize()
-                    .pointerInput(Unit) {
-                        detectTapGestures(
-                            onTap = { viewModel.clipPlayer.togglePlayPause() }
-                        )
-                    }
-                    .pointerInput(settings.enabled) {
-                        if (!settings.enabled) return@pointerInput
-                        detectTransformGestures(panZoomLock = false) { _, pan, zoom, _ ->
-                            if (pan != Offset.Zero) {
-                                val w = previewSize.width.coerceAtLeast(1).toFloat()
-                                val h = previewSize.height.coerceAtLeast(1).toFloat()
-                                val (clampedX, clampedY) = CaptionSafeZones.clampCaptionPosition(
-                                    latestPosX + pan.x / w,
-                                    latestPosY + pan.y / h
-                                )
-                                applyCaptionDragPosition(clampedX, clampedY)
-                            }
-                            if (abs(zoom - 1f) > 0.002f) {
-                                applyCaptionScale(latestSizeScale * zoom)
-                            }
-                        }
-                    }
-            ) {
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    val hasActiveHook = activeClip.hookTitle.enabled && activeClip.hookTitle.text.isNotBlank()
-                    if ((settings.enabled && hasPreviewWords) || hasActiveHook) {
-                        CaptionRenderer.drawCaptions(
-                            context = context,
-                            canvas = drawContext.canvas.nativeCanvas,
-                            words = previewWords,
-                            template = activeTemplate,
-                            settings = settings,
-                            timeMs = previewTimeMs,
-                            frameW = size.width.toInt(),
-                            frameH = size.height.toInt(),
-                            manualBreaks = activeClip.manualBreaks,
-                            overrides = activeOverrides,
-                            hookTitle = activeClip.hookTitle,
-                            backgroundLuminance = if (resolvedAutoContrast) sampledLuminance else null,
-                            clipDurationMs = (activeClip.endMs - activeClip.startMs).coerceAtLeast(100L)
-                        )
-                    }
-                }
-            }
-
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(20.dp)
-                    .size(48.dp)
-                    .clip(androidx.compose.foundation.shape.CircleShape)
-                    .background(Ground.copy(alpha = 0.8f))
-                    .clickable { isFullscreenPreview = false }
-                    .testTag("captions_fullscreen_close_button"),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Close,
-                    contentDescription = "Exit fullscreen",
-                    tint = TextPrimary,
-                    modifier = Modifier.size(24.dp)
                 )
             }
         }
@@ -1043,6 +1208,74 @@ fun CaptionsScreen(
             onDismissMicStatus = { viewModel.dismissMicDictationStatus() },
             hasTranscriptionKey = hasTranscriptionKey,
             onOpenSettings = { viewModel.openSettings() }
+        )
+    }
+
+    if (showEditWordsSheet) {
+        EditWordsSheet(
+            words = activeClip.words,
+            onUpdateWord = { idx, updated -> viewModel.updateWord(activeClip.id, idx, updated) },
+            onDeleteWord = { idx -> viewModel.deleteWord(activeClip.id, idx) },
+            onMergeWords = { i1, i2 -> viewModel.mergeWords(activeClip.id, i1, i2) },
+            onReplaceAllWordOccurrences = { old, new -> viewModel.replaceAllWordOccurrences(activeClip.id, old, new) },
+            onReplaceSentence = { raw -> viewModel.editClipWordsAsSentence(activeClip.id, raw) },
+            onReTranscribe = {
+                showEditWordsSheet = false
+                startTranscriptionFlow()
+            },
+            onDismiss = { showEditWordsSheet = false },
+            sheetState = editWordsSheetState
+        )
+    }
+
+    eyedropperFallbackWheel?.let { slot ->
+        val initCol = if (slot == ColorSlotSelection.PRIMARY) (activeOverrides.textColor ?: activeTemplate.textColor) else (activeOverrides.highlightColor ?: activeTemplate.highlightColor)
+        FullColorPickerDialog(
+            title = if (slot == ColorSlotSelection.PRIMARY) "Pick Primary color" else "Pick Secondary color",
+            initialColor = initCol,
+            onSaveToBrandColors = { viewModel.addBrandColor(it) },
+            onColorSelected = { picked ->
+                if (slot == ColorSlotSelection.PRIMARY) viewModel.updatePrimaryColor(picked)
+                else viewModel.updateSecondaryColor(picked)
+                eyedropperFallbackWheel = null
+            },
+            onDismiss = { eyedropperFallbackWheel = null }
+        )
+    }
+
+    // Rule 18 confirmation dialog when turning ON 'Apply to all main captions' across multiple styled clips
+    applyAllConfirmCount?.let { count ->
+        AlertDialog(
+            onDismissRequest = { viewModel.dismissApplyAllConfirm() },
+            containerColor = Surface,
+            title = {
+                Text("Replace style on all captions?", fontWeight = FontWeight.Bold, color = TextPrimary)
+            },
+            text = {
+                Text(
+                    text = "Replace this style on all $count captions?",
+                    fontSize = 13.sp,
+                    color = TextSecondary
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = { viewModel.confirmApplyAllToAllClips() },
+                    colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = OnAccent),
+                    modifier = Modifier.testTag("apply_all_confirm_replace_button")
+                ) {
+                    Text("Replace", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { viewModel.dismissApplyAllConfirm() },
+                    modifier = Modifier.testTag("apply_all_confirm_cancel_button")
+                ) {
+                    Text("Cancel", color = TextSecondary)
+                }
+            },
+            modifier = Modifier.testTag("apply_all_confirm_dialog")
         )
     }
 }
