@@ -321,6 +321,8 @@ class ClipPlayer(private val context: Context) {
     }
 
     private var hasActiveVideoEffects = false
+    private val _activeVideoEffects = MutableStateFlow<List<androidx.media3.common.Effect>>(emptyList())
+    val activeVideoEffects: StateFlow<List<androidx.media3.common.Effect>> = _activeVideoEffects.asStateFlow()
 
     fun setVideoEffects(effects: List<androidx.media3.common.Effect>) {
         if (effects.isEmpty()) {
@@ -329,6 +331,7 @@ class ClipPlayer(private val context: Context) {
         }
         try {
             hasActiveVideoEffects = true
+            _activeVideoEffects.value = effects
             exoPlayer.setVideoEffects(effects)
             if (!exoPlayer.isPlaying && exoPlayer.playbackState == Player.STATE_READY) {
                 exoPlayer.seekTo(exoPlayer.currentPosition)
@@ -339,6 +342,7 @@ class ClipPlayer(private val context: Context) {
     }
 
     fun clearVideoEffects() {
+        _activeVideoEffects.value = emptyList()
         if (!hasActiveVideoEffects) return
         try {
             hasActiveVideoEffects = false

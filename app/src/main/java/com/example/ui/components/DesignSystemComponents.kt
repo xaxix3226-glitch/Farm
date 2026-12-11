@@ -249,7 +249,9 @@ fun DesignSystemSlider(
     valueText: String,
     modifier: Modifier = Modifier,
     steps: Int = 0,
-    enabled: Boolean = true
+    enabled: Boolean = true,
+    labelWidth: androidx.compose.ui.unit.Dp = 68.dp,
+    onValueChangeFinished: (() -> Unit)? = null
 ) {
     Row(
         modifier = modifier.fillMaxWidth(),
@@ -260,7 +262,8 @@ fun DesignSystemSlider(
             fontSize = 13.sp,
             fontWeight = FontWeight.Medium,
             color = if (enabled) TextSecondary else TextSecondary.copy(alpha = 0.55f),
-            modifier = Modifier.width(68.dp)
+            maxLines = 1,
+            modifier = Modifier.width(labelWidth)
         )
 
         Slider(
@@ -269,6 +272,7 @@ fun DesignSystemSlider(
             valueRange = valueRange,
             steps = steps,
             enabled = enabled,
+            onValueChangeFinished = onValueChangeFinished,
             colors = SliderDefaults.colors(
                 thumbColor = Color.White,
                 activeTrackColor = Accent,

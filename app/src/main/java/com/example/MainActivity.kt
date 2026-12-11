@@ -31,7 +31,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         super.onPause()
-        runCatching { ViewModelProvider(this)[MainViewModel::class.java].flushPersistenceSync() }
+        runCatching {
+            val viewModel = ViewModelProvider(this)[MainViewModel::class.java]
+            viewModel.clipPlayer.pause()
+            viewModel.flushPersistenceSync()
+        }
     }
 
     override fun onStop() {

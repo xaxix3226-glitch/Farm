@@ -260,7 +260,7 @@ class GeminiResilienceAndDisplayTest {
                 readHttpRequestBody(socket)
                 requestCount.incrementAndGet()
                 val valid = org.json.JSONObject.quote(
-                    """{"hooks":["Build great videos today"],"highlightWords":[{"wordIndex":1}],"emojis":[{"wordIndex":0,"emoji":"🚀"}]}"""
+                    """{"hooks":["Build great videos today","Why creators edit faster","Three cuts double retention"],"highlightWords":[{"wordIndex":1}],"emojis":[{"wordIndex":0,"emoji":"🚀"}]}"""
                 )
                 writeHttpJson(
                     socket,
@@ -297,7 +297,7 @@ class GeminiResilienceAndDisplayTest {
 
             val ready = viewModel.currentJob.value!!.clips.first().geminiAnalysis
             assertEquals(GeminiAnalysisStatus.READY, ready.status)
-            assertEquals(listOf("Build great videos today"), ready.hooks)
+            assertEquals(listOf("Build great videos today", "Why creators edit faster", "Three cuts double retention"), ready.hooks)
             assertEquals(1, requestCount.get())
         } finally {
             server.close()
@@ -328,7 +328,7 @@ class GeminiResilienceAndDisplayTest {
                         )
                     } else {
                         val valid = org.json.JSONObject.quote(
-                            """{"hooks":["Build videos faster"],"highlightWords":[{"wordIndex":0}],"emojis":[]}"""
+                            """{"hooks":["Build videos faster","Cut slow intros out","Why pacing holds viewers"],"highlightWords":[{"wordIndex":0}],"emojis":[]}"""
                         )
                         writeHttpJson(
                             socket,
@@ -372,7 +372,10 @@ class GeminiResilienceAndDisplayTest {
             }
             future.get(5, TimeUnit.SECONDS)
             assertEquals(2, requestCount.get())
-            assertEquals(listOf("Build videos faster"), viewModel.currentJob.value!!.clips.first().geminiAnalysis.hooks)
+            assertEquals(
+                listOf("Build videos faster", "Cut slow intros out", "Why pacing holds viewers"),
+                viewModel.currentJob.value!!.clips.first().geminiAnalysis.hooks
+            )
         } finally {
             server.close()
             executor.shutdownNow()
@@ -514,13 +517,13 @@ class GeminiResilienceAndDisplayTest {
         assertEquals(listOf(SuggestedEmoji(0, "🚀"), SuggestedEmoji(4, "💯")), result.emojis)
     }
 
-    // Req 15: Discards empty / >8 words / wrong-language hooks -> shows "No usable hooks" + no placeholders in export
+    // Req 15: Discards empty / >12 words / wrong-language hooks -> shows "No usable hooks" + no placeholders in export
     @Test
     fun requirement15_discardsOverlongOrWrongLanguageHooks_showsNoUsableHooks_andNeverInsertsPlaceholders() {
         val raw = """
             {
               "hooks": [
-                "One two three four five six seven eight nine ten",
+                "One two three four five six seven eight nine ten eleven twelve thirteen",
                 "Это не английский заголовок для видео",
                 ""
               ],
@@ -554,9 +557,10 @@ class GeminiResilienceAndDisplayTest {
         }
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("hook_empty_suggestions_text")
+            .performScrollTo()
             .assertIsDisplayed()
             .assertTextContains("No usable hooks")
-        composeTestRule.onNodeWithTag("hook_regenerate_button").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("hook_regenerate_button").performScrollTo().assertIsDisplayed()
 
         // Verify ClipRenderEngine has NO placeholder hook fallback when hookTitle is empty/disabled
         val job = vm.currentJob.value!!
@@ -582,7 +586,7 @@ class GeminiResilienceAndDisplayTest {
                 requestStarted.countDown()
                 releaseServer.await(5, TimeUnit.SECONDS)
                 val valid = org.json.JSONObject.quote(
-                    """{"hooks":["Single active hook"],"highlightWords":[],"emojis":[]}"""
+                    """{"hooks":["Single active hook","Second clean video hook","Third factual transcript hook"],"highlightWords":[],"emojis":[]}"""
                 )
                 writeHttpJson(
                     socket,
@@ -612,8 +616,8 @@ class GeminiResilienceAndDisplayTest {
                 }
             }
             composeTestRule.waitForIdle()
-            composeTestRule.onNodeWithTag("hook_analyzing_indicator").assertIsDisplayed()
-            composeTestRule.onNodeWithTag("hook_regenerate_button").assertIsNotEnabled()
+            composeTestRule.onNodeWithTag("hook_analyzing_indicator").performScrollTo().assertIsDisplayed()
+            composeTestRule.onNodeWithTag("hook_regenerate_button").performScrollTo().assertIsNotEnabled()
 
             releaseServer.countDown()
             waitUntil {

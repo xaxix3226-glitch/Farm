@@ -81,7 +81,7 @@ class LayoutControlsTest {
         composeTestRule.onNodeWithTag("layout_preview_crop_area").assertIsDisplayed()
         composeTestRule.onNodeWithTag("layout_preview_aspect_badge").assertIsDisplayed()
         composeTestRule.onNodeWithTag("layout_reset_button").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("layout_apply_all_switch").assertIsDisplayed()
+        composeTestRule.onAllNodesWithTag("layout_apply_all_switch").assertCountEquals(0)
         composeTestRule.onNodeWithTag("layout_safe_zones_toggle").assertIsDisplayed()
         composeTestRule.onNodeWithTag("layout_recipe_button").assertIsDisplayed()
         composeTestRule.onNodeWithTag("sharpness_badge").assertIsDisplayed()

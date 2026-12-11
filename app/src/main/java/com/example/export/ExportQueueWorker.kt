@@ -135,11 +135,16 @@ class ExportQueueWorker(
                 )
                 jobRepo.saveImmediately(updatedJob)
 
-                queueRepo.updateItemProgress(
+                val primaryOutput = renderedOutputs.firstOrNull()
+                queueRepo.updateItemOutput(
                     itemId = itemId,
                     status = QueueItemStatus.DONE,
                     progressPercent = 100,
-                    phaseMessage = "Saved"
+                    phaseMessage = "Saved",
+                    outputUriString = primaryOutput?.uriString,
+                    outputFilePath = primaryOutput?.filePath,
+                    outputDisplayName = primaryOutput?.label,
+                    savedLocation = primaryOutput?.savedLocation
                 )
                 AppErrorReporter.resolve("ExportQueueWorker")
                 Result.success()

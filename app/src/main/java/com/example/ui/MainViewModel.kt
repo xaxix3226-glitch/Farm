@@ -1,9 +1,11 @@
 package com.example.ui
 
 import android.app.Application
+import android.content.Context
 import android.content.Intent
 import android.content.IntentSender
 import android.net.Uri
+import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.model.DeviceVideo
@@ -19,17 +21,21 @@ import com.example.util.AppErrorSeverity
 import com.example.util.FontRepository
 import com.example.util.FontSelfCheckResult
 import com.example.BuildConfig
+import androidx.media3.common.Player
 import androidx.work.ExistingWorkPolicy
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
+import com.example.domain.transcription.OnDeviceTranscriptionWorker
 import com.example.data.repository.FindClipsRepository
 import com.example.domain.findclips.ClipCountOption
 import com.example.domain.findclips.ClipLengthOption
+import com.example.domain.findclips.FindClipsDiagnostics
 import com.example.domain.findclips.FindClipsJobRecord
 import com.example.domain.findclips.FindClipsJobStatus
 import com.example.domain.findclips.FindClipsStep
 import com.example.domain.findclips.FindClipsTranscriptionOption
 import com.example.domain.findclips.FindClipsWorker
+import com.example.domain.GeminiModels
 import com.example.domain.caption.ApiKeyTestResult
 import com.example.domain.caption.BuiltInTemplates
 import com.example.domain.caption.CaptionCustomizationPresets
@@ -42,6 +48,7 @@ import com.example.domain.caption.GeminiAnalysisOutcome
 import com.example.domain.caption.GeminiAnalysisWorker
 import com.example.domain.caption.GeminiClipAnalysisResult
 import com.example.domain.caption.GeminiClipAnalyzer
+import com.example.domain.caption.GeminiModelTestResult
 import com.example.domain.caption.HookTitleSuggester
 import com.example.domain.caption.TranscriptSuggestionRemapper
 import com.example.domain.job.JobDependencyMap
@@ -54,6 +61,8 @@ import com.example.domain.model.CaptionSettings
 import com.example.domain.model.CaptionStyleOverrides
 import com.example.domain.model.CaptionTemplate
 import com.example.domain.model.Clip
+import com.example.domain.model.ColorAdjustments
+import com.example.domain.model.ColorPreset
 import com.example.domain.model.GeminiAnalysisStatus
 import com.example.domain.model.GeminiClipAnalysis
 import com.example.domain.model.HighlightTransitionMode
@@ -88,6 +97,7 @@ import com.example.domain.transcription.WhisperModelManager
 import com.example.domain.transcription.WhisperProvider
 import com.example.domain.layout.SharpnessMeter
 import com.example.export.BatteryOptimizationHelper
+import com.example.export.ColorEffectFactory
 import com.example.export.ExportManager
 import com.example.export.ExportQueueItem
 import com.example.export.ExportQueueRepository
@@ -125,12 +135,15 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.transformWhile
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.lang.ref.WeakReference
 import java.util.UUID
 
 class MainViewModel internal constructor(
@@ -208,6 +221,18 @@ class MainViewModel internal constructor(
     private val _transcriptionDiagnostics = MutableStateFlow<TranscriptionDiagnostics?>(null)
     val transcriptionDiagnostics: StateFlow<TranscriptionDiagnostics?> = _transcriptionDiagnostics.asStateFlow()
 
+    enum class ClipTranscriptionStatus(val label: String) {
+        WAITING("waiting"),
+        TRANSCRIBING("transcribing"),
+        READY("ready")
+    }
+
+    private val _clipTranscriptionStatuses = MutableStateFlow<Map<String, ClipTranscriptionStatus>>(emptyMap())
+    val clipTranscriptionStatuses: StateFlow<Map<String, ClipTranscriptionStatus>> = _clipTranscriptionStatuses.asStateFlow()
+
+    private val _transcribingProjectIds = MutableStateFlow<Set<String>>(emptySet())
+    val transcribingProjectIds: StateFlow<Set<String>> = _transcribingProjectIds.asStateFlow()
+
     enum class PendingTranscriptionAction {
         TRANSCRIBE_ACTIVE_CLIP
     }
@@ -248,6 +273,9 @@ class MainViewModel internal constructor(
             val clipId: String? = null,
             val isMissingKey: Boolean = false
         ) : ClipTranscriptionState
+        data class Cancelled(
+            val clipId: String? = null
+        ) : ClipTranscriptionState
     }
 
     private data class TranscriptEditSnapshot(
@@ -265,6 +293,13 @@ class MainViewModel internal constructor(
     private val _pendingRegenerateConfirmationClipId = MutableStateFlow<String?>(null)
     val pendingRegenerateConfirmationClipId: StateFlow<String?> = _pendingRegenerateConfirmationClipId.asStateFlow()
 
+    private val settingsPrefs = application.getSharedPreferences(SETTINGS_PREFS_NAME, Context.MODE_PRIVATE)
+    private val _defaultTranscriptionMode = MutableStateFlow(loadDefaultTranscriptionMode())
+    val defaultTranscriptionMode: StateFlow<TranscriptionMode> = _defaultTranscriptionMode.asStateFlow()
+
+    private val _pendingModeSwitchTarget = MutableStateFlow<TranscriptionMode?>(null)
+    val pendingModeSwitchTarget: StateFlow<TranscriptionMode?> = _pendingModeSwitchTarget.asStateFlow()
+
     val brandColors: StateFlow<List<Long>> = BrandColorStore.brandColors
 
     private val _captionCustomNotice = MutableStateFlow<String?>(null)
@@ -280,10 +315,107 @@ class MainViewModel internal constructor(
     private val _canRedoTranscript = MutableStateFlow(false)
     val canRedoTranscript: StateFlow<Boolean> = _canRedoTranscript.asStateFlow()
 
-    private var autoTranscriptionJob: CoroutineJob? = null
-    private var transcriptionGenerationId: Long = 0L
-    private var activeTranscriptionSignature: String? = null
+    private val transcriptionJobsByProject = HashMap<String, CoroutineJob>()
+    private val transcriptionGenerationByProject = HashMap<String, Long>()
+    private val transcriptionSignatureByProject = HashMap<String, String>()
+    private val activeTranscribingClipByProject = HashMap<String, String>()
+    private val waitingClipsByProject = HashMap<String, MutableSet<String>>()
+    private val readyClipsByProject = HashMap<String, MutableSet<String>>()
+    private val failedClipsByProject = HashMap<String, MutableSet<String>>()
+    private val cancelledClipsByProject = HashMap<String, MutableSet<String>>()
+    private val latestRunningStateByProject = HashMap<String, ClipTranscriptionState.Running>()
+    private val activeOnDeviceWorkByProject = HashMap<String, Triple<String, UUID?, Long>>()
+    private val clipSaveMutexByProject = HashMap<String, Mutex>()
+
+    private val _isEditingBatchClip = MutableStateFlow(false)
+    val isEditingBatchClip: StateFlow<Boolean> = _isEditingBatchClip.asStateFlow()
+
+    private val _isColorHoldToCompare = MutableStateFlow(false)
+    val isColorHoldToCompare: StateFlow<Boolean> = _isColorHoldToCompare.asStateFlow()
+
+    private var lastColorPreviewUpdateMs: Long = 0L
+    private var colorPreviewThrottleJob: CoroutineJob? = null
+
+    private val autoTranscriptionJob: CoroutineJob?
+        get() = currentJob.value?.let { transcriptionJobsByProject[it.id] }
     private var clipRangeDirtyInClipStep: Boolean = false
+    @Volatile
+    private var userOverrodePlaybackDuringOnDeviceTranscription: Boolean = false
+    private val seenTerminalOnDeviceWorkIds = HashSet<UUID>()
+
+    private fun clipSaveMutexFor(jobId: String): Mutex = synchronized(clipSaveMutexByProject) {
+        clipSaveMutexByProject.getOrPut(jobId) { Mutex() }
+    }
+
+    private fun isProjectGenerationActive(jobId: String, genId: Long): Boolean {
+        return transcriptionGenerationByProject[jobId] == genId
+    }
+
+    private fun refreshTranscribingProjectIds() {
+        _transcribingProjectIds.value = transcriptionJobsByProject
+            .filterValues { it.isActive }
+            .keys
+            .toSet()
+    }
+
+    private fun refreshClipTranscriptionStatuses(job: Job? = currentJob.value) {
+        if (job == null) {
+            _clipTranscriptionStatuses.value = emptyMap()
+            return
+        }
+        val activeClip = activeTranscribingClipByProject[job.id]
+        val waitingSet = waitingClipsByProject[job.id].orEmpty()
+        val readySet = readyClipsByProject[job.id].orEmpty()
+        val failedSet = failedClipsByProject[job.id].orEmpty()
+        val cancelledSet = cancelledClipsByProject[job.id].orEmpty()
+        _clipTranscriptionStatuses.value = job.clips.associate { clip ->
+            val status = when {
+                activeClip == clip.id -> ClipTranscriptionStatus.TRANSCRIBING
+                waitingSet.contains(clip.id) -> ClipTranscriptionStatus.WAITING
+                clip.id in readySet -> ClipTranscriptionStatus.READY
+                clip.hasManualTranscriptEdits || clip.transcriptHash != null -> ClipTranscriptionStatus.READY
+                clip.id in failedSet || clip.id in cancelledSet -> ClipTranscriptionStatus.WAITING
+                clip.words.any { !it.outsideClip } -> ClipTranscriptionStatus.READY
+                else -> ClipTranscriptionStatus.WAITING
+            }
+            clip.id to status
+        }
+    }
+
+    private fun isOnDeviceTranscriptionActive(): Boolean {
+        val job = currentJob.value ?: return false
+        return transcriptionJobsByProject[job.id]?.isActive == true &&
+            job.settings.captionSettings.mode == TranscriptionMode.ON_DEVICE_WHISPER
+    }
+
+    private fun pausePreviewForOnDeviceTranscriptionIfNeeded() {
+        if (!userOverrodePlaybackDuringOnDeviceTranscription &&
+            (clipPlayer.isPlaying.value || clipPlayer.exoPlayer.playWhenReady)
+        ) {
+            clipPlayer.pause()
+        }
+    }
+
+    private val onDeviceTranscriptionPlayerListener = object : Player.Listener {
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (!isOnDeviceTranscriptionActive()) return
+            if (playWhenReady) {
+                if (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST) {
+                    userOverrodePlaybackDuringOnDeviceTranscription = true
+                } else if (!userOverrodePlaybackDuringOnDeviceTranscription) {
+                    clipPlayer.pause()
+                }
+            } else if (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST) {
+                userOverrodePlaybackDuringOnDeviceTranscription = false
+            }
+        }
+
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            if (isPlaying && isOnDeviceTranscriptionActive() && !userOverrodePlaybackDuringOnDeviceTranscription) {
+                clipPlayer.pause()
+            }
+        }
+    }
 
     sealed interface MicDictationState {
         data object Idle : MicDictationState
@@ -427,10 +559,23 @@ class MainViewModel internal constructor(
     private val _findClipsTranscription = MutableStateFlow(findClipsRepository.getLastTranscriptionOption())
     val findClipsTranscription: StateFlow<FindClipsTranscriptionOption> = _findClipsTranscription.asStateFlow()
 
-    private val _findClipsLength = MutableStateFlow(ClipLengthOption.MEDIUM_30_60)
-    val findClipsLength: StateFlow<ClipLengthOption> = _findClipsLength.asStateFlow()
+    private val _findClipsLengths = MutableStateFlow(setOf(ClipLengthOption.MEDIUM))
+    val findClipsLengths: StateFlow<Set<ClipLengthOption>> = _findClipsLengths.asStateFlow()
+
+    private val _findClipsLookForQuery = MutableStateFlow("")
+    val findClipsLookForQuery: StateFlow<String> = _findClipsLookForQuery.asStateFlow()
 
     val findClipsJobRecord: StateFlow<FindClipsJobRecord> = findClipsRepository.jobRecord
+    val findClipsDiagnostics: StateFlow<FindClipsDiagnostics?> = findClipsRepository.diagnostics
+
+    sealed interface GeminiQuickTestState {
+        data object Idle : GeminiQuickTestState
+        data class Testing(val modelId: String) : GeminiQuickTestState
+        data class Result(val message: String, val isSuccess: Boolean) : GeminiQuickTestState
+    }
+
+    private val _geminiQuickTestState = MutableStateFlow<GeminiQuickTestState>(GeminiQuickTestState.Idle)
+    val geminiQuickTestState: StateFlow<GeminiQuickTestState> = _geminiQuickTestState.asStateFlow()
 
     private var returnToHomeOnCloseSettings: Boolean = true
     private var returnToFindClipsStartOnCloseSettings: Boolean = false
@@ -438,6 +583,8 @@ class MainViewModel internal constructor(
     private var returnToFindClipsResultsOnCloseSettings: Boolean = false
     private var geminiKeyTestJob: CoroutineJob? = null
     private var geminiTestGenerationId: Long = 0L
+    private var geminiQuickTestJob: CoroutineJob? = null
+    private var geminiQuickTestGenerationId: Long = 0L
     private var transcriptionKeyTestJob: CoroutineJob? = null
     private var transcriptionTestGenerationId: Long = 0L
     private val geminiAnalysisJobsByClip = HashMap<String, CoroutineJob>()
@@ -499,12 +646,36 @@ class MainViewModel internal constructor(
         AppErrorReporter.init(application)
         FontRepository.registerOptionalWeights(application)
         BrandColorStore.reload(application)
+        clipPlayer.exoPlayer.addListener(onDeviceTranscriptionPlayerListener)
 
         runCatching { exportQueueRepository.markUnfinishedInterruptedOnStartup() }
 
         viewModelScope.launch {
             jobRepository.recentProjects.collect {
                 _unfinishedJob.value = jobRepository.mostRecentUnfinishedJob()
+            }
+        }
+
+        viewModelScope.launch {
+            jobRepository.currentJob.collect { job ->
+                refreshClipTranscriptionStatuses(job)
+                if (job != null) {
+                    val running = _clipTranscriptionState.value as? ClipTranscriptionState.Running
+                    if (running != null && running.clipId != null) {
+                        val isSameJob = activeTranscribingClipByProject[job.id] == running.clipId ||
+                            activeOnDeviceWorkByProject[job.id]?.first == running.clipId
+                        if (isSameJob) {
+                            val clipWords = job.clips.find { it.id == running.clipId }?.words.orEmpty()
+                            val visibleCount = clipWords.count { !it.outsideClip }
+                            val currentPartialCount = running.partialWords.count { !it.outsideClip }
+                            if (visibleCount > currentPartialCount) {
+                                val updatedRunning = running.copy(partialWords = clipWords)
+                                latestRunningStateByProject[job.id] = updatedRunning
+                                _clipTranscriptionState.value = updatedRunning
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -559,6 +730,7 @@ class MainViewModel internal constructor(
                 )
             }
             resumePendingGeminiAnalysesWithWorkManager(job)
+            syncOnDeviceTranscriptionWorkerState(jobId = job.id, clipId = activeClipIdOrNull(job))
         }
 
         // Auto-run Gemini analysis when internet connectivity returns after an offline error
@@ -634,10 +806,22 @@ class MainViewModel internal constructor(
         }
     }
 
+    private fun detachForegroundTranscriptionForProjectSwitch() {
+        userOverrodePlaybackDuringOnDeviceTranscription = false
+        _isTranscribingClip.value = false
+        _transcriptionProgress.value = 0f
+        _transcriptionStatusMessage.value = null
+        _clipTranscriptionState.value = ClipTranscriptionState.Idle
+        _clipTranscriptionStatuses.value = emptyMap()
+    }
+
     fun startNewVideoFromHome() {
-        cancelActiveTranscription(clearError = true)
+        detachForegroundTranscriptionForProjectSwitch()
         clearAllTranscriptUndoRedo()
         clipRangeDirtyInClipStep = false
+        _isEditingBatchClip.value = false
+        _isColorHoldToCompare.value = false
+        colorPreviewThrottleJob?.cancel()
         _layoutGestureHudActive.value = false
         _homeConfirmationMessage.value = null
         _selectedImportVideo.value = null
@@ -665,9 +849,12 @@ class MainViewModel internal constructor(
 
     fun resumeProjectFromHome(projectId: String) {
         val resumed = jobRepository.resumeProject(projectId) ?: return
-        cancelActiveTranscription(clearError = true)
+        detachForegroundTranscriptionForProjectSwitch()
         clearAllTranscriptUndoRedo()
         clipRangeDirtyInClipStep = false
+        _isEditingBatchClip.value = false
+        _isColorHoldToCompare.value = false
+        colorPreviewThrottleJob?.cancel()
         _layoutGestureHudActive.value = false
         _homeConfirmationMessage.value = null
         _isQueueOpen.value = false
@@ -715,8 +902,23 @@ class MainViewModel internal constructor(
             releaseClipTimelineResources()
             clipPlayer.stopAndClear()
         }
+        val isResumedRunning = transcriptionJobsByProject[resumed.id]?.isActive == true
+        _isTranscribingClip.value = isResumedRunning
+        if (isResumedRunning) {
+            latestRunningStateByProject[resumed.id]?.let { running ->
+                _clipTranscriptionState.value = running
+                _transcriptionProgress.value = running.progress
+                _transcriptionStatusMessage.value =
+                    "${running.stageLabel} ${(running.progress * 100f).toInt()}% (clip ${running.clipIndex} of ${running.totalClips})"
+            }
+        }
+        refreshClipTranscriptionStatuses(resumed)
         resumePendingGeminiAnalysesWithWorkManager(resumed)
+        syncOnDeviceTranscriptionWorkerState(jobId = resumed.id, clipId = activeClipIdOrNull(resumed))
     }
+
+    private fun activeClipIdOrNull(job: Job): String? =
+        job.clips.find { it.id == job.activeClipId }?.id ?: job.clips.firstOrNull()?.id
 
     private fun resumePendingGeminiAnalysesWithWorkManager(job: Job) {
         val apiKey = secureApiKeyStore.getGeminiApiKey().trim()
@@ -765,6 +967,20 @@ class MainViewModel internal constructor(
     }
 
     fun deleteProject(projectId: String, alsoDeleteExports: Boolean) {
+        transcriptionGenerationByProject[projectId] = (transcriptionGenerationByProject[projectId] ?: 0L) + 1L
+        transcriptionJobsByProject.remove(projectId)?.cancel()
+        transcriptionSignatureByProject.remove(projectId)
+        activeTranscribingClipByProject.remove(projectId)
+        waitingClipsByProject.remove(projectId)
+        readyClipsByProject.remove(projectId)
+        failedClipsByProject.remove(projectId)
+        cancelledClipsByProject.remove(projectId)
+        latestRunningStateByProject.remove(projectId)
+        activeOnDeviceWorkByProject.remove(projectId)?.let { (clipId, _, _) ->
+            OnDeviceTranscriptionWorker.cancelWork(getApplication(), projectId, clipId)
+        }
+        refreshTranscribingProjectIds()
+
         val outputUris = jobRepository.deleteProject(projectId)
         if (currentJob.value?.id == projectId) {
             _selectedImportVideo.value = null
@@ -784,6 +1000,9 @@ class MainViewModel internal constructor(
             cancelActiveTranscription(clearError = false)
         }
         releaseClipTimelineResources()
+        _isEditingBatchClip.value = false
+        _isColorHoldToCompare.value = false
+        colorPreviewThrottleJob?.cancel()
         _layoutGestureHudActive.value = false
         clipPlayer.pause()
         val job = currentJob.value
@@ -804,6 +1023,9 @@ class MainViewModel internal constructor(
     }
 
     fun doneToHome() {
+        _isEditingBatchClip.value = false
+        _isColorHoldToCompare.value = false
+        colorPreviewThrottleJob?.cancel()
         _layoutGestureHudActive.value = false
         clipPlayer.pause()
         val job = currentJob.value
@@ -1038,6 +1260,7 @@ class MainViewModel internal constructor(
         val job = currentJob.value ?: return
         val targetId = clipId ?: job.activeClipId.takeIf { it.isNotBlank() } ?: job.clips.firstOrNull()?.id
         setTranscriptionMode(TranscriptionMode.ON_DEVICE_WHISPER)
+        if (_pendingModeSwitchTarget.value != null) return
         val updated = currentJob.value ?: job
         if (!whisperModelManager.isModelDownloaded(updated.settings.captionSettings.quality)) {
             requestTranscriptionChooser(PendingTranscriptionAction.TRANSCRIBE_ACTIVE_CLIP, targetId)
@@ -1196,6 +1419,49 @@ class MainViewModel internal constructor(
         }
     }
 
+    fun testGeminiQuickConnection(candidateKey: String) {
+        val genId = ++geminiQuickTestGenerationId
+        geminiQuickTestJob?.cancel()
+        val clean = ApiKeyErrorFormatter.normalizePastedApiKey(candidateKey)
+        if (clean.isEmpty()) {
+            _geminiQuickTestState.value = GeminiQuickTestState.Result("Invalid key", isSuccess = false)
+            return
+        }
+        if (!networkMonitor.refresh().isOnline) {
+            _geminiQuickTestState.value = GeminiQuickTestState.Result("No internet", isSuccess = false)
+            return
+        }
+        val firstModel = GeminiModels.orderedModels().firstOrNull() ?: GeminiModels.defaultModelId
+        _geminiQuickTestState.value = GeminiQuickTestState.Testing(firstModel)
+        geminiQuickTestJob = viewModelScope.launch {
+            try {
+                when (val res = geminiClipAnalyzer.testFirstOrderedModel(clean)) {
+                    is GeminiModelTestResult.Working -> {
+                        if (genId == geminiQuickTestGenerationId) {
+                            _geminiQuickTestState.value = GeminiQuickTestState.Result(
+                                message = "Working (${res.modelId})",
+                                isSuccess = true
+                            )
+                        }
+                    }
+                    is GeminiModelTestResult.Failure -> {
+                        if (genId == geminiQuickTestGenerationId) {
+                            val msg = if (!networkMonitor.isOnline()) "No internet" else res.message
+                            _geminiQuickTestState.value = GeminiQuickTestState.Result(
+                                message = msg,
+                                isSuccess = false
+                            )
+                        }
+                    }
+                }
+            } finally {
+                if (genId == geminiQuickTestGenerationId) {
+                    geminiQuickTestJob = null
+                }
+            }
+        }
+    }
+
     fun saveTranscriptionApiKey(rawKey: String) {
         transcriptionTestGenerationId++
         transcriptionKeyTestJob?.cancel()
@@ -1223,10 +1489,17 @@ class MainViewModel internal constructor(
         transcriptionKeyTestJob = null
 
         if (wasOnlineTranscriptionRunning) {
-            transcriptionGenerationId++
-            autoTranscriptionJob?.cancel()
-            autoTranscriptionJob = null
-            activeTranscriptionSignature = null
+            val targetId = currentJob.value?.id
+            if (targetId != null) {
+                transcriptionGenerationByProject[targetId] = (transcriptionGenerationByProject[targetId] ?: 0L) + 1L
+                transcriptionJobsByProject.remove(targetId)?.cancel()
+                transcriptionSignatureByProject.remove(targetId)
+                activeTranscribingClipByProject.remove(targetId)
+                waitingClipsByProject.remove(targetId)
+                latestRunningStateByProject.remove(targetId)
+                refreshTranscribingProjectIds()
+                refreshClipTranscriptionStatuses()
+            }
             _isTranscribingClip.value = false
             _transcriptionStatusMessage.value = "Key removed"
             _clipTranscriptionState.value = ClipTranscriptionState.Error(
@@ -1546,9 +1819,16 @@ class MainViewModel internal constructor(
 
     fun openSelectedVideoInEditor() {
         val video = _selectedImportVideo.value ?: return
-        cancelActiveTranscription(clearError = true)
+        if (currentJob.value != null) {
+            cancelActiveTranscription(clearError = true)
+        } else {
+            detachForegroundTranscriptionForProjectSwitch()
+        }
         clearAllTranscriptUndoRedo()
         clipRangeDirtyInClipStep = false
+        _isEditingBatchClip.value = false
+        _isColorHoldToCompare.value = false
+        colorPreviewThrottleJob?.cancel()
         _isHomeOpen.value = false
         exportManager.resetExportState()
         val job = jobRepository.createNewJob(
@@ -1559,7 +1839,8 @@ class MainViewModel internal constructor(
             sourceHeight = video.height,
             sourceFrameRate = video.frameRate,
             sourceBitrateBps = video.bitrateBps,
-            sourceRotationDeg = video.rotationDeg
+            sourceRotationDeg = video.rotationDeg,
+            defaultTranscriptionMode = _defaultTranscriptionMode.value
         )
         clipPlayer.setSource(video.uri)
         initClipTimelineFromJob(job, resetHistory = true)
@@ -3008,15 +3289,83 @@ class MainViewModel internal constructor(
         jobRepository.updateJobAndPersistImmediately(updatedJob)
     }
 
+    private fun loadDefaultTranscriptionMode(): TranscriptionMode {
+        val saved = settingsPrefs.getString(KEY_DEFAULT_TRANSCRIPTION_MODE, null)
+        return TranscriptionMode.entries.firstOrNull { it.name == saved } ?: TranscriptionMode.ONLINE_CLOUD
+    }
+
+    fun setDefaultTranscriptionMode(mode: TranscriptionMode) {
+        settingsPrefs.edit().putString(KEY_DEFAULT_TRANSCRIPTION_MODE, mode.name).apply()
+        _defaultTranscriptionMode.value = mode
+    }
+
     fun setTranscriptionMode(mode: TranscriptionMode) {
+        val job = currentJob.value
+        val prevMode = job?.settings?.captionSettings?.mode
+        val isCaptionsStep = _currentStep.value == WizardStep.CAPTIONS || job?.currentStepId == WizardStep.CAPTIONS.id
+        val activeClip = job?.let { j ->
+            j.clips.find { it.id == j.activeClipId } ?: j.clips.firstOrNull()
+        }
+        if (isCaptionsStep &&
+            prevMode != null &&
+            prevMode != mode &&
+            activeClip != null &&
+            activeClip.hasManualTranscriptEdits &&
+            activeClip.words.isNotEmpty()
+        ) {
+            _pendingModeSwitchTarget.value = mode
+            return
+        }
+        applyTranscriptionModeChange(mode)
+    }
+
+    fun dismissModeSwitchConfirmation() {
+        _pendingModeSwitchTarget.value = null
+    }
+
+    fun confirmModeSwitchAndRetranscribe() {
+        val targetMode = _pendingModeSwitchTarget.value ?: return
+        _pendingModeSwitchTarget.value = null
+        val job = currentJob.value
+        val activeClip = job?.let { j ->
+            j.clips.find { it.id == j.activeClipId } ?: j.clips.firstOrNull()
+        }
+        if (job != null && activeClip != null) {
+            val resetClips = job.clips.map { c ->
+                if (c.id == activeClip.id) {
+                    c.copy(hasManualTranscriptEdits = false, transcriptHash = null)
+                } else c
+            }
+            jobRepository.updateJobAndPersistImmediately(job.copy(clips = resetClips))
+        }
+        applyTranscriptionModeChange(targetMode, forceChooserIfMissingModel = true)
+    }
+
+    private fun applyTranscriptionModeChange(
+        mode: TranscriptionMode,
+        forceChooserIfMissingModel: Boolean = false
+    ) {
         val prevMode = currentJob.value?.settings?.captionSettings?.mode
         val wasRunning = autoTranscriptionJob?.isActive == true
         if (prevMode != mode && wasRunning) {
             cancelActiveTranscription(clearError = true)
-        } else if (prevMode != mode && _clipTranscriptionState.value is ClipTranscriptionState.Error) {
+        } else if (prevMode != mode &&
+            (_clipTranscriptionState.value is ClipTranscriptionState.Error ||
+                _clipTranscriptionState.value is ClipTranscriptionState.Cancelled)
+        ) {
             _clipTranscriptionState.value = ClipTranscriptionState.Idle
         }
         updateCaptionSettings { it.copy(mode = mode) }
+        val latest = currentJob.value
+        if (forceChooserIfMissingModel &&
+            mode == TranscriptionMode.ON_DEVICE_WHISPER &&
+            latest != null &&
+            !whisperModelManager.isModelDownloaded(latest.settings.captionSettings.quality)
+        ) {
+            val activeId = latest.activeClipId.takeIf { it.isNotBlank() } ?: latest.clips.firstOrNull()?.id
+            requestTranscriptionChooser(PendingTranscriptionAction.TRANSCRIBE_ACTIVE_CLIP, activeId)
+            return
+        }
         if (prevMode != mode && (_currentStep.value != WizardStep.CUT && _currentStep.value != WizardStep.IMPORT || wasRunning)) {
             autoGenerateCaptionsIfNeeded(forceRestart = true)
         }
@@ -3221,15 +3570,54 @@ class MainViewModel internal constructor(
         )
     }
 
-    fun cancelActiveTranscription(clearError: Boolean = false) {
-        transcriptionGenerationId++
-        autoTranscriptionJob?.cancel()
-        autoTranscriptionJob = null
-        activeTranscriptionSignature = null
+    fun cancelActiveTranscription(clearError: Boolean = false, cancelWorkers: Boolean = true) {
+        val targetId = currentJob.value?.id
+        if (targetId != null) {
+            transcriptionGenerationByProject[targetId] = (transcriptionGenerationByProject[targetId] ?: 0L) + 1L
+            transcriptionJobsByProject.remove(targetId)?.cancel()
+            transcriptionSignatureByProject.remove(targetId)
+            val runningClip = activeTranscribingClipByProject.remove(targetId)
+            if (!runningClip.isNullOrBlank()) {
+                cancelledClipsByProject.getOrPut(targetId) { HashSet() }.add(runningClip)
+            }
+            waitingClipsByProject.remove(targetId)
+            latestRunningStateByProject.remove(targetId)
+            val workTriple = activeOnDeviceWorkByProject.remove(targetId)
+            if (cancelWorkers) {
+                if (workTriple != null) {
+                    OnDeviceTranscriptionWorker.cancelWork(getApplication(), targetId, workTriple.first)
+                } else if (transcriptionJobsByProject.isEmpty()) {
+                    OnDeviceTranscriptionWorker.cancelAllWork(getApplication())
+                }
+            }
+            refreshTranscribingProjectIds()
+            refreshClipTranscriptionStatuses()
+        } else {
+            val allProjectIds = transcriptionJobsByProject.keys.toList()
+            allProjectIds.forEach { pid ->
+                transcriptionGenerationByProject[pid] = (transcriptionGenerationByProject[pid] ?: 0L) + 1L
+                transcriptionJobsByProject.remove(pid)?.cancel()
+                transcriptionSignatureByProject.remove(pid)
+                activeTranscribingClipByProject.remove(pid)
+                waitingClipsByProject.remove(pid)
+                latestRunningStateByProject.remove(pid)
+                activeOnDeviceWorkByProject.remove(pid)
+            }
+            if (cancelWorkers) {
+                OnDeviceTranscriptionWorker.cancelAllWork(getApplication())
+            }
+            refreshTranscribingProjectIds()
+            _clipTranscriptionStatuses.value = emptyMap()
+        }
+        userOverrodePlaybackDuringOnDeviceTranscription = false
         _isTranscribingClip.value = false
-        if (clearError || _clipTranscriptionState.value is ClipTranscriptionState.Running) {
+        val runningState = _clipTranscriptionState.value as? ClipTranscriptionState.Running
+        if (clearError) {
             _clipTranscriptionState.value = ClipTranscriptionState.Idle
             _transcriptionStatusMessage.value = null
+        } else if (runningState != null) {
+            _clipTranscriptionState.value = ClipTranscriptionState.Cancelled(clipId = runningState.clipId)
+            _transcriptionStatusMessage.value = "Cancelled"
         }
     }
 
@@ -3243,12 +3631,84 @@ class MainViewModel internal constructor(
         if (!job.settings.captionSettings.enabled) return
         if (!isModelReadyForAutoTranscription(job)) return
 
+        val targetJobId = job.id
         val staleClips = job.clips.filter { clipNeedsTranscription(job, it) }
         if (staleClips.isEmpty()) {
+            val pendingBatchGemini = if (job.isBatch) {
+                job.clips.filter { c ->
+                    c.transcriptHash != null &&
+                        c.words.any { !it.outsideClip } &&
+                        c.geminiAnalysis.status == GeminiAnalysisStatus.IDLE &&
+                        c.geminiAnalysis.analyzedTranscriptHash != c.transcriptHash
+                }
+            } else {
+                emptyList()
+            }
+            if (pendingBatchGemini.isNotEmpty()) {
+                val genId = (transcriptionGenerationByProject[targetJobId] ?: 0L) + 1L
+                transcriptionGenerationByProject[targetJobId] = genId
+                transcriptionJobsByProject[targetJobId]?.cancel()
+                val pendingIds = pendingBatchGemini.map { it.id }.toMutableSet()
+                waitingClipsByProject[targetJobId] = pendingIds
+                readyClipsByProject.getOrPut(targetJobId) { HashSet() }.apply {
+                    removeAll(pendingIds)
+                    job.clips.filter { it.id !in pendingIds }.forEach { add(it.id) }
+                }
+                refreshClipTranscriptionStatuses(job)
+                val geminiSeqJob = viewModelScope.launch {
+                    try {
+                        for (c in pendingBatchGemini) {
+                            kotlin.coroutines.coroutineContext.ensureActive()
+                            waitingClipsByProject[targetJobId]?.remove(c.id)
+                            activeTranscribingClipByProject[targetJobId] = c.id
+                            if (currentJob.value?.id == targetJobId) {
+                                refreshClipTranscriptionStatuses()
+                            }
+                            launchGeminiAnalysisForClip(c.id, expectedTranscriptHash = c.transcriptHash)
+                            try {
+                                geminiAnalysisJobsByClip[c.id]?.join()
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (_: Throwable) {
+                            }
+                            if (isProjectGenerationActive(targetJobId, genId)) {
+                                if (activeTranscribingClipByProject[targetJobId] == c.id) {
+                                    activeTranscribingClipByProject.remove(targetJobId)
+                                }
+                                readyClipsByProject.getOrPut(targetJobId) { HashSet() }.add(c.id)
+                                if (currentJob.value?.id == targetJobId) {
+                                    refreshClipTranscriptionStatuses()
+                                }
+                            }
+                        }
+                    } finally {
+                        if (isProjectGenerationActive(targetJobId, genId)) {
+                            transcriptionJobsByProject.remove(targetJobId)
+                            activeTranscribingClipByProject.remove(targetJobId)
+                            waitingClipsByProject.remove(targetJobId)
+                            refreshTranscribingProjectIds()
+                            if (currentJob.value?.id == targetJobId) {
+                                refreshClipTranscriptionStatuses()
+                            }
+                        }
+                    }
+                }
+                transcriptionJobsByProject[targetJobId] = geminiSeqJob
+                refreshTranscribingProjectIds()
+                return
+            }
+
+            waitingClipsByProject.remove(targetJobId)
+            activeTranscribingClipByProject.remove(targetJobId)
+            readyClipsByProject.getOrPut(targetJobId) { HashSet() }.apply {
+                clear()
+                addAll(job.clips.map { it.id })
+            }
+            refreshClipTranscriptionStatuses(job)
             val success = buildSuccessStateForJob(job)
             _clipTranscriptionState.value = success
             _transcriptionStatusMessage.value = if (success.wordCount == 0 && success.totalJobWords == 0) {
-                "No speech detected in this clip"
+                "No speech found"
             } else {
                 "Captions ready: ${success.wordCount} words"
             }
@@ -3265,7 +3725,7 @@ class MainViewModel internal constructor(
         }
 
         val signature = buildString {
-            append(job.id).append('|').append(job.sourceUri)
+            append(targetJobId).append('|').append(job.sourceUri)
             append('|').append(job.settings.captionSettings.mode)
             append('|').append(job.settings.captionSettings.quality)
             append('|').append(job.settings.captionSettings.languageCode)
@@ -3273,59 +3733,135 @@ class MainViewModel internal constructor(
             staleClips.forEach { append('|').append(it.id).append(':').append(it.startMs).append('-').append(it.endMs) }
         }
 
-        if (!forceRestart && autoTranscriptionJob?.isActive == true && activeTranscriptionSignature == signature) {
+        val existingJob = transcriptionJobsByProject[targetJobId]
+        val existingWork = activeOnDeviceWorkByProject[targetJobId]
+        if (!forceRestart && existingJob?.isActive == true &&
+            (transcriptionSignatureByProject[targetJobId] == signature ||
+                (existingWork != null && staleClips.any { it.id == existingWork.first }))
+        ) {
             return
         }
 
-        val genId = ++transcriptionGenerationId
-        autoTranscriptionJob?.cancel()
-        activeTranscriptionSignature = signature
+        val genId = (transcriptionGenerationByProject[targetJobId] ?: 0L) + 1L
+        transcriptionGenerationByProject[targetJobId] = genId
+        transcriptionJobsByProject[targetJobId]?.cancel()
+        transcriptionSignatureByProject[targetJobId] = signature
 
+        val staleIds = staleClips.map { it.id }.toMutableSet()
+        waitingClipsByProject[targetJobId] = staleIds
+        readyClipsByProject.getOrPut(targetJobId) { HashSet() }.apply {
+            removeAll(staleIds)
+            job.clips.filter { it.id !in staleIds }.forEach { add(it.id) }
+        }
+        failedClipsByProject[targetJobId]?.removeAll(staleIds)
+        cancelledClipsByProject[targetJobId]?.removeAll(staleIds)
+        refreshClipTranscriptionStatuses(job)
+
+        val isOnDeviceMode = job.settings.captionSettings.mode == TranscriptionMode.ON_DEVICE_WHISPER
+        userOverrodePlaybackDuringOnDeviceTranscription = false
         val totalToTranscribe = staleClips.size
-        autoTranscriptionJob = viewModelScope.launch {
-            _isTranscribingClip.value = true
+        val launched = viewModelScope.launch {
+            if (currentJob.value?.id == targetJobId) {
+                _isTranscribingClip.value = true
+            }
             var allSucceeded = true
             try {
                 for (index in staleClips.indices) {
                     kotlin.coroutines.coroutineContext.ensureActive()
                     val clip = staleClips[index]
+                    waitingClipsByProject[targetJobId]?.remove(clip.id)
+                    activeTranscribingClipByProject[targetJobId] = clip.id
+                    if (currentJob.value?.id == targetJobId) {
+                        refreshClipTranscriptionStatuses()
+                    }
                     val ok = transcribeClipInternal(
+                        targetJobId = targetJobId,
                         clipId = clip.id,
                         clipIndex = index + 1,
                         totalClips = totalToTranscribe,
                         genId = genId,
-                        clearTranscriptHash = false
+                        clearTranscriptHash = false,
+                        attachExistingWorker = !forceRestart
                     )
+                    if (job.isBatch && ok) {
+                        try {
+                            geminiAnalysisJobsByClip[clip.id]?.join()
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    if (isProjectGenerationActive(targetJobId, genId)) {
+                        if (activeTranscribingClipByProject[targetJobId] == clip.id) {
+                            activeTranscribingClipByProject.remove(targetJobId)
+                        }
+                        if (ok) {
+                            readyClipsByProject.getOrPut(targetJobId) { HashSet() }.add(clip.id)
+                            failedClipsByProject[targetJobId]?.remove(clip.id)
+                            cancelledClipsByProject[targetJobId]?.remove(clip.id)
+                        } else {
+                            failedClipsByProject.getOrPut(targetJobId) { HashSet() }.add(clip.id)
+                        }
+                        if (currentJob.value?.id == targetJobId) {
+                            refreshClipTranscriptionStatuses()
+                        }
+                    }
                     if (!ok) {
                         allSucceeded = false
                         break
                     }
                 }
-                if (allSucceeded && genId == transcriptionGenerationId) {
-                    val newestJob = currentJob.value ?: job
-                    val success = buildSuccessStateForJob(newestJob)
-                    _clipTranscriptionState.value = success
-                    _transcriptionStatusMessage.value = if (success.wordCount == 0 && success.totalJobWords == 0) {
-                        "No speech detected in this clip"
-                    } else {
-                        "Captions ready: ${success.wordCount} words"
+                if (allSucceeded && isProjectGenerationActive(targetJobId, genId)) {
+                    val newestJob = jobRepository.findJobById(targetJobId) ?: job
+                    if (currentJob.value?.id == targetJobId) {
+                        val success = buildSuccessStateForJob(newestJob)
+                        _clipTranscriptionState.value = success
+                        _transcriptionStatusMessage.value = if (success.wordCount == 0 && success.totalJobWords == 0) {
+                            "No speech found"
+                        } else {
+                            "Captions ready: ${success.wordCount} words"
+                        }
                     }
                 }
             } catch (ce: CancellationException) {
-                if (genId == transcriptionGenerationId) {
-                    if (_clipTranscriptionState.value is ClipTranscriptionState.Running) {
-                        _clipTranscriptionState.value = ClipTranscriptionState.Idle
+                if (isProjectGenerationActive(targetJobId, genId)) {
+                    val cancelledClipId = activeTranscribingClipByProject.remove(targetJobId)
+                    if (!cancelledClipId.isNullOrBlank()) {
+                        cancelledClipsByProject.getOrPut(targetJobId) { HashSet() }.add(cancelledClipId)
+                    }
+                    if (currentJob.value?.id == targetJobId) {
+                        val runningState = _clipTranscriptionState.value as? ClipTranscriptionState.Running
+                        if (runningState != null) {
+                            _clipTranscriptionState.value = ClipTranscriptionState.Cancelled(clipId = runningState.clipId)
+                            _transcriptionStatusMessage.value = "Cancelled"
+                        }
+                        refreshClipTranscriptionStatuses()
                     }
                 }
                 throw ce
             } finally {
-                if (genId == transcriptionGenerationId) {
-                    _isTranscribingClip.value = false
-                    activeTranscriptionSignature = null
-                    autoTranscriptionJob = null
+                if (isProjectGenerationActive(targetJobId, genId)) {
+                    transcriptionJobsByProject.remove(targetJobId)
+                    transcriptionSignatureByProject.remove(targetJobId)
+                    activeTranscribingClipByProject.remove(targetJobId)
+                    waitingClipsByProject.remove(targetJobId)
+                    latestRunningStateByProject.remove(targetJobId)
+                    refreshTranscribingProjectIds()
+                    if (currentJob.value?.id == targetJobId) {
+                        _isTranscribingClip.value = false
+                        userOverrodePlaybackDuringOnDeviceTranscription = false
+                        refreshClipTranscriptionStatuses()
+                    }
                 }
-                whisProviderReleaseCheck()
+                if (transcriptionJobsByProject.isEmpty()) {
+                    whisProviderReleaseCheck()
+                }
             }
+        }
+        transcriptionJobsByProject[targetJobId] = launched
+        refreshTranscribingProjectIds()
+        if (isOnDeviceMode) {
+            pausePreviewForOnDeviceTranscriptionIfNeeded()
         }
     }
 
@@ -3425,6 +3961,7 @@ class MainViewModel internal constructor(
             ?: job.clips.firstOrNull()
             ?: return
 
+        val targetJobId = job.id
         if (clearTranscriptHash) {
             val resetClips = job.clips.map {
                 if (it.id == targetClip.id) it.copy(transcriptHash = null) else it
@@ -3432,56 +3969,134 @@ class MainViewModel internal constructor(
             jobRepository.updateJob(job.copy(clips = resetClips))
         }
 
-        val genId = ++transcriptionGenerationId
-        autoTranscriptionJob?.cancel()
-        activeTranscriptionSignature = "single:${targetClip.id}:${System.nanoTime()}"
+        val genId = (transcriptionGenerationByProject[targetJobId] ?: 0L) + 1L
+        transcriptionGenerationByProject[targetJobId] = genId
+        transcriptionJobsByProject[targetJobId]?.cancel()
+        transcriptionSignatureByProject[targetJobId] = "single:${targetClip.id}:${System.nanoTime()}"
+        waitingClipsByProject.remove(targetJobId)
+        readyClipsByProject[targetJobId]?.remove(targetClip.id)
+        failedClipsByProject[targetJobId]?.remove(targetClip.id)
+        cancelledClipsByProject[targetJobId]?.remove(targetClip.id)
+        activeTranscribingClipByProject[targetJobId] = targetClip.id
+        refreshClipTranscriptionStatuses()
 
-        autoTranscriptionJob = viewModelScope.launch {
-            _isTranscribingClip.value = true
+        val isOnDeviceMode = (currentJob.value ?: job).settings.captionSettings.mode == TranscriptionMode.ON_DEVICE_WHISPER
+        userOverrodePlaybackDuringOnDeviceTranscription = false
+
+        val launched = viewModelScope.launch {
+            if (currentJob.value?.id == targetJobId) {
+                _isTranscribingClip.value = true
+            }
             try {
                 val ok = transcribeClipInternal(
+                    targetJobId = targetJobId,
                     clipId = targetClip.id,
                     clipIndex = 1,
                     totalClips = 1,
                     genId = genId,
                     clearTranscriptHash = clearTranscriptHash
                 )
-                if (ok && genId == transcriptionGenerationId) {
-                    val newestJob = currentJob.value ?: job
-                    val success = buildSuccessStateForJob(newestJob)
-                    _clipTranscriptionState.value = success
-                    _transcriptionStatusMessage.value = if (success.wordCount == 0 && success.totalJobWords == 0) {
-                        "No speech detected in this clip"
+                if (isProjectGenerationActive(targetJobId, genId)) {
+                    if (activeTranscribingClipByProject[targetJobId] == targetClip.id) {
+                        activeTranscribingClipByProject.remove(targetJobId)
+                    }
+                    if (ok) {
+                        readyClipsByProject.getOrPut(targetJobId) { HashSet() }.add(targetClip.id)
+                        failedClipsByProject[targetJobId]?.remove(targetClip.id)
+                        cancelledClipsByProject[targetJobId]?.remove(targetClip.id)
+                        if (currentJob.value?.id == targetJobId) {
+                            val newestJob = jobRepository.findJobById(targetJobId) ?: job
+                            val success = buildSuccessStateForJob(newestJob)
+                            _clipTranscriptionState.value = success
+                            _transcriptionStatusMessage.value = if (success.wordCount == 0 && success.totalJobWords == 0) {
+                                "No speech found"
+                            } else {
+                                "Captions ready: ${success.wordCount} words"
+                            }
+                            refreshClipTranscriptionStatuses()
+                        }
                     } else {
-                        "Captions ready: ${success.wordCount} words"
+                        failedClipsByProject.getOrPut(targetJobId) { HashSet() }.add(targetClip.id)
+                        if (currentJob.value?.id == targetJobId) {
+                            refreshClipTranscriptionStatuses()
+                        }
                     }
                 }
             } catch (ce: CancellationException) {
-                if (genId == transcriptionGenerationId) {
-                    if (_clipTranscriptionState.value is ClipTranscriptionState.Running) {
-                        _clipTranscriptionState.value = ClipTranscriptionState.Idle
+                if (isProjectGenerationActive(targetJobId, genId)) {
+                    val cancelledClipId = activeTranscribingClipByProject.remove(targetJobId)
+                    if (!cancelledClipId.isNullOrBlank()) {
+                        cancelledClipsByProject.getOrPut(targetJobId) { HashSet() }.add(cancelledClipId)
+                    }
+                    if (currentJob.value?.id == targetJobId) {
+                        val runningState = _clipTranscriptionState.value as? ClipTranscriptionState.Running
+                        if (runningState != null) {
+                            _clipTranscriptionState.value = ClipTranscriptionState.Cancelled(clipId = runningState.clipId)
+                            _transcriptionStatusMessage.value = "Cancelled"
+                        }
+                        refreshClipTranscriptionStatuses()
                     }
                 }
                 throw ce
             } finally {
-                if (genId == transcriptionGenerationId) {
-                    _isTranscribingClip.value = false
-                    activeTranscriptionSignature = null
-                    autoTranscriptionJob = null
+                if (isProjectGenerationActive(targetJobId, genId)) {
+                    transcriptionJobsByProject.remove(targetJobId)
+                    transcriptionSignatureByProject.remove(targetJobId)
+                    activeTranscribingClipByProject.remove(targetJobId)
+                    latestRunningStateByProject.remove(targetJobId)
+                    refreshTranscribingProjectIds()
+                    if (currentJob.value?.id == targetJobId) {
+                        _isTranscribingClip.value = false
+                        userOverrodePlaybackDuringOnDeviceTranscription = false
+                        refreshClipTranscriptionStatuses()
+                    }
                 }
-                whisProviderReleaseCheck()
+                if (transcriptionJobsByProject.isEmpty()) {
+                    whisProviderReleaseCheck()
+                }
             }
+        }
+        transcriptionJobsByProject[targetJobId] = launched
+        refreshTranscribingProjectIds()
+        if (isOnDeviceMode) {
+            pausePreviewForOnDeviceTranscriptionIfNeeded()
+        }
+    }
+
+    private suspend fun saveClipUpdateToProject(
+        targetJobId: String,
+        clipId: String,
+        transformClip: (Clip, Job) -> Clip
+    ): Job? {
+        return clipSaveMutexFor(targetJobId).withLock {
+            val latest = jobRepository.findJobById(targetJobId) ?: return@withLock null
+            var changed = false
+            val updatedClips = latest.clips.map { c ->
+                if (c.id == clipId) {
+                    val next = transformClip(c, latest)
+                    if (next != c) changed = true
+                    next
+                } else {
+                    c
+                }
+            }
+            if (!changed) return@withLock latest
+            val updatedJob = latest.copy(clips = updatedClips)
+            jobRepository.saveBackgroundJobUpdate(updatedJob)
+            updatedJob
         }
     }
 
     private suspend fun transcribeClipInternal(
+        targetJobId: String,
         clipId: String,
         clipIndex: Int,
         totalClips: Int,
         genId: Long,
-        clearTranscriptHash: Boolean
+        clearTranscriptHash: Boolean,
+        attachExistingWorker: Boolean = false
     ): Boolean {
-        val latestJob = currentJob.value ?: return false
+        val latestJob = jobRepository.findJobById(targetJobId) ?: return false
         val freshClip = latestJob.clips.find { it.id == clipId } ?: return false
 
         val expectedTranscriptHash = JobDependencyMap.computeTranscriptHash(latestJob.sourceUri, freshClip, latestJob.settings)
@@ -3512,9 +4127,8 @@ class MainViewModel internal constructor(
         val paddedEnd = if (latestJob.sourceDurationMs > 0L) rawPaddedEnd.coerceAtMost(latestJob.sourceDurationMs) else rawPaddedEnd
         val totalAudioSec = ((paddedEnd - paddedStart) / 1000f).coerceAtLeast(0.1f)
 
-        if (genId == transcriptionGenerationId) {
-            _transcriptionProgress.value = 0f
-            _clipTranscriptionState.value = ClipTranscriptionState.Running(
+        if (isProjectGenerationActive(targetJobId, genId)) {
+            val initialRunning = ClipTranscriptionState.Running(
                 progress = 0f,
                 modeLabel = modeLabel,
                 clipIndex = clipIndex,
@@ -3529,7 +4143,66 @@ class MainViewModel internal constructor(
                 lastProgressAtMs = lastProgressAtMs,
                 partialWords = emptyList()
             )
-            _transcriptionStatusMessage.value = "Extracting audio... 0%"
+            latestRunningStateByProject[targetJobId] = initialRunning
+            if (currentJob.value?.id == targetJobId) {
+                _transcriptionProgress.value = 0f
+                _clipTranscriptionState.value = initialRunning
+                _transcriptionStatusMessage.value = "Extracting audio... 0%"
+            }
+        }
+
+        if (activeMode == TranscriptionMode.ON_DEVICE_WHISPER) {
+            if (currentJob.value?.id == targetJobId) {
+                pausePreviewForOnDeviceTranscriptionIfNeeded()
+            }
+            OnDeviceTranscriptionWorker.whisperProviderOverrideForTests = if (whisperProvider.hasTestHookOverrides) {
+                WeakReference(whisperProvider)
+            } else {
+                null
+            }
+            val existingActiveId = if (attachExistingWorker && !clearTranscriptHash) {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        WorkManager.getInstance(getApplication())
+                            .getWorkInfosForUniqueWork(OnDeviceTranscriptionWorker.uniqueWorkName(targetJobId, freshClip.id))
+                            .get()
+                            .firstOrNull { !it.state.isFinished }
+                            ?.id
+                    }.getOrNull()
+                }
+            } else {
+                null
+            }
+            val requestId = existingActiveId ?: run {
+                jobRepository.saveBackgroundJobUpdate(latestJob)
+                OnDeviceTranscriptionWorker.enqueue(
+                    context = getApplication(),
+                    jobId = targetJobId,
+                    clipId = freshClip.id,
+                    sourceUri = latestJob.sourceUri,
+                    paddedStartMs = paddedStart,
+                    paddedEndMs = paddedEnd,
+                    languageCode = latestJob.settings.captionSettings.languageCode,
+                    customWords = latestJob.settings.customWords,
+                    modelQuality = latestJob.settings.captionSettings.quality,
+                    expectedSourceHash = expectedSourceHash,
+                    expectedTranscriptHash = expectedTranscriptHash
+                )
+            }
+            activeOnDeviceWorkByProject[targetJobId] = Triple(freshClip.id, requestId, genId)
+            return observeOnDeviceWorker(
+                jobId = targetJobId,
+                clip = freshClip,
+                requestId = requestId,
+                modeLabel = modeLabel,
+                clipIndex = clipIndex,
+                totalClips = totalClips,
+                genId = genId,
+                startedAtMs = startedAtMs,
+                totalAudioSec = totalAudioSec,
+                expectedSourceHash = expectedSourceHash,
+                expectedTranscriptHash = expectedTranscriptHash
+            )
         }
 
         return try {
@@ -3538,7 +4211,7 @@ class MainViewModel internal constructor(
                 paddedStart = paddedStart,
                 paddedEnd = paddedEnd,
                 onProgressUpdate = { update ->
-                    if (genId == transcriptionGenerationId) {
+                    if (isProjectGenerationActive(targetJobId, genId)) {
                         val clamped = update.overallProgress.coerceIn(0f, 1f)
                         val now = System.currentTimeMillis()
                         if (kotlin.math.abs(clamped - lastProgressVal) >= 0.005f || update.partialWords != null) {
@@ -3553,20 +4226,17 @@ class MainViewModel internal constructor(
                                 clipEndMs = freshClip.endMs
                             )
                             latestPartialWords = taggedPartial
-                            val partialJob = currentJob.value
-                            if (partialJob != null && partialJob.id == latestJob.id) {
-                                val updatedClips = partialJob.clips.map { c ->
-                                    if (c.id == freshClip.id && !c.hasManualTranscriptEdits) {
+                            viewModelScope.launch {
+                                saveClipUpdateToProject(targetJobId, freshClip.id) { c, _ ->
+                                    if (!c.hasManualTranscriptEdits && c.transcriptHash == null) {
                                         c.copy(words = taggedPartial)
                                     } else {
                                         c
                                     }
                                 }
-                                jobRepository.updateJobAndPersistImmediately(partialJob.copy(clips = updatedClips))
                             }
                         }
-                        _transcriptionProgress.value = clamped
-                        _clipTranscriptionState.value = ClipTranscriptionState.Running(
+                        val runningState = ClipTranscriptionState.Running(
                             progress = clamped,
                             modeLabel = modeLabel,
                             clipIndex = clipIndex,
@@ -3581,14 +4251,19 @@ class MainViewModel internal constructor(
                             lastProgressAtMs = lastProgressAtMs,
                             partialWords = latestPartialWords
                         )
-                        _transcriptionStatusMessage.value =
-                            "${update.stage.label} ${(clamped * 100f).toInt()}% (clip $clipIndex of $totalClips)"
+                        latestRunningStateByProject[targetJobId] = runningState
+                        if (currentJob.value?.id == targetJobId) {
+                            _transcriptionProgress.value = clamped
+                            _clipTranscriptionState.value = runningState
+                            _transcriptionStatusMessage.value =
+                                "${update.stage.label} ${(clamped * 100f).toInt()}% (clip $clipIndex of $totalClips)"
+                        }
                     }
                 }
             )
 
             kotlin.coroutines.coroutineContext.ensureActive()
-            if (genId != transcriptionGenerationId) return false
+            if (!isProjectGenerationActive(targetJobId, genId)) return false
 
             val words = SentenceSnapper.tagWordsForClipBounds(
                 wordsRelativeToPaddedStart = result.words,
@@ -3597,40 +4272,37 @@ class MainViewModel internal constructor(
                 clipEndMs = freshClip.endMs
             )
 
-            val newestJob = currentJob.value ?: latestJob
-            if (newestJob.id != latestJob.id) return false
+            saveClipUpdateToProject(targetJobId, freshClip.id) { c, _ ->
+                c.copy(
+                    words = words,
+                    sourceHash = expectedSourceHash,
+                    transcriptHash = expectedTranscriptHash,
+                    hasManualTranscriptEdits = false,
+                    detectedLanguageCode = result.detectedLanguageCode,
+                    detectedLanguageConfidence = result.languageConfidence,
+                    geminiAnalysis = GeminiClipAnalysis()
+                )
+            } ?: return false
 
-            val updatedClips = newestJob.clips.map {
-                if (it.id == freshClip.id) {
-                    it.copy(
-                        words = words,
-                        sourceHash = expectedSourceHash,
-                        transcriptHash = expectedTranscriptHash,
-                        hasManualTranscriptEdits = false,
-                        detectedLanguageCode = result.detectedLanguageCode,
-                        detectedLanguageConfidence = result.languageConfidence,
-                        geminiAnalysis = GeminiClipAnalysis()
+            if (currentJob.value?.id == targetJobId) {
+                refreshTranscriptUndoRedoFlags(freshClip.id)
+                applyCurrentLayoutEffect()
+                if (words.any { !it.outsideClip }) {
+                    launchGeminiAnalysisForClip(
+                        clipId = freshClip.id,
+                        expectedTranscriptHash = expectedTranscriptHash
                     )
-                } else it
+                }
             }
-            jobRepository.updateJobAndPersistImmediately(newestJob.copy(clips = updatedClips))
-            refreshTranscriptUndoRedoFlags(freshClip.id)
-            applyCurrentLayoutEffect()
             AppErrorReporter.resolve("MainViewModel.Transcription")
             AppErrorReporter.resolve("WhisperProvider")
             AppErrorReporter.resolve("CloudTranscription")
             AppErrorReporter.resolve("AudioExtractor")
-            if (words.any { !it.outsideClip }) {
-                launchGeminiAnalysisForClip(
-                    clipId = freshClip.id,
-                    expectedTranscriptHash = expectedTranscriptHash
-                )
-            }
             true
         } catch (ce: CancellationException) {
             throw ce
         } catch (mke: MissingTranscriptionKeyException) {
-            if (genId == transcriptionGenerationId) {
+            if (isProjectGenerationActive(targetJobId, genId) && currentJob.value?.id == targetJobId) {
                 val msg = "Add your Transcription API key in Settings"
                 _transcriptionStatusMessage.value = msg
                 _clipTranscriptionState.value = ClipTranscriptionState.Error(
@@ -3645,7 +4317,7 @@ class MainViewModel internal constructor(
             val errMsg = ApiKeyErrorFormatter.redactApiKeys(ike.message)
             secureApiKeyStore.setTranscriptionTestResult(false, errMsg)
             AppErrorReporter.report("MainViewModel.Transcription", ike, errMsg)
-            if (genId == transcriptionGenerationId) {
+            if (isProjectGenerationActive(targetJobId, genId) && currentJob.value?.id == targetJobId) {
                 _transcriptionStatusMessage.value = errMsg
                 _clipTranscriptionState.value = ClipTranscriptionState.Error(
                     message = errMsg,
@@ -3659,7 +4331,7 @@ class MainViewModel internal constructor(
             val rawErr = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "Transcription failed"
             val errMsg = ApiKeyErrorFormatter.redactApiKeys(rawErr)
             AppErrorReporter.report("MainViewModel.Transcription", e, errMsg)
-            if (genId == transcriptionGenerationId) {
+            if (isProjectGenerationActive(targetJobId, genId) && currentJob.value?.id == targetJobId) {
                 _transcriptionStatusMessage.value = "Transcription error: $errMsg"
                 _clipTranscriptionState.value = ClipTranscriptionState.Error(
                     message = errMsg,
@@ -3669,6 +4341,370 @@ class MainViewModel internal constructor(
                 )
             }
             false
+        }
+    }
+
+    private suspend fun observeOnDeviceWorker(
+        jobId: String,
+        clip: Clip,
+        requestId: UUID?,
+        modeLabel: String,
+        clipIndex: Int,
+        totalClips: Int,
+        genId: Long,
+        startedAtMs: Long,
+        totalAudioSec: Float,
+        expectedSourceHash: String,
+        expectedTranscriptHash: String
+    ): Boolean {
+        val workManager = WorkManager.getInstance(getApplication())
+        val uniqueName = OnDeviceTranscriptionWorker.uniqueWorkName(jobId, clip.id)
+        var terminalWorkInfo: WorkInfo? = null
+        var lastProgressAtMs = startedAtMs
+        var lastProgressVal = -1f
+
+        workManager.getWorkInfosForUniqueWorkFlow(uniqueName)
+            .transformWhile { infos ->
+                val info = if (requestId != null) {
+                    infos.firstOrNull { it.id == requestId }
+                } else {
+                    infos.firstOrNull { !it.state.isFinished } ?: infos.firstOrNull()
+                }
+                if (info != null) {
+                    emit(info)
+                    !info.state.isFinished
+                } else {
+                    true
+                }
+            }
+            .collect { info ->
+                if (!isProjectGenerationActive(jobId, genId)) return@collect
+                if (!info.state.isFinished) {
+                    if (currentJob.value?.id == jobId) {
+                        pausePreviewForOnDeviceTranscriptionIfNeeded()
+                    }
+                    val p = info.progress
+                    val progressFloat = p.getFloat(OnDeviceTranscriptionWorker.KEY_PROGRESS_FLOAT, 0f).coerceIn(0f, 1f)
+                    val stageEnumName = p.getString(OnDeviceTranscriptionWorker.KEY_STAGE_ENUM)
+                    val stage = stageEnumName?.let { name ->
+                        TranscriptionStage.entries.firstOrNull { it.name == name }
+                    } ?: TranscriptionStage.EXTRACT_AUDIO
+                    val transcribedSec = p.getFloat(OnDeviceTranscriptionWorker.KEY_TRANSCRIBED_SEC, 0f)
+                    val progressTotalSec = p.getFloat(OnDeviceTranscriptionWorker.KEY_TOTAL_SEC, totalAudioSec)
+                        .takeIf { it > 0f } ?: totalAudioSec
+                    val isGranular = p.getBoolean(OnDeviceTranscriptionWorker.KEY_IS_GRANULAR, true)
+                    val partialWords = jobRepository.findJobById(jobId)?.clips?.find { it.id == clip.id }?.words.orEmpty()
+                    val now = System.currentTimeMillis()
+                    if (kotlin.math.abs(progressFloat - lastProgressVal) >= 0.005f || partialWords.isNotEmpty()) {
+                        lastProgressAtMs = now
+                        lastProgressVal = progressFloat
+                    }
+                    val runningState = ClipTranscriptionState.Running(
+                        progress = progressFloat,
+                        modeLabel = modeLabel,
+                        clipIndex = clipIndex,
+                        totalClips = totalClips,
+                        clipId = clip.id,
+                        stage = stage,
+                        stageLabel = stage.label,
+                        transcribedAudioSec = transcribedSec,
+                        totalAudioSec = progressTotalSec,
+                        isGranular = isGranular,
+                        startedAtMs = startedAtMs,
+                        lastProgressAtMs = lastProgressAtMs,
+                        partialWords = partialWords
+                    )
+                    latestRunningStateByProject[jobId] = runningState
+                    if (currentJob.value?.id == jobId) {
+                        _transcriptionProgress.value = progressFloat
+                        _clipTranscriptionState.value = runningState
+                        _transcriptionStatusMessage.value =
+                            "${stage.label} ${(progressFloat * 100f).toInt()}% (clip $clipIndex of $totalClips)"
+                    }
+                } else {
+                    terminalWorkInfo = info
+                }
+            }
+
+        kotlin.coroutines.coroutineContext.ensureActive()
+        if (!isProjectGenerationActive(jobId, genId)) return false
+
+        val trackedWork = activeOnDeviceWorkByProject[jobId]
+        if (trackedWork != null && trackedWork.first == clip.id && trackedWork.third == genId) {
+            activeOnDeviceWorkByProject.remove(jobId)
+        }
+
+        val terminal = terminalWorkInfo ?: return false
+        seenTerminalOnDeviceWorkIds.add(terminal.id)
+
+        return when (terminal.state) {
+            WorkInfo.State.SUCCEEDED -> {
+                val out = terminal.outputData
+                val detectedLang = out.getString(OnDeviceTranscriptionWorker.KEY_DETECTED_LANG)
+                    ?.takeIf { it.isNotBlank() }
+                val langConf = out.getFloat(OnDeviceTranscriptionWorker.KEY_LANG_CONFIDENCE, -1f)
+                    .takeIf { it >= 0f }
+                val wordCountDiag = out.getInt(OnDeviceTranscriptionWorker.KEY_WORD_COUNT, 0)
+                if (currentJob.value?.id == jobId) {
+                    _transcriptionDiagnostics.value = TranscriptionDiagnostics(
+                        speedRatio = out.getFloat(OnDeviceTranscriptionWorker.KEY_DIAG_SPEED_RATIO, 0f),
+                        modelUsed = out.getString(OnDeviceTranscriptionWorker.KEY_DIAG_MODEL_USED).orEmpty(),
+                        peakMemoryMb = out.getLong(OnDeviceTranscriptionWorker.KEY_DIAG_PEAK_MEM_MB, 0L),
+                        wordCount = wordCountDiag,
+                        detectedLanguageCode = detectedLang,
+                        languageConfidence = langConf
+                    )
+                }
+
+                val diskJob = withContext(Dispatchers.IO) { jobRepository.findPersistedJobById(jobId) }
+                val diskClip = diskJob?.clips?.find { it.id == clip.id }
+                if (diskClip != null) {
+                    saveClipUpdateToProject(jobId, clip.id) { existingClip, _ ->
+                        if (existingClip.transcriptHash != diskClip.transcriptHash ||
+                            existingClip.words != diskClip.words
+                        ) {
+                            diskClip
+                        } else {
+                            existingClip
+                        }
+                    }
+                }
+
+                val syncedClip = (jobRepository.findJobById(jobId) ?: diskJob)?.clips?.find { it.id == clip.id } ?: clip
+                val resolvedHash = syncedClip.transcriptHash ?: expectedTranscriptHash
+                if (currentJob.value?.id == jobId) {
+                    refreshTranscriptUndoRedoFlags(clip.id)
+                    applyCurrentLayoutEffect()
+                    if (syncedClip.words.any { !it.outsideClip }) {
+                        launchGeminiAnalysisForClip(
+                            clipId = clip.id,
+                            expectedTranscriptHash = resolvedHash
+                        )
+                    }
+                }
+                AppErrorReporter.resolve("MainViewModel.Transcription")
+                AppErrorReporter.resolve("WhisperProvider")
+                AppErrorReporter.resolve("CloudTranscription")
+                AppErrorReporter.resolve("AudioExtractor")
+                true
+            }
+
+            WorkInfo.State.FAILED -> {
+                val errMsg = terminal.outputData.getString(OnDeviceTranscriptionWorker.KEY_ERROR_MESSAGE)
+                    ?.takeIf { it.isNotBlank() }
+                    ?: "On-device transcription failed"
+                if (currentJob.value?.id == jobId) {
+                    _transcriptionStatusMessage.value = "Transcription error: $errMsg"
+                    _clipTranscriptionState.value = ClipTranscriptionState.Error(
+                        message = errMsg,
+                        attemptedMode = TranscriptionMode.ON_DEVICE_WHISPER,
+                        clipId = clip.id,
+                        isMissingKey = false
+                    )
+                }
+                false
+            }
+
+            WorkInfo.State.CANCELLED -> {
+                throw CancellationException("On-device transcription cancelled")
+            }
+
+            else -> false
+        }
+    }
+
+    fun syncOnDeviceTranscriptionWorkerState(jobId: String? = null, clipId: String? = null) {
+        val job = currentJob.value ?: return
+        if (jobId != null && job.id != jobId) return
+        val targetJobId = job.id
+        if (transcriptionJobsByProject[targetJobId]?.isActive == true) return
+        val targetClip = (clipId?.let { id -> job.clips.find { it.id == id } })
+            ?: job.clips.find { it.id == job.activeClipId }
+            ?: job.clips.firstOrNull()
+            ?: return
+        val uniqueName = OnDeviceTranscriptionWorker.uniqueWorkName(targetJobId, targetClip.id)
+        val genSnapshot = transcriptionGenerationByProject[targetJobId] ?: 0L
+
+        viewModelScope.launch {
+            val infos = withContext(Dispatchers.IO) {
+                runCatching {
+                    WorkManager.getInstance(getApplication()).getWorkInfosForUniqueWork(uniqueName).get()
+                }.getOrElse { emptyList() }
+            }
+            if ((transcriptionGenerationByProject[targetJobId] ?: 0L) != genSnapshot ||
+                transcriptionJobsByProject[targetJobId]?.isActive == true
+            ) return@launch
+            val current = currentJob.value ?: return@launch
+            if (current.id != targetJobId) return@launch
+
+            val activeInfo = infos.firstOrNull { !it.state.isFinished }
+            if (activeInfo != null) {
+                val attachGenId = (transcriptionGenerationByProject[targetJobId] ?: 0L) + 1L
+                transcriptionGenerationByProject[targetJobId] = attachGenId
+                transcriptionJobsByProject[targetJobId]?.cancel()
+                transcriptionSignatureByProject[targetJobId] = "worker:${targetJobId}:${targetClip.id}"
+                activeOnDeviceWorkByProject[targetJobId] = Triple(targetClip.id, activeInfo.id, attachGenId)
+                activeTranscribingClipByProject[targetJobId] = targetClip.id
+                readyClipsByProject[targetJobId]?.remove(targetClip.id)
+                refreshClipTranscriptionStatuses(current)
+                userOverrodePlaybackDuringOnDeviceTranscription = false
+                val langTag = if (current.settings.captionSettings.languageCode == TranscriptionLanguages.AUTO_DETECT_CODE) {
+                    "Auto"
+                } else {
+                    TranscriptionLanguages.displayNameFor(current.settings.captionSettings.languageCode)
+                }
+                val modeLabel = "On-device (${current.settings.captionSettings.quality}) • $langTag"
+                val paddedStart = (targetClip.startMs - SentenceSnapper.PADDING_MS).coerceAtLeast(0L)
+                val rawPaddedEnd = targetClip.endMs + SentenceSnapper.PADDING_MS
+                val paddedEnd = if (current.sourceDurationMs > 0L) rawPaddedEnd.coerceAtMost(current.sourceDurationMs) else rawPaddedEnd
+                val totalAudioSec = ((paddedEnd - paddedStart) / 1000f).coerceAtLeast(0.1f)
+                val expectedSourceHash = JobDependencyMap.computeSourceHash(current.sourceUri, targetClip)
+                val expectedTranscriptHash = JobDependencyMap.computeTranscriptHash(current.sourceUri, targetClip, current.settings)
+
+                val launched = viewModelScope.launch {
+                    if (currentJob.value?.id == targetJobId) {
+                        _isTranscribingClip.value = true
+                    }
+                    try {
+                        val ok = observeOnDeviceWorker(
+                            jobId = targetJobId,
+                            clip = targetClip,
+                            requestId = activeInfo.id,
+                            modeLabel = modeLabel,
+                            clipIndex = 1,
+                            totalClips = 1,
+                            genId = attachGenId,
+                            startedAtMs = System.currentTimeMillis(),
+                            totalAudioSec = totalAudioSec,
+                            expectedSourceHash = expectedSourceHash,
+                            expectedTranscriptHash = expectedTranscriptHash
+                        )
+                        if (isProjectGenerationActive(targetJobId, attachGenId)) {
+                            if (activeTranscribingClipByProject[targetJobId] == targetClip.id) {
+                                activeTranscribingClipByProject.remove(targetJobId)
+                            }
+                            if (ok) {
+                                readyClipsByProject.getOrPut(targetJobId) { HashSet() }.add(targetClip.id)
+                                if (currentJob.value?.id == targetJobId) {
+                                    val newestJob = jobRepository.findJobById(targetJobId) ?: current
+                                    val success = buildSuccessStateForJob(newestJob)
+                                    _clipTranscriptionState.value = success
+                                    _transcriptionStatusMessage.value = if (success.wordCount == 0 && success.totalJobWords == 0) {
+                                        "No speech found"
+                                    } else {
+                                        "Captions ready: ${success.wordCount} words"
+                                    }
+                                    refreshClipTranscriptionStatuses()
+                                }
+                            } else {
+                                failedClipsByProject.getOrPut(targetJobId) { HashSet() }.add(targetClip.id)
+                                if (currentJob.value?.id == targetJobId) {
+                                    refreshClipTranscriptionStatuses()
+                                }
+                            }
+                        }
+                    } catch (ce: CancellationException) {
+                        if (isProjectGenerationActive(targetJobId, attachGenId)) {
+                            val cancelledClipId = activeTranscribingClipByProject.remove(targetJobId)
+                            if (!cancelledClipId.isNullOrBlank()) {
+                                cancelledClipsByProject.getOrPut(targetJobId) { HashSet() }.add(cancelledClipId)
+                            }
+                            if (currentJob.value?.id == targetJobId) {
+                                val runningState = _clipTranscriptionState.value as? ClipTranscriptionState.Running
+                                if (runningState != null) {
+                                    _clipTranscriptionState.value = ClipTranscriptionState.Cancelled(clipId = runningState.clipId)
+                                    _transcriptionStatusMessage.value = "Cancelled"
+                                }
+                                refreshClipTranscriptionStatuses()
+                            }
+                        }
+                        throw ce
+                    } finally {
+                        if (isProjectGenerationActive(targetJobId, attachGenId)) {
+                            transcriptionJobsByProject.remove(targetJobId)
+                            transcriptionSignatureByProject.remove(targetJobId)
+                            activeTranscribingClipByProject.remove(targetJobId)
+                            latestRunningStateByProject.remove(targetJobId)
+                            refreshTranscribingProjectIds()
+                            if (currentJob.value?.id == targetJobId) {
+                                _isTranscribingClip.value = false
+                                userOverrodePlaybackDuringOnDeviceTranscription = false
+                                refreshClipTranscriptionStatuses()
+                            }
+                        }
+                    }
+                }
+                transcriptionJobsByProject[targetJobId] = launched
+                refreshTranscribingProjectIds()
+                if (current.settings.captionSettings.mode == TranscriptionMode.ON_DEVICE_WHISPER) {
+                    pausePreviewForOnDeviceTranscriptionIfNeeded()
+                }
+                return@launch
+            }
+
+            val latestTerminal = infos.lastOrNull { it.state.isFinished } ?: return@launch
+            if (latestTerminal.state == WorkInfo.State.SUCCEEDED) {
+                val diskJob = withContext(Dispatchers.IO) { jobRepository.findPersistedJobById(targetJobId) }
+                val diskClip = diskJob?.clips?.find { it.id == targetClip.id }
+                val needsJobUpdate = diskClip != null &&
+                    diskClip.transcriptHash != null &&
+                    (targetClip.transcriptHash != diskClip.transcriptHash || targetClip.words != diskClip.words)
+                val needsStateSync = diskClip != null &&
+                    diskClip.transcriptHash != null &&
+                    !seenTerminalOnDeviceWorkIds.contains(latestTerminal.id) &&
+                    _clipTranscriptionState.value == ClipTranscriptionState.Idle
+                if (needsJobUpdate || needsStateSync) {
+                    val syncedJob = if (needsJobUpdate) {
+                        current.copy(
+                            clips = current.clips.map { if (it.id == targetClip.id) diskClip!! else it }
+                        ).also { jobRepository.updateJobAndPersistImmediately(it) }
+                    } else {
+                        current
+                    }
+                    readyClipsByProject.getOrPut(targetJobId) { HashSet() }.add(targetClip.id)
+                    val out = latestTerminal.outputData
+                    val detectedLang = out.getString(OnDeviceTranscriptionWorker.KEY_DETECTED_LANG)
+                        ?.takeIf { it.isNotBlank() }
+                    val langConf = out.getFloat(OnDeviceTranscriptionWorker.KEY_LANG_CONFIDENCE, -1f)
+                        .takeIf { it >= 0f }
+                    _transcriptionDiagnostics.value = TranscriptionDiagnostics(
+                        speedRatio = out.getFloat(OnDeviceTranscriptionWorker.KEY_DIAG_SPEED_RATIO, 0f),
+                        modelUsed = out.getString(OnDeviceTranscriptionWorker.KEY_DIAG_MODEL_USED).orEmpty(),
+                        peakMemoryMb = out.getLong(OnDeviceTranscriptionWorker.KEY_DIAG_PEAK_MEM_MB, 0L),
+                        wordCount = out.getInt(OnDeviceTranscriptionWorker.KEY_WORD_COUNT, 0),
+                        detectedLanguageCode = detectedLang,
+                        languageConfidence = langConf
+                    )
+                    val success = buildSuccessStateForJob(syncedJob)
+                    _clipTranscriptionState.value = success
+                    _transcriptionStatusMessage.value = if (success.wordCount == 0 && success.totalJobWords == 0) {
+                        "No speech found"
+                    } else {
+                        "Captions ready: ${success.wordCount} words"
+                    }
+                    refreshClipTranscriptionStatuses(syncedJob)
+                    seenTerminalOnDeviceWorkIds.add(latestTerminal.id)
+                }
+            } else if (latestTerminal.state == WorkInfo.State.FAILED &&
+                !seenTerminalOnDeviceWorkIds.contains(latestTerminal.id) &&
+                current.settings.captionSettings.mode == TranscriptionMode.ON_DEVICE_WHISPER &&
+                targetClip.transcriptHash == null &&
+                _clipTranscriptionState.value == ClipTranscriptionState.Idle
+            ) {
+                seenTerminalOnDeviceWorkIds.add(latestTerminal.id)
+                val errMsg = latestTerminal.outputData.getString(OnDeviceTranscriptionWorker.KEY_ERROR_MESSAGE)
+                    ?.takeIf { it.isNotBlank() }
+                    ?: "On-device transcription failed"
+                _transcriptionStatusMessage.value = "Transcription error: $errMsg"
+                _clipTranscriptionState.value = ClipTranscriptionState.Error(
+                    message = errMsg,
+                    attemptedMode = TranscriptionMode.ON_DEVICE_WHISPER,
+                    clipId = targetClip.id,
+                    isMissingKey = false
+                )
+                failedClipsByProject.getOrPut(targetJobId) { HashSet() }.add(targetClip.id)
+                refreshClipTranscriptionStatuses(current)
+            }
         }
     }
 
@@ -3879,7 +4915,9 @@ class MainViewModel internal constructor(
         clipId: String,
         expectedTranscriptHash: String?,
         force: Boolean = false,
-        allowQuotaAutoRetry: Boolean = true
+        allowQuotaAutoRetry: Boolean = true,
+        hooksOnly: Boolean = false,
+        userInstruction: String? = null
     ) {
         val job = currentJob.value ?: return
         val clip = job.clips.find { it.id == clipId } ?: return
@@ -3899,16 +4937,39 @@ class MainViewModel internal constructor(
             return
         }
 
+        fun failureAnalysis(
+            status: GeminiAnalysisStatus,
+            errorMessage: String?,
+            retryAfterEpochMs: Long? = null
+        ): GeminiClipAnalysis {
+            val latestExisting = currentJob.value?.clips?.find { it.id == clipId }?.geminiAnalysis
+                ?: clip.geminiAnalysis
+            return if (hooksOnly) {
+                latestExisting.copy(
+                    status = status,
+                    errorMessage = errorMessage,
+                    analyzedTranscriptHash = expectedTranscriptHash,
+                    retryAfterEpochMs = retryAfterEpochMs
+                )
+            } else {
+                GeminiClipAnalysis(
+                    status = status,
+                    errorMessage = errorMessage,
+                    analyzedTranscriptHash = expectedTranscriptHash,
+                    retryAfterEpochMs = retryAfterEpochMs
+                )
+            }
+        }
+
         val apiKey = secureApiKeyStore.getGeminiApiKey().trim()
         if (apiKey.isEmpty()) {
             geminiQuotaWaitJobsByClip.remove(clipId)?.cancel()
             updateClipGeminiAnalysis(
                 jobId = job.id,
                 clipId = clipId,
-                analysis = GeminiClipAnalysis(
+                analysis = failureAnalysis(
                     status = GeminiAnalysisStatus.MISSING_KEY,
-                    errorMessage = "Add your Gemini API key in Settings",
-                    analyzedTranscriptHash = expectedTranscriptHash
+                    errorMessage = "Add your Gemini API key in Settings"
                 )
             )
             return
@@ -3919,10 +4980,9 @@ class MainViewModel internal constructor(
             updateClipGeminiAnalysis(
                 jobId = job.id,
                 clipId = clipId,
-                analysis = GeminiClipAnalysis(
+                analysis = failureAnalysis(
                     status = GeminiAnalysisStatus.ERROR,
-                    errorMessage = "Clip too short for suggestions",
-                    analyzedTranscriptHash = expectedTranscriptHash
+                    errorMessage = "Clip too short for suggestions"
                 )
             )
             return
@@ -3933,10 +4993,9 @@ class MainViewModel internal constructor(
             updateClipGeminiAnalysis(
                 jobId = job.id,
                 clipId = clipId,
-                analysis = GeminiClipAnalysis(
+                analysis = failureAnalysis(
                     status = GeminiAnalysisStatus.ERROR,
-                    errorMessage = "No internet",
-                    analyzedTranscriptHash = expectedTranscriptHash
+                    errorMessage = "No internet"
                 )
             )
             return
@@ -3971,16 +5030,15 @@ class MainViewModel internal constructor(
                 if (remainingQuotaWaitMs > 0L) {
                     delay(remainingQuotaWaitMs)
                 }
-                when (val outcome = geminiClipAnalyzer.analyzeClipTranscript(snapshotWords, languageHint, apiKey)) {
+                when (val outcome = geminiClipAnalyzer.analyzeClipTranscript(snapshotWords, languageHint, apiKey, userInstruction)) {
                     is GeminiAnalysisOutcome.MissingKey -> {
                         if (geminiGenId == geminiAnalysisGenerationByClip[clipId]) {
                             updateClipGeminiAnalysis(
                                 jobId = job.id,
                                 clipId = clipId,
-                                analysis = GeminiClipAnalysis(
+                                analysis = failureAnalysis(
                                     status = GeminiAnalysisStatus.MISSING_KEY,
-                                    errorMessage = outcome.message,
-                                    analyzedTranscriptHash = expectedTranscriptHash
+                                    errorMessage = outcome.message
                                 )
                             )
                         }
@@ -4002,10 +5060,9 @@ class MainViewModel internal constructor(
                             updateClipGeminiAnalysis(
                                 jobId = job.id,
                                 clipId = clipId,
-                                analysis = GeminiClipAnalysis(
+                                analysis = failureAnalysis(
                                     status = GeminiAnalysisStatus.ERROR,
                                     errorMessage = finalErrMsg,
-                                    analyzedTranscriptHash = expectedTranscriptHash,
                                     retryAfterEpochMs = retryAfterEpoch
                                 )
                             )
@@ -4022,7 +5079,9 @@ class MainViewModel internal constructor(
                                             clipId = clipId,
                                             expectedTranscriptHash = expectedTranscriptHash,
                                             force = true,
-                                            allowQuotaAutoRetry = false
+                                            allowQuotaAutoRetry = false,
+                                            hooksOnly = hooksOnly,
+                                            userInstruction = userInstruction
                                         )
                                     }
                                 }
@@ -4031,12 +5090,21 @@ class MainViewModel internal constructor(
                     }
                     is GeminiAnalysisOutcome.Success -> {
                         if (geminiGenId == geminiAnalysisGenerationByClip[clipId]) {
-                            applyGeminiSuccessToClip(
-                                jobId = job.id,
-                                clipId = clipId,
-                                expectedTranscriptHash = expectedTranscriptHash,
-                                result = outcome.result
-                            )
+                            if (hooksOnly) {
+                                applyGeminiHooksOnlyToClip(
+                                    jobId = job.id,
+                                    clipId = clipId,
+                                    expectedTranscriptHash = expectedTranscriptHash,
+                                    result = outcome.result
+                                )
+                            } else {
+                                applyGeminiSuccessToClip(
+                                    jobId = job.id,
+                                    clipId = clipId,
+                                    expectedTranscriptHash = expectedTranscriptHash,
+                                    result = outcome.result
+                                )
+                            }
                         }
                     }
                 }
@@ -4051,10 +5119,9 @@ class MainViewModel internal constructor(
                     updateClipGeminiAnalysis(
                         jobId = job.id,
                         clipId = clipId,
-                        analysis = GeminiClipAnalysis(
+                        analysis = failureAnalysis(
                             status = GeminiAnalysisStatus.ERROR,
-                            errorMessage = if (!networkMonitor.isOnline()) "No internet" else safeMsg,
-                            analyzedTranscriptHash = expectedTranscriptHash
+                            errorMessage = if (!networkMonitor.isOnline()) "No internet" else safeMsg
                         )
                     )
                 }
@@ -4099,8 +5166,42 @@ class MainViewModel internal constructor(
         jobRepository.updateJobAndPersistImmediately(latestJob.copy(clips = updatedClips))
     }
 
-    fun toggleEmojisEnabled(enabled: Boolean) {
+    private fun applyGeminiHooksOnlyToClip(
+        jobId: String,
+        clipId: String,
+        expectedTranscriptHash: String?,
+        result: GeminiClipAnalysisResult
+    ) {
+        val latestJob = currentJob.value ?: return
+        if (latestJob.id != jobId) return
+        val targetClip = latestJob.clips.find { it.id == clipId } ?: return
+        val hasExistingHighlightsOrEmojis = targetClip.geminiAnalysis.highlightWordIndices.isNotEmpty() ||
+            targetClip.geminiAnalysis.emojis.isNotEmpty()
+        val status = if (result.hooks.isEmpty() && !result.hooksErrorMessage.isNullOrBlank() && !hasExistingHighlightsOrEmojis) {
+            GeminiAnalysisStatus.ERROR
+        } else {
+            GeminiAnalysisStatus.READY
+        }
+        val updatedAnalysis = targetClip.geminiAnalysis.copy(
+            status = status,
+            hooks = result.hooks,
+            errorMessage = if (status == GeminiAnalysisStatus.ERROR) result.hooksErrorMessage else null,
+            analyzedTranscriptHash = expectedTranscriptHash,
+            hooksErrorMessage = result.hooksErrorMessage,
+            retryAfterEpochMs = null
+        )
+        val updatedClips = latestJob.clips.map { c ->
+            if (c.id == clipId) c.copy(geminiAnalysis = updatedAnalysis) else c
+        }
+        jobRepository.updateJobAndPersistImmediately(latestJob.copy(clips = updatedClips))
+    }
+
+    fun setEmojisEnabled(enabled: Boolean) {
         updateCaptionSettings { it.copy(emojisEnabled = enabled) }
+    }
+
+    fun toggleEmojisEnabled(enabled: Boolean) {
+        setEmojisEnabled(enabled)
     }
 
     fun applyGeminiHook(clipId: String, hookText: String) {
@@ -4544,17 +5645,24 @@ class MainViewModel internal constructor(
             ?: job.activeClipId.ifBlank { job.clips.firstOrNull()?.id.orEmpty() }
         val activeClip = job.clips.find { it.id == targetClipId }
         val currentEffective = activeClip?.layoutOverride ?: job.settings.layout
+        val currentEffectiveColor = activeClip?.colorOverride ?: job.settings.colorAdjustments
 
         val updated = if (applyToAll) {
             job.copy(
                 layoutApplyToAllClips = true,
-                settings = job.settings.copy(layout = currentEffective),
-                clips = job.clips.map { it.copy(layoutOverride = null) }
+                settings = job.settings.copy(
+                    layout = currentEffective,
+                    colorAdjustments = currentEffectiveColor
+                ),
+                clips = job.clips.map { it.copy(layoutOverride = null, colorOverride = null) }
             )
         } else {
             val updatedClips = job.clips.map { clip ->
                 if (clip.id == targetClipId) {
-                    clip.copy(layoutOverride = clip.layoutOverride ?: currentEffective)
+                    clip.copy(
+                        layoutOverride = clip.layoutOverride ?: currentEffective,
+                        colorOverride = clip.colorOverride ?: currentEffectiveColor
+                    )
                 } else {
                     clip
                 }
@@ -4587,6 +5695,91 @@ class MainViewModel internal constructor(
         }
         jobRepository.updateJob(updated)
         applyCurrentLayoutEffect()
+    }
+
+    fun updateActiveColorAdjustments(
+        throttlePreview: Boolean = false,
+        transform: (ColorAdjustments) -> ColorAdjustments
+    ) {
+        val job = currentJob.value ?: return
+        val targetClipId = _selectedLayoutClipId.value
+            ?.takeIf { id -> job.clips.any { it.id == id } }
+            ?: job.activeClipId.ifBlank { job.clips.firstOrNull()?.id.orEmpty() }
+        val activeClip = job.clips.find { it.id == targetClipId } ?: job.clips.firstOrNull()
+        val currentColor = if (job.layoutApplyToAllClips) {
+            job.settings.colorAdjustments
+        } else {
+            activeClip?.colorOverride ?: job.settings.colorAdjustments
+        }
+        val rawNext = transform(currentColor)
+        val nextColor = rawNext.copy(
+            brightness = rawNext.brightness.coerceIn(-1f, 1f),
+            contrast = rawNext.contrast.coerceIn(-1f, 1f),
+            saturation = rawNext.saturation.coerceIn(-1f, 1f),
+            warmth = rawNext.warmth.coerceIn(-1f, 1f)
+        )
+
+        val updated = if (job.layoutApplyToAllClips || targetClipId.isBlank()) {
+            job.copy(
+                settings = job.settings.copy(colorAdjustments = nextColor),
+                clips = job.clips.map { if (it.colorOverride != null) it.copy(colorOverride = null) else it }
+            )
+        } else {
+            val updatedClips = job.clips.map { clip ->
+                if (clip.id == targetClipId) clip.copy(colorOverride = nextColor) else clip
+            }
+            job.copy(clips = updatedClips)
+        }
+        jobRepository.updateJob(updated)
+        if (_isColorHoldToCompare.value) return
+        if (!throttlePreview) {
+            colorPreviewThrottleJob?.cancel()
+            lastColorPreviewUpdateMs = SystemClock.elapsedRealtime()
+            applyCurrentLayoutEffect()
+            return
+        }
+        val nowMs = SystemClock.elapsedRealtime()
+        val elapsed = nowMs - lastColorPreviewUpdateMs
+        if (lastColorPreviewUpdateMs == 0L || elapsed >= COLOR_PREVIEW_THROTTLE_MS) {
+            colorPreviewThrottleJob?.cancel()
+            lastColorPreviewUpdateMs = nowMs
+            applyCurrentLayoutEffect()
+        } else {
+            colorPreviewThrottleJob?.cancel()
+            val remaining = COLOR_PREVIEW_THROTTLE_MS - elapsed
+            colorPreviewThrottleJob = viewModelScope.launch {
+                delay(remaining)
+                lastColorPreviewUpdateMs = SystemClock.elapsedRealtime()
+                applyCurrentLayoutEffect()
+            }
+        }
+    }
+
+    fun flushColorAdjustmentsPreview() {
+        colorPreviewThrottleJob?.cancel()
+        lastColorPreviewUpdateMs = SystemClock.elapsedRealtime()
+        if (!_isColorHoldToCompare.value) {
+            applyCurrentLayoutEffect()
+        }
+    }
+
+    fun applyColorPreset(preset: ColorPreset) {
+        updateActiveColorAdjustments(throttlePreview = false) { preset.adjustments }
+    }
+
+    fun setColorHoldToCompare(comparing: Boolean) {
+        if (_isColorHoldToCompare.value == comparing) return
+        _isColorHoldToCompare.value = comparing
+        if (comparing) {
+            colorPreviewThrottleJob?.cancel()
+            clipPlayer.clearVideoEffects()
+        } else {
+            applyCurrentLayoutEffect()
+        }
+    }
+
+    fun resetActiveColorAdjustments() {
+        updateActiveColorAdjustments(throttlePreview = false) { ColorAdjustments() }
     }
 
     fun toggleCustomizeClip(clipId: String, customize: Boolean) {
@@ -4717,10 +5910,17 @@ class MainViewModel internal constructor(
         val clipId = _selectedLayoutClipId.value ?: job.activeClipId
         val clip = job.clips.find { it.id == clipId } ?: job.clips.firstOrNull()
         try {
-            // Interactive preview renders layout transforms, rounding, flip, rotation, and backgrounds
-            // in LayoutPreviewFrame via TextureView + Compose HWUI so ExoPlayer VideoFrameProcessor
-            // GL pipeline stalls never black out the live preview. Export still runs LayoutGlEffect.
-            clipPlayer.clearVideoEffects()
+            if (_isColorHoldToCompare.value) {
+                clipPlayer.clearVideoEffects()
+            } else {
+                val colorAdjustments = if (job.layoutApplyToAllClips) {
+                    job.settings.colorAdjustments
+                } else {
+                    clip?.colorOverride ?: job.settings.colorAdjustments
+                }
+                val colorEffects = ColorEffectFactory.buildVideoEffects(colorAdjustments)
+                clipPlayer.setVideoEffects(colorEffects)
+            }
             val audioSettings = clip?.audioOverride ?: job.settings.audioSettings
             clipPlayer.setAudioPreview(audioSettings.volumePct, audioSettings.muted)
         } catch (ce: CancellationException) {
@@ -5211,14 +6411,18 @@ class MainViewModel internal constructor(
     fun updateClipHookTitle(clipId: String, transform: (HookTitle) -> HookTitle) {
         val job = currentJob.value ?: return
         val clip = job.clips.find { it.id == clipId } ?: return
+        val clipDurSec = ((clip.endMs - clip.startMs).coerceAtLeast(100L) / 1000f)
         val updatedTitle = transform(clip.hookTitle).let { title ->
+            val clampedStart = title.startSec.coerceIn(0f, clipDurSec)
+            val maxDur = (clipDurSec - clampedStart).coerceAtLeast(0f)
             title.copy(
                 positionX = title.positionX.coerceIn(0.10f, 0.90f),
                 positionY = title.positionY.coerceIn(0.08f, 0.90f),
                 sizeScale = title.sizeScale.coerceIn(0.5f, 2.0f),
                 opacity = title.opacity.coerceIn(0.1f, 1.0f),
                 boxCornerRadiusDp = title.boxCornerRadiusDp.coerceIn(0f, 40f),
-                durationSec = title.durationSec?.coerceIn(2f, 6f)
+                startSec = clampedStart,
+                durationSec = title.durationSec?.coerceIn(0f, maxDur)
             )
         }
         val updatedClips = job.clips.map {
@@ -5231,8 +6435,19 @@ class MainViewModel internal constructor(
         updateClipHookTitle(clipId) { it.copy(enabled = false) }
     }
 
-    fun regenerateGeminiHooks(clipId: String? = null) {
-        retryGeminiAnalysis(clipId)
+    fun regenerateGeminiHooks(clipId: String? = null, userInstruction: String? = null) {
+        val job = currentJob.value ?: return
+        val targetClip = (clipId?.let { id -> job.clips.find { it.id == id } })
+            ?: job.clips.find { it.id == job.activeClipId }
+            ?: job.clips.firstOrNull()
+            ?: return
+        launchGeminiAnalysisForClip(
+            clipId = targetClip.id,
+            expectedTranscriptHash = targetClip.transcriptHash,
+            force = true,
+            hooksOnly = true,
+            userInstruction = userInstruction
+        )
     }
 
     fun suggestHookTitleForClip(clipId: String) {
@@ -5550,7 +6765,10 @@ class MainViewModel internal constructor(
                 sourceFindClipsMomentId = candidate.id,
                 currentStepId = WizardStep.CUT.id,
                 activeClipId = newClip.id,
-                clips = listOf(newClip)
+                clips = listOf(newClip),
+                settings = JobSettings(
+                    captionSettings = CaptionSettings(mode = _defaultTranscriptionMode.value)
+                )
             )
             jobRepository.updateJobAndPersistImmediately(newJob)
             _selectedImportVideo.value = video
@@ -5562,11 +6780,212 @@ class MainViewModel internal constructor(
             clipPlayer.setAudioPreview(effAudio.volumePct, effAudio.muted)
 
             _currentStep.value = WizardStep.CUT
+            _isEditingBatchClip.value = false
             _isFindClipsMomentPreviewOpen.value = false
             _isFindClipsResultsOpen.value = false
             _isFindClipsWorkingOpen.value = false
             _isFindClipsStartOpen.value = false
             _isHomeOpen.value = false
+        }
+    }
+
+    fun editSelectedFindClipsMoments(momentIds: List<String>) {
+        val idSet = momentIds.toSet()
+        if (idSet.isEmpty()) return
+        val rec = findClipsRepository.currentRecord()
+        val selectedCandidates = rec.candidates.filter {
+            it.id in idSet && it.momentStatus != FoundMomentStatus.DISCARDED
+        }
+        if (selectedCandidates.isEmpty()) return
+        if (rec.videoUri.isBlank()) {
+            _paritySavedMessage.value = "Source video is no longer available"
+            return
+        }
+
+        cancelActiveTranscription(clearError = true)
+        clearAllTranscriptUndoRedo()
+        clipRangeDirtyInClipStep = false
+        _isEditingBatchClip.value = false
+        _isColorHoldToCompare.value = false
+        colorPreviewThrottleJob?.cancel()
+        _layoutGestureHudActive.value = false
+        _homeConfirmationMessage.value = null
+        exportManager.resetExportState()
+
+        viewModelScope.launch {
+            val maxCandidateEnd = selectedCandidates.maxOf { it.endMs }
+            val video = withContext(Dispatchers.IO) {
+                videoRepository.resolveVideoMetadata(Uri.parse(rec.videoUri))
+            }.let { resolved ->
+                resolved.copy(
+                    title = rec.videoName.ifBlank { resolved.title },
+                    durationMs = maxOf(resolved.durationMs, rec.videoDurationMs, maxCandidateEnd)
+                )
+            }
+
+            val batchClips = selectedCandidates.mapIndexed { idx, candidate ->
+                val rawWordsForRange = candidate.words.map { w ->
+                    w.copy(
+                        style = null,
+                        isSuggestedHighlight = false,
+                        outsideClip = false
+                    )
+                }
+                Clip(
+                    id = "clip_${UUID.randomUUID().toString().take(8)}",
+                    title = "Clip ${idx + 1}",
+                    startMs = candidate.startMs,
+                    endMs = candidate.endMs,
+                    words = rawWordsForRange,
+                    hookTitle = HookTitle(
+                        enabled = candidate.chosenHook.isNotBlank(),
+                        text = candidate.chosenHook.trim()
+                    )
+                )
+            }
+
+            val cleanBase = video.title.substringBeforeLast(".").ifBlank { "Video" }
+            val firstClip = batchClips.first()
+            val newJob = Job(
+                id = "job_${UUID.randomUUID().toString().take(8)}",
+                name = "$cleanBase · AI clips (${batchClips.size})",
+                sourceUri = video.uri,
+                sourceName = video.title,
+                sourceDurationMs = video.durationMs,
+                sourceWidth = video.width,
+                sourceHeight = video.height,
+                sourceFrameRate = video.frameRate,
+                sourceBitrateBps = video.bitrateBps,
+                sourceRotationDeg = video.rotationDeg,
+                sourceFindClipsJobId = rec.jobId,
+                sourceFindClipsMomentId = null,
+                isBatch = true,
+                studioApplyToAllClips = false,
+                layoutApplyToAllClips = false,
+                currentStepId = WizardStep.CAPTIONS.id,
+                activeClipId = firstClip.id,
+                clips = batchClips,
+                settings = JobSettings(
+                    captionSettings = CaptionSettings(mode = _defaultTranscriptionMode.value)
+                )
+            )
+            jobRepository.updateJobAndPersistImmediately(newJob)
+            _selectedImportVideo.value = video
+            clipPlayer.setSource(video.uri)
+            initClipTimelineFromJob(newJob, resetHistory = true)
+            clipPlayer.setClipBounds(firstClip.startMs, firstClip.endMs, loop = true)
+            clipPlayer.seekTo(firstClip.startMs)
+            val effAudio = newJob.settings.audioSettings
+            clipPlayer.setAudioPreview(effAudio.volumePct, effAudio.muted)
+
+            _currentStep.value = WizardStep.CAPTIONS
+            _isEditingBatchClip.value = false
+            _isFindClipsMomentPreviewOpen.value = false
+            _isFindClipsResultsOpen.value = false
+            _isFindClipsWorkingOpen.value = false
+            _isFindClipsStartOpen.value = false
+            _isHomeOpen.value = false
+
+            autoGenerateCaptionsIfNeeded()
+        }
+    }
+
+    fun openBatchClipInEditor(clipId: String, step: WizardStep = WizardStep.CAPTIONS) {
+        val job = currentJob.value ?: return
+        val clip = job.clips.find { it.id == clipId } ?: return
+        _isColorHoldToCompare.value = false
+        colorPreviewThrottleJob?.cancel()
+        _selectedLayoutClipId.value = clip.id
+        _isEditingBatchClip.value = true
+        setActiveClip(clip.id)
+        goToStep(step)
+    }
+
+    fun returnToBatchScreen() {
+        _isColorHoldToCompare.value = false
+        colorPreviewThrottleJob?.cancel()
+        _layoutGestureHudActive.value = false
+        clipPlayer.pause()
+        currentJob.value?.let { job ->
+            viewModelScope.launch { jobRepository.saveImmediately(job) }
+        }
+        _isEditingBatchClip.value = false
+    }
+
+    fun applyBatchLookFromClip1ToAllClips() {
+        val job = currentJob.value ?: return
+        val clip1 = job.clips.firstOrNull() ?: return
+        val resolvedTemplateId = BuiltInTemplates.getById(
+            clip1.captionStyleOverrides?.templateId ?: job.settings.captionSettings.templateId
+        ).id
+        val clip1Overrides = (clip1.captionStyleOverrides
+            ?: job.captionStyleOverrides
+            ?: job.settings.captionStyleOverrides).copy(templateId = resolvedTemplateId)
+        val clip1Layout = clip1.layoutOverride ?: job.settings.layout
+        val clip1Color = clip1.colorOverride ?: job.settings.colorAdjustments
+        val c1Hook = clip1.hookTitle
+
+        val updatedClips = job.clips.mapIndexed { index, clip ->
+            if (index == 0) {
+                clip.copy(
+                    captionStyleOverrides = clip1Overrides,
+                    layoutOverride = clip1Layout,
+                    colorOverride = clip1Color
+                )
+            } else {
+                clip.copy(
+                    captionStyleOverrides = clip1Overrides,
+                    layoutOverride = clip1Layout,
+                    colorOverride = clip1Color,
+                    hookTitle = clip.hookTitle.copy(
+                        style = c1Hook.style,
+                        positionY = c1Hook.positionY,
+                        positionX = c1Hook.positionX,
+                        positionPreset = c1Hook.positionPreset,
+                        fontId = c1Hook.fontId,
+                        textColor = c1Hook.textColor,
+                        textGradientEndColor = c1Hook.textGradientEndColor,
+                        highlightColor = c1Hook.highlightColor,
+                        sizeScale = c1Hook.sizeScale,
+                        opacity = c1Hook.opacity,
+                        boxEnabled = c1Hook.boxEnabled,
+                        boxColor = c1Hook.boxColor,
+                        boxGradientEndColor = c1Hook.boxGradientEndColor,
+                        boxCornerRadiusDp = c1Hook.boxCornerRadiusDp,
+                        entranceAnimation = c1Hook.entranceAnimation,
+                        useCustomStyling = c1Hook.useCustomStyling,
+                        rotationDeg = c1Hook.rotationDeg
+                    ),
+                    renderedSettingsHash = null
+                )
+            }
+        }
+        jobRepository.updateJobAndPersistImmediately(
+            job.copy(
+                studioApplyToAllClips = false,
+                layoutApplyToAllClips = false,
+                clips = updatedClips
+            )
+        )
+        _paritySavedMessage.value = "Applied Clip 1 look to all ${updatedClips.size} clips"
+    }
+
+    fun exportBatchClips(clipIds: List<String>, enqueueWithWorkManager: Boolean = true) {
+        val job = currentJob.value ?: return
+        val idSet = clipIds.toSet()
+        val chosenClips = job.clips.filter { it.id in idSet }
+        if (chosenClips.isEmpty()) return
+        viewModelScope.launch {
+            jobRepository.saveImmediately(job)
+            val queued = exportQueueRepository.enqueueClipsWithExportQueueWorker(
+                job = job,
+                clipsToQueue = chosenClips,
+                enqueueWithWorkManager = enqueueWithWorkManager
+            )
+            if (queued.isNotEmpty()) {
+                _paritySavedMessage.value = "Queued ${queued.size} clip${if (queued.size == 1) "" else "s"} for export"
+                triggerBatteryOptimizationPromptIfNeeded()
+            }
         }
     }
 
@@ -5771,8 +7190,22 @@ class MainViewModel internal constructor(
         findClipsRepository.setLastTranscriptionOption(option)
     }
 
+    fun toggleFindClipsLength(option: ClipLengthOption) {
+        val current = _findClipsLengths.value
+        val next = if (option in current) {
+            if (current.size > 1) current - option else current
+        } else {
+            current + option
+        }
+        _findClipsLengths.value = next
+    }
+
     fun setFindClipsLength(option: ClipLengthOption) {
-        _findClipsLength.value = option
+        _findClipsLengths.value = setOf(option)
+    }
+
+    fun setFindClipsLookForQuery(query: String) {
+        _findClipsLookForQuery.value = query
     }
 
     fun clearFindClipsPickError() {
@@ -5817,7 +7250,8 @@ class MainViewModel internal constructor(
             videoDurationMs = video.durationMs,
             clipCount = _findClipsCount.value,
             transcription = _findClipsTranscription.value,
-            clipLength = _findClipsLength.value
+            clipLengths = _findClipsLengths.value,
+            lookForQuery = _findClipsLookForQuery.value.trim()
         )
     }
 
@@ -5827,11 +7261,42 @@ class MainViewModel internal constructor(
         videoDurationMs: Long,
         clipCount: ClipCountOption,
         transcription: FindClipsTranscriptionOption,
-        clipLength: ClipLengthOption
+        clipLengths: Set<ClipLengthOption>,
+        lookForQuery: String = "",
+        reuseJobId: String? = null
     ) {
+        val resolvedLengths = clipLengths.ifEmpty { setOf(ClipLengthOption.MEDIUM) }
         findClipsRepository.setLastTranscriptionOption(transcription)
-        val jobId = "fc_${UUID.randomUUID().toString().take(8)}"
+        val jobId = reuseJobId?.takeIf { it.isNotBlank() } ?: "fc_${UUID.randomUUID().toString().take(8)}"
+        val hasCachedTranscript = reuseJobId != null &&
+            FindClipsWorker.hasValidCachedTranscript(getApplication(), jobId)
         val now = System.currentTimeMillis()
+        val initialSteps = if (hasCachedTranscript) {
+            listOf(
+                com.example.domain.findclips.FindClipsStepProgress(
+                    FindClipsStep.READING_AUDIO,
+                    com.example.domain.findclips.FindClipsStepStatus.DONE,
+                    100
+                ),
+                com.example.domain.findclips.FindClipsStepProgress(
+                    FindClipsStep.TRANSCRIBING,
+                    com.example.domain.findclips.FindClipsStepStatus.DONE,
+                    100
+                ),
+                com.example.domain.findclips.FindClipsStepProgress(
+                    FindClipsStep.ASKING_GEMINI,
+                    com.example.domain.findclips.FindClipsStepStatus.WAITING,
+                    0
+                ),
+                com.example.domain.findclips.FindClipsStepProgress(
+                    FindClipsStep.PICKING_MOMENTS,
+                    com.example.domain.findclips.FindClipsStepStatus.WAITING,
+                    0
+                )
+            )
+        } else {
+            FindClipsJobRecord.defaultSteps()
+        }
         val record = FindClipsJobRecord(
             jobId = jobId,
             status = FindClipsJobStatus.RUNNING,
@@ -5840,11 +7305,13 @@ class MainViewModel internal constructor(
             videoDurationMs = videoDurationMs,
             clipCount = clipCount,
             transcription = transcription,
-            clipLength = clipLength,
+            clipLength = resolvedLengths.first(),
+            clipLengths = resolvedLengths,
+            lookForQuery = lookForQuery,
             whisperModelId = whisperModelManager.selectedModelId.value,
-            overallProgressPercent = 0,
-            currentStep = FindClipsStep.READING_AUDIO,
-            steps = FindClipsJobRecord.defaultSteps(),
+            overallProgressPercent = if (hasCachedTranscript) 70 else 0,
+            currentStep = if (hasCachedTranscript) FindClipsStep.ASKING_GEMINI else FindClipsStep.READING_AUDIO,
+            steps = initialSteps,
             errorMessage = null,
             isKeyError = false,
             candidates = emptyList(),
@@ -5889,13 +7356,18 @@ class MainViewModel internal constructor(
             _isFindClipsStartOpen.value = true
             return
         }
+        val reuseId = rec.jobId.takeIf {
+            it.isNotBlank() && FindClipsWorker.hasValidCachedTranscript(getApplication(), it)
+        }
         enqueueFindClipsWork(
             videoUri = uri,
             videoName = rec.videoName.ifBlank { _findClipsSelectedVideo.value?.title ?: "Video" },
             videoDurationMs = if (rec.videoDurationMs > 0L) rec.videoDurationMs else (_findClipsSelectedVideo.value?.durationMs ?: 0L),
             clipCount = rec.clipCount,
             transcription = rec.transcription,
-            clipLength = rec.clipLength
+            clipLengths = rec.resolvedClipLengths(),
+            lookForQuery = rec.lookForQuery,
+            reuseJobId = reuseId
         )
     }
 
@@ -5942,14 +7414,31 @@ class MainViewModel internal constructor(
         }
         geminiQuotaWaitJobsByClip.values.forEach { it.cancel() }
         geminiQuotaWaitJobsByClip.clear()
-        cancelActiveTranscription(clearError = false)
+        if (isOnDeviceTranscriptionActive() || activeOnDeviceWorkByProject.isNotEmpty()) {
+            transcriptionJobsByProject.keys.toList().forEach { pid ->
+                transcriptionGenerationByProject[pid] = (transcriptionGenerationByProject[pid] ?: 0L) + 1L
+                transcriptionJobsByProject.remove(pid)?.cancel()
+                transcriptionSignatureByProject.remove(pid)
+            }
+            refreshTranscribingProjectIds()
+            userOverrodePlaybackDuringOnDeviceTranscription = false
+        } else {
+            cancelActiveTranscription(clearError = false)
+        }
         releaseClipTimelineResources()
         micDictationJob?.cancel()
         micAudioRecorder.stopRecording()
         networkMonitor.unregister()
+        clipPlayer.exoPlayer.removeListener(onDeviceTranscriptionPlayerListener)
         clipPlayer.release()
         exportManager.release()
         whisProviderReleaseCheck()
+    }
+
+    private companion object {
+        const val SETTINGS_PREFS_NAME = "clipfarm_settings"
+        const val KEY_DEFAULT_TRANSCRIPTION_MODE = "default_transcription_mode"
+        const val COLOR_PREVIEW_THROTTLE_MS = 50L
     }
 }
 

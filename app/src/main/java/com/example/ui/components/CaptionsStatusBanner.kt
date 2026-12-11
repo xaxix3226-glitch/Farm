@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Error
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -25,6 +26,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.ui.MainViewModel
 import com.example.ui.theme.Accent
+import com.example.ui.theme.Amber
 import com.example.ui.theme.ErrorRed
 import com.example.ui.theme.Raised
 import com.example.ui.theme.TextPrimary
@@ -151,7 +153,94 @@ fun CaptionsStatusBanner(
             }
         }
 
-        MainViewModel.ClipTranscriptionState.Idle,
-        is MainViewModel.ClipTranscriptionState.Success -> Unit
+        is MainViewModel.ClipTranscriptionState.Cancelled -> {
+            Row(
+                modifier = modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Raised)
+                    .border(1.dp, Amber.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 12.dp, vertical = 7.dp)
+                    .testTag("captions_slim_banner"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Warning,
+                    contentDescription = "Cancelled",
+                    tint = Amber,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = "Cancelled",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                if (onRetry != null) {
+                    Text(
+                        text = "Retry",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Accent,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(onClick = onRetry)
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                            .testTag("captions_slim_banner_retry")
+                    )
+                }
+            }
+        }
+
+        is MainViewModel.ClipTranscriptionState.Success -> {
+            if (state.isSpeechEmpty) {
+                Row(
+                    modifier = modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Raised)
+                        .border(1.dp, Amber.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
+                        .padding(horizontal = 12.dp, vertical = 7.dp)
+                        .testTag("captions_slim_banner"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Warning,
+                        contentDescription = "No speech found",
+                        tint = Amber,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = "No speech found",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (onRetry != null) {
+                        Text(
+                            text = "Retry",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Accent,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable(onClick = onRetry)
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                                .testTag("captions_slim_banner_retry")
+                        )
+                    }
+                }
+            }
+        }
+
+        MainViewModel.ClipTranscriptionState.Idle -> Unit
     }
 }

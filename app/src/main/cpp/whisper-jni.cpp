@@ -70,6 +70,8 @@ DetailedOutput runWhisperDetailed(
     out.confidence = 1.0f;
 
     whisper_full_params params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
+    params.greedy.best_of = 1;
+    params.temperature_inc = 0.0f;
     const bool multilingual = whisper_is_multilingual(ctx) != 0;
     std::string effectiveLang = "en";
     if (multilingual) {

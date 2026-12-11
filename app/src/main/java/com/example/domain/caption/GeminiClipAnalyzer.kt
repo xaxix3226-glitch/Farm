@@ -47,6 +47,11 @@ sealed class ApiKeyTestResult {
     data class Failure(val errorMessage: String) : ApiKeyTestResult()
 }
 
+sealed class GeminiModelTestResult {
+    data class Working(val modelId: String) : GeminiModelTestResult()
+    data class Failure(val message: String, val modelId: String? = null) : GeminiModelTestResult()
+}
+
 class InvalidGeminiKeyException(message: String) : IllegalStateException(message)
 class GeminiQuotaException(message: String, val retryDelayMs: Long? = null) : IllegalStateException(message)
 class GeminiTimeoutException(message: String = "Request timed out") : IllegalStateException(message)
@@ -56,7 +61,7 @@ class OfflineGeminiException(message: String = "No internet") : IllegalStateExce
 /**
  * Text-only Gemini analyzer (one request per clip after transcription completes).
  * Sends ONLY the clip transcript text with word timestamps (no video), parses JSON safely,
- * skips clips with fewer than 5 words, discards hooks > 8 words or in the wrong language,
+ * skips clips with fewer than 5 words, discards hooks > 12 words or in the wrong language,
  * stops at 30s timeout, never loops on 429 quota limits, enforces 2-second minimum spacing
  * between emojis, and retries once on malformed JSON / transient server failure.
  */
@@ -106,10 +111,78 @@ class GeminiClipAnalyzer(
         }
     }
 
+    suspend fun testFirstOrderedModel(apiKey: String): GeminiModelTestResult = withContext(Dispatchers.IO) {
+        val cleanKey = ApiKeyErrorFormatter.normalizePastedApiKey(apiKey)
+        if (cleanKey.isEmpty()) {
+            return@withContext GeminiModelTestResult.Failure("Invalid key")
+        }
+        if (!isOnlineProvider()) {
+            return@withContext GeminiModelTestResult.Failure("No internet")
+        }
+        val modelId = GeminiModels.orderedModels().firstOrNull() ?: GeminiModels.defaultModelId
+        val targetUrl = if (isDefaultRemoteEndpoint()) GeminiModels.endpointFor(modelId) else endpointUrl
+
+        val payload = JSONObject()
+            .put(
+                "contents",
+                JSONArray().put(
+                    JSONObject().put(
+                        "parts",
+                        JSONArray().put(JSONObject().put("text", "Hi"))
+                    )
+                )
+            )
+            .put(
+                "generationConfig",
+                JSONObject()
+                    .put("maxOutputTokens", 4)
+                    .put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+            )
+
+        val body = payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+        val request = Request.Builder()
+            .url(targetUrl)
+            .addHeader("x-goog-api-key", cleanKey)
+            .post(body)
+            .build()
+
+        val call = httpClient.newCall(request)
+        return@withContext try {
+            coroutineContext.ensureActive()
+            call.execute().use { response ->
+                val rawBody = response.body?.string().orEmpty()
+                if (response.isSuccessful) {
+                    extractCandidateText(rawBody)
+                    GeminiModels.recordSuccess(modelId)
+                    GeminiModelTestResult.Working(modelId)
+                } else {
+                    val failureMsg = when (response.code) {
+                        400, 401, 403 -> "Invalid key"
+                        429 -> "Quota reached"
+                        404 -> "Model not found"
+                        else -> "Gemini error (HTTP ${response.code})"
+                    }
+                    GeminiModelTestResult.Failure(failureMsg, modelId)
+                }
+            }
+        } catch (ce: CancellationException) {
+            call.cancel()
+            throw ce
+        } catch (_: SocketTimeoutException) {
+            GeminiModelTestResult.Failure("Timed out", modelId)
+        } catch (_: IOException) {
+            GeminiModelTestResult.Failure("No internet", modelId)
+        } catch (e: Exception) {
+            val rawMsg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "Gemini test failed"
+            GeminiModelTestResult.Failure(ApiKeyErrorFormatter.redactApiKeys(rawMsg, cleanKey), modelId)
+        }
+    }
+
     suspend fun analyzeClipTranscript(
         words: List<Word>,
         languageHint: String?,
-        apiKey: String
+        apiKey: String,
+        userInstruction: String? = null
     ): GeminiAnalysisOutcome = withContext(Dispatchers.IO) {
         val cleanKey = ApiKeyErrorFormatter.normalizePastedApiKey(apiKey)
         if (cleanKey.isEmpty()) {
@@ -131,10 +204,11 @@ class GeminiClipAnalyzer(
             )
         }
 
-        val payload = buildAnalysisRequestJson(visibleWords, languageHint)
+        val payload = buildAnalysisRequestJson(visibleWords, languageHint, userInstruction)
         var lastError: Exception? = null
+        var bestPartialResult: GeminiClipAnalysisResult? = null
 
-        // Retry at most once ONLY for malformed JSON or transient 5xx/network failures.
+        // Retry at most once for malformed JSON, transient 5xx/network failures, or fewer than 3 valid hooks.
         // Never retry on invalid key, 429 quota limit, offline state, or 30s timeout.
         for (attempt in 0..1) {
             coroutineContext.ensureActive()
@@ -146,7 +220,16 @@ class GeminiClipAnalyzer(
                     languageHint = languageHint,
                     sensitiveKeys = arrayOf(cleanKey)
                 )
-                return@withContext GeminiAnalysisOutcome.Success(parsed)
+                if (parsed.hooks.size < MIN_HOOKS_REQUIRED && attempt == 0) {
+                    bestPartialResult = parsed
+                    continue
+                }
+                val chosen = if (bestPartialResult != null && bestPartialResult.hooks.size > parsed.hooks.size) {
+                    bestPartialResult
+                } else {
+                    parsed
+                }
+                return@withContext GeminiAnalysisOutcome.Success(chosen)
             } catch (ce: CancellationException) {
                 throw ce
             } catch (ike: InvalidGeminiKeyException) {
@@ -161,11 +244,17 @@ class GeminiClipAnalyzer(
                     retryDelayMs = qe.retryDelayMs
                 )
             } catch (te: GeminiTimeoutException) {
+                if (bestPartialResult != null) {
+                    return@withContext GeminiAnalysisOutcome.Success(bestPartialResult)
+                }
                 return@withContext GeminiAnalysisOutcome.Error(
                     message = "Request timed out",
                     isTimedOut = true
                 )
             } catch (oe: OfflineGeminiException) {
+                if (bestPartialResult != null) {
+                    return@withContext GeminiAnalysisOutcome.Success(bestPartialResult)
+                }
                 return@withContext GeminiAnalysisOutcome.Error(
                     message = "No internet",
                     isOffline = true
@@ -174,6 +263,10 @@ class GeminiClipAnalyzer(
                 lastError = e
                 // Continue to single automatic retry on attempt 0
             }
+        }
+
+        if (bestPartialResult != null) {
+            return@withContext GeminiAnalysisOutcome.Success(bestPartialResult)
         }
 
         val errMsg = ApiKeyErrorFormatter.redactApiKeys(
@@ -185,7 +278,8 @@ class GeminiClipAnalyzer(
 
     internal fun buildAnalysisRequestJson(
         visibleWords: List<Word>,
-        languageHint: String?
+        languageHint: String?,
+        userInstruction: String? = null
     ): JSONObject {
         val langNote = languageHint?.trim()?.takeIf { it.isNotBlank() && it != "auto" }
             ?.let { "Transcript language code: $it. Hooks MUST be written in that same language." }
@@ -197,7 +291,7 @@ class GeminiClipAnalyzer(
             }
         }
 
-        val promptText = """
+        val basePrompt = """
             Analyze this short-form video transcript (text and word timestamps only).
             $langNote
             Return ONLY valid JSON with no markdown or commentary matching this exact structure:
@@ -208,13 +302,22 @@ class GeminiClipAnalyzer(
             }
 
             Strict rules:
-            1. "hooks": 3 to 5 punchy short hooks from the most interesting moment in the transcript. Max 8 words each. Same language as transcript.
+            1. "hooks": 3 to 5 punchy short hooks from the most interesting moment in the transcript. Max 12 words each. Same language as transcript. Use only facts, names and outcomes stated in the transcript and never invent any. Make the 3-5 hooks different in style (a curiosity question, a bold statement, a stakes or number hook). No emojis, and no clickbait filler like "you won't believe".
             2. "highlightWords": pick the most impactful keywords by integer "wordIndex" (0 to ${visibleWords.lastIndex}).
             3. "emojis": pick at most 5 expressive single emojis tied to specific integer "wordIndex" values. Never place two emojis closer together than 2000ms based on word timestamps.
-
-            Transcript words:
-            $transcriptLines
         """.trimIndent()
+
+        val cleanInstruction = userInstruction?.trim()?.takeIf { it.isNotEmpty() }
+        val promptText = buildString {
+            append(basePrompt)
+            if (cleanInstruction != null) {
+                append("\nUser instruction for the hooks: ")
+                append(cleanInstruction)
+                append(". Follow it for all hooks.")
+            }
+            append("\n\nTranscript words:\n")
+            append(transcriptLines)
+        }
 
         val textPart = JSONObject().put("text", promptText)
         val contentObj = JSONObject().put("parts", JSONArray().put(textPart))
@@ -348,9 +451,40 @@ class GeminiClipAnalyzer(
         const val REQUEST_TIMEOUT_SECONDS = 30L
         const val MIN_WORDS_FOR_SUGGESTIONS = 5
         const val MIN_EMOJI_SPACING_MS = 2_000L
+        const val MIN_HOOKS_REQUIRED = 3
         const val MAX_HOOKS = 5
-        const val MAX_HOOK_WORDS = 8
+        const val MIN_HOOK_WORDS = 3
+        const val MAX_HOOK_WORDS = 12
         const val MAX_EMOJIS = 5
+
+        private val BANNED_HOOK_FILLER_PHRASES = listOf(
+            "you won't believe",
+            "you wont believe",
+            "what happens next",
+            "shocking truth",
+            "will shock you",
+            "you need to see this",
+            "wait until the end",
+            "wait till the end",
+            "watch until the end",
+            "watch till the end",
+            "mind blown",
+            "blow your mind",
+            "doctors hate",
+            "they don't want you to know",
+            "they dont want you to know",
+            "this one trick",
+            "number one secret"
+        )
+
+        internal fun containsBannedFillerPhrase(hook: String): Boolean {
+            val normalized = hook.lowercase(Locale.ROOT)
+                .replace('\u2019', '\'')
+                .replace('\u2018', '\'')
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            return BANNED_HOOK_FILLER_PHRASES.any { phrase -> normalized.contains(phrase) }
+        }
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS)
@@ -361,7 +495,8 @@ class GeminiClipAnalyzer(
 
         /**
          * Strips markdown code fences (```json ... ```), parses JSON safely, validates indices,
-         * discards hooks > 8 words or in the wrong language, and guarantees >= 2000ms spacing between emojis.
+         * discards hooks under 3 words, over 12 words, duplicates, banned filler phrases, or in the wrong language,
+         * and guarantees >= 2000ms spacing between emojis.
          */
         fun parseAndValidateAnalysisJson(
             rawText: String,
@@ -381,7 +516,7 @@ class GeminiClipAnalyzer(
                 throw MalformedGeminiJsonException(safeDetail)
             }
 
-            // 1. Parse hooks (discard blank, > 8 words, or wrong language; NEVER truncate or insert placeholders)
+            // 1. Parse hooks (discard blank, <3 words, >12 words, duplicates, banned filler, or wrong language)
             val hooksArr = root.optJSONArray("hooks")
             val parsedHooks = mutableListOf<String>()
             val seenHooks = HashSet<String>()
@@ -391,7 +526,8 @@ class GeminiClipAnalyzer(
                         .replace(Regex("\\s+"), " ")
                     if (rawHook.isBlank()) continue
                     val words = rawHook.split(" ").filter { it.isNotBlank() }
-                    if (words.isEmpty() || words.size > MAX_HOOK_WORDS) continue
+                    if (words.size < MIN_HOOK_WORDS || words.size > MAX_HOOK_WORDS) continue
+                    if (containsBannedFillerPhrase(rawHook)) continue
                     if (!isHookLanguageCompatible(rawHook, languageHint, visibleWords)) continue
                     if (seenHooks.add(rawHook.lowercase(Locale.ROOT))) {
                         parsedHooks.add(rawHook)

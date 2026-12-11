@@ -67,6 +67,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.material.icons.filled.Warning
+import com.example.domain.model.TranscriptionMode
 import com.example.ui.MainViewModel
 import com.example.ui.theme.Accent
 import com.example.ui.theme.Amber
@@ -91,8 +92,10 @@ fun SettingsScreen(
     val context = LocalContext.current
     val geminiKeyStatus by viewModel.geminiKeyStatus.collectAsState()
     val transcriptionKeyStatus by viewModel.transcriptionKeyStatus.collectAsState()
+    val geminiQuickTestState by viewModel.geminiQuickTestState.collectAsState()
     val geminiStorageError by viewModel.geminiStorageError.collectAsState()
     val transcriptionStorageError by viewModel.transcriptionStorageError.collectAsState()
+    val defaultTranscriptionMode by viewModel.defaultTranscriptionMode.collectAsState()
 
     var geminiDraft by rememberSaveable {
         mutableStateOf(viewModel.secureApiKeyStore.getGeminiApiKey())
@@ -250,6 +253,12 @@ fun SettingsScreen(
                 }
             }
 
+            // Default transcription card
+            DefaultTranscriptionCard(
+                selectedMode = defaultTranscriptionMode,
+                onSelectMode = { viewModel.setDefaultTranscriptionMode(it) }
+            )
+
             // Gemini API key card
             ApiKeyCard(
                 title = "Gemini API key",
@@ -272,6 +281,12 @@ fun SettingsScreen(
                     val clean = ApiKeyErrorFormatter.normalizePastedApiKey(geminiDraft)
                     geminiDraft = clean
                     viewModel.testGeminiApiKey(clean)
+                },
+                quickTestState = geminiQuickTestState,
+                onTestGeminiQuick = {
+                    val clean = ApiKeyErrorFormatter.normalizePastedApiKey(geminiDraft)
+                    geminiDraft = clean
+                    viewModel.testGeminiQuickConnection(clean)
                 },
                 inputTag = "settings_gemini_key_input",
                 visibilityTag = "settings_gemini_toggle_visibility",
@@ -327,6 +342,8 @@ private fun ApiKeyCard(
     onSave: () -> Unit,
     onClear: () -> Unit,
     onTestKey: () -> Unit,
+    quickTestState: MainViewModel.GeminiQuickTestState? = null,
+    onTestGeminiQuick: (() -> Unit)? = null,
     inputTag: String,
     visibilityTag: String,
     saveTag: String,
@@ -335,6 +352,7 @@ private fun ApiKeyCard(
     statusTag: String
 ) {
     val isTesting = status is ApiKeyStatus.Testing
+    val isQuickTesting = quickTestState is MainViewModel.GeminiQuickTestState.Testing
 
     Column(
         modifier = Modifier
@@ -352,50 +370,83 @@ private fun ApiKeyCard(
             color = TextPrimary
         )
 
-        OutlinedTextField(
-            value = value,
-            onValueChange = onValueChange,
-            placeholder = {
-                Text(
-                    text = "Paste key",
-                    fontSize = 13.sp,
-                    color = TextSecondary
-                )
-            },
-            singleLine = true,
-            visualTransformation = if (isVisible) VisualTransformation.None else PasswordVisualTransformation(),
-            keyboardOptions = KeyboardOptions(
-                keyboardType = KeyboardType.Password,
-                autoCorrectEnabled = false,
-                imeAction = ImeAction.Done
-            ),
-            trailingIcon = {
-                IconButton(
-                    onClick = onToggleVisibility,
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .testTag(visibilityTag)
-                ) {
-                    Icon(
-                        imageVector = if (isVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                        contentDescription = if (isVisible) "Hide $title" else "Show $title",
-                        tint = TextSecondary
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedTextField(
+                value = value,
+                onValueChange = onValueChange,
+                placeholder = {
+                    Text(
+                        text = "Paste key",
+                        fontSize = 13.sp,
+                        color = TextSecondary
                     )
+                },
+                singleLine = true,
+                visualTransformation = if (isVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Password,
+                    autoCorrectEnabled = false,
+                    imeAction = ImeAction.Done
+                ),
+                trailingIcon = {
+                    IconButton(
+                        onClick = onToggleVisibility,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag(visibilityTag)
+                    ) {
+                        Icon(
+                            imageVector = if (isVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                            contentDescription = if (isVisible) "Hide $title" else "Show $title",
+                            tint = TextSecondary
+                        )
+                    }
+                },
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedTextColor = TextPrimary,
+                    unfocusedTextColor = TextPrimary,
+                    focusedBorderColor = Accent,
+                    unfocusedBorderColor = Raised,
+                    focusedContainerColor = Ground,
+                    unfocusedContainerColor = Ground
+                ),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag(inputTag)
+            )
+
+            if (onTestGeminiQuick != null) {
+                OutlinedButton(
+                    onClick = onTestGeminiQuick,
+                    enabled = !isQuickTesting,
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp),
+                    modifier = Modifier
+                        .height(52.dp)
+                        .testTag("settings_test_gemini_button")
+                ) {
+                    if (isQuickTesting) {
+                        CircularProgressIndicator(
+                            color = Accent,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    } else {
+                        Text(
+                            text = "Test Gemini",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Accent
+                        )
+                    }
                 }
-            },
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedTextColor = TextPrimary,
-                unfocusedTextColor = TextPrimary,
-                focusedBorderColor = Accent,
-                unfocusedBorderColor = Raised,
-                focusedContainerColor = Ground,
-                unfocusedContainerColor = Ground
-            ),
-            shape = RoundedCornerShape(12.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag(inputTag)
-        )
+            }
+        }
 
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -560,5 +611,147 @@ private fun ApiKeyCard(
                 }
             }
         }
+
+        if (quickTestState != null && quickTestState !is MainViewModel.GeminiQuickTestState.Idle) {
+            val (quickMsg, quickColor, quickBg) = when (quickTestState) {
+                is MainViewModel.GeminiQuickTestState.Testing -> Triple(
+                    "Testing ${quickTestState.modelId}...",
+                    TextSecondary,
+                    Raised.copy(alpha = 0.6f)
+                )
+                is MainViewModel.GeminiQuickTestState.Result -> if (quickTestState.isSuccess) {
+                    Triple(quickTestState.message, Accent, Accent.copy(alpha = 0.10f))
+                } else {
+                    Triple(quickTestState.message, ErrorRed, ErrorRed.copy(alpha = 0.12f))
+                }
+                MainViewModel.GeminiQuickTestState.Idle -> Triple("", TextSecondary, Raised)
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(quickBg)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                when (quickTestState) {
+                    is MainViewModel.GeminiQuickTestState.Testing -> CircularProgressIndicator(
+                        color = Accent,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    is MainViewModel.GeminiQuickTestState.Result -> Icon(
+                        imageVector = if (quickTestState.isSuccess) Icons.Default.CheckCircle else Icons.Default.ErrorOutline,
+                        contentDescription = if (quickTestState.isSuccess) "Gemini working" else "Gemini test error",
+                        tint = quickColor,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    MainViewModel.GeminiQuickTestState.Idle -> Unit
+                }
+                Text(
+                    text = quickMsg,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = quickColor,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("settings_test_gemini_status")
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DefaultTranscriptionCard(
+    selectedMode: TranscriptionMode,
+    onSelectMode: (TranscriptionMode) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(Surface)
+            .border(1.dp, DividerColor, RoundedCornerShape(16.dp))
+            .padding(16.dp)
+            .testTag("settings_default_transcription_card"),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = "Default transcription",
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Bold,
+                color = TextPrimary
+            )
+            Text(
+                text = "Starting mode for new projects",
+                fontSize = 12.sp,
+                color = TextSecondary
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            DefaultTranscriptionOptionButton(
+                label = "Online",
+                selected = selectedMode == TranscriptionMode.ONLINE_CLOUD,
+                onClick = { onSelectMode(TranscriptionMode.ONLINE_CLOUD) },
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("settings_default_transcription_online")
+            )
+            DefaultTranscriptionOptionButton(
+                label = "On-device",
+                selected = selectedMode == TranscriptionMode.ON_DEVICE_WHISPER,
+                onClick = { onSelectMode(TranscriptionMode.ON_DEVICE_WHISPER) },
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("settings_default_transcription_on_device")
+            )
+        }
+    }
+}
+
+@Composable
+private fun DefaultTranscriptionOptionButton(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier
+            .defaultMinSize(minHeight = 48.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (selected) Accent.copy(alpha = 0.14f) else Ground)
+            .border(
+                width = if (selected) 1.5.dp else 1.dp,
+                color = if (selected) Accent else DividerColor,
+                shape = RoundedCornerShape(12.dp)
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center
+    ) {
+        if (selected) {
+            Icon(
+                imageVector = Icons.Default.CheckCircle,
+                contentDescription = "$label selected",
+                tint = Accent,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(Modifier.width(6.dp))
+        }
+        Text(
+            text = label,
+            fontSize = 14.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+            color = if (selected) Accent else TextPrimary
+        )
     }
 }

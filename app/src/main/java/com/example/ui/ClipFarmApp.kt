@@ -2,10 +2,13 @@ package com.example.ui
 
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -46,6 +49,7 @@ import com.example.export.ExportState
 import com.example.ui.components.ErrorBannerHost
 import com.example.ui.components.WizardNavBottomBar
 import com.example.ui.components.WizardStepBar
+import com.example.ui.screens.BatchScreen
 import com.example.ui.screens.CaptionsScreen
 import com.example.ui.screens.ClipScreen
 import com.example.ui.screens.FindClipsMomentPreviewScreen
@@ -64,12 +68,14 @@ import com.example.ui.screens.SettingsDiagnosticsScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.theme.Accent
 import com.example.ui.theme.AppMotion
+import com.example.ui.theme.DividerColor
 import com.example.ui.theme.ErrorRed
 import com.example.ui.theme.Ground
 import com.example.ui.theme.OnAccent
 import com.example.ui.theme.Surface
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import androidx.compose.ui.unit.sp
 import com.example.util.TimeUtil
 
 @Composable
@@ -93,6 +99,7 @@ fun ClipFarmApp(
     val isFindClipsResultsOpen by viewModel.isFindClipsResultsOpen.collectAsState()
     val isFindClipsMomentPreviewOpen by viewModel.isFindClipsMomentPreviewOpen.collectAsState()
     val layoutGestureHudActive by viewModel.layoutGestureHudActive.collectAsState()
+    val isEditingBatchClip by viewModel.isEditingBatchClip.collectAsState()
     val exportState by viewModel.exportState.collectAsState()
     val selectedImportVideo by viewModel.selectedImportVideo.collectAsState()
     val canContinueFromClip by viewModel.canContinueFromClip.collectAsState()
@@ -220,9 +227,24 @@ fun ClipFarmApp(
                     HomeScreen(viewModel = viewModel)
                 }
 
+                job?.isBatch == true && !isEditingBatchClip -> {
+                    BackHandler { viewModel.autosaveAndReturnHome() }
+                    BatchScreen(viewModel = viewModel)
+                }
+
                 else -> {
-                    val totalSteps = wizardSteps.size.coerceAtLeast(1)
-                    val stepNumber = (wizardSteps.indexOf(currentStep).takeIf { it >= 0 } ?: 0) + 1
+                    val isBatchClipEdit = job?.isBatch == true && isEditingBatchClip
+                    val totalSteps = if (isBatchClipEdit) 3 else wizardSteps.size.coerceAtLeast(1)
+                    val stepNumber = if (isBatchClipEdit) {
+                        when (currentStep) {
+                            WizardStep.CAPTIONS -> 1
+                            WizardStep.LAYOUT -> 2
+                            WizardStep.HOOK -> 3
+                            else -> 1
+                        }
+                    } else {
+                        (wizardSteps.indexOf(currentStep).takeIf { it >= 0 } ?: 0) + 1
+                    }
 
                     var lastStepNumber by remember { mutableIntStateOf(stepNumber) }
                     val isForward = stepNumber >= lastStepNumber
@@ -287,13 +309,35 @@ fun ClipFarmApp(
                                 onBack = {
                                     if (currentStep == WizardStep.LAYOUT && layoutGestureHudActive) {
                                         viewModel.setLayoutGestureHudActive(false)
+                                    } else if (isBatchClipEdit && currentStep == WizardStep.CAPTIONS) {
+                                        viewModel.returnToBatchScreen()
                                     } else if (currentStep == WizardStep.IMPORT) {
                                         requestLeaveWizard()
                                     } else {
                                         viewModel.prevStep()
                                     }
                                 },
-                                onClose = requestLeaveWizard,
+                                onClose = if (isBatchClipEdit) null else requestLeaveWizard,
+                                rightContent = if (isBatchClipEdit) {
+                                    {
+                                        OutlinedButton(
+                                            onClick = { viewModel.returnToBatchScreen() },
+                                            shape = RoundedCornerShape(10.dp),
+                                            border = BorderStroke(1.dp, Accent.copy(alpha = 0.7f)),
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                            modifier = Modifier
+                                                .defaultMinSize(minHeight = 48.dp)
+                                                .testTag("wizard_back_to_batch_button")
+                                        ) {
+                                            Text(
+                                                text = "Back to batch",
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = Accent
+                                            )
+                                        }
+                                    }
+                                } else null,
                                 onTitleClick = { viewModel.openSelfTest() },
                                 onTitleLongClick = if (currentStep == WizardStep.EXPORT) {
                                     { viewModel.saveSharpnessTestFrame() }
@@ -303,9 +347,17 @@ fun ClipFarmApp(
                         bottomBar = {
                             if (showWizardBottomBar) {
                                 WizardNavBottomBar(
-                                    onBack = { viewModel.prevStep() },
+                                    onBack = {
+                                        if (isBatchClipEdit && currentStep == WizardStep.CAPTIONS) {
+                                            viewModel.returnToBatchScreen()
+                                        } else {
+                                            viewModel.prevStep()
+                                        }
+                                    },
                                     onContinue = {
-                                        if (currentStep == WizardStep.IMPORT) {
+                                        if (isBatchClipEdit && currentStep == WizardStep.HOOK) {
+                                            viewModel.returnToBatchScreen()
+                                        } else if (currentStep == WizardStep.IMPORT) {
                                             viewModel.openSelectedVideoInEditor()
                                         } else {
                                             viewModel.nextStep()
@@ -313,9 +365,10 @@ fun ClipFarmApp(
                                     },
                                     canGoBack = currentStep != WizardStep.IMPORT,
                                     showContinue = true,
-                                    continueLabel = when (currentStep) {
-                                        WizardStep.IMPORT -> "Open in Cut"
-                                        WizardStep.CUT -> if (canContinueFromClip) {
+                                    continueLabel = when {
+                                        isBatchClipEdit && currentStep == WizardStep.HOOK -> "Back to batch"
+                                        currentStep == WizardStep.IMPORT -> "Open in Cut"
+                                        currentStep == WizardStep.CUT -> if (canContinueFromClip) {
                                             "Continue · ${TimeUtil.formatMs(clipContinueLengthMs)}"
                                         } else {
                                             "Continue"
@@ -366,6 +419,8 @@ fun ClipFarmApp(
                             BackHandler {
                                 if (currentStep == WizardStep.LAYOUT && layoutGestureHudActive) {
                                     viewModel.setLayoutGestureHudActive(false)
+                                } else if (isBatchClipEdit && currentStep == WizardStep.CAPTIONS) {
+                                    viewModel.returnToBatchScreen()
                                 } else if (currentStep == WizardStep.IMPORT) {
                                     requestLeaveWizard()
                                 } else {

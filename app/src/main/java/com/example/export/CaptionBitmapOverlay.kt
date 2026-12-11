@@ -105,14 +105,14 @@ class CaptionBitmapOverlay(
     }
 
     override fun getBitmap(presentationTimeUs: Long): Bitmap {
+        val timeMs = presentationTimeUs / 1000L
         val hasVisibleWords = settings.enabled && words.any { !it.outsideClip }
         val hasCards = textCards.any { it.enabled }
-        val hasHook = hookTitle.enabled && hookTitle.text.isNotBlank()
+        val hasHook = com.example.domain.caption.HookTitleRenderer.isVisibleAt(hookTitle, timeMs, clipDurationMs)
         if (!hasVisibleWords && !hasCards && !hasHook) {
             return EMPTY_TRANSPARENT_BITMAP
         }
 
-        val timeMs = presentationTimeUs / 1000L
         val bgLuminance = resolveBackgroundLuminance(timeMs)
 
         return renderAtCurrentScale(timeMs, bgLuminance, allowOomRetry = true)

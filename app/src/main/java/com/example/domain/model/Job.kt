@@ -384,7 +384,8 @@ data class Clip(
     val hasManualTranscriptEdits: Boolean = false,
     val detectedLanguageCode: String? = null,
     val detectedLanguageConfidence: Float? = null,
-    val geminiAnalysis: GeminiClipAnalysis = GeminiClipAnalysis()
+    val geminiAnalysis: GeminiClipAnalysis = GeminiClipAnalysis(),
+    val colorOverride: ColorAdjustments? = null
 )
 
 @Serializable
@@ -411,7 +412,8 @@ data class Job(
     val userSavedTemplatesJson: List<String> = emptyList(),
     val recipes: List<Recipe> = emptyList(),
     val sourceFindClipsJobId: String? = null,
-    val sourceFindClipsMomentId: String? = null
+    val sourceFindClipsMomentId: String? = null,
+    val isBatch: Boolean = false
 )
 
 fun computeClipSettingsHash(clip: Clip, settings: JobSettings): String {
@@ -423,13 +425,14 @@ fun computeClipSettingsHash(clip: Clip, settings: JobSettings): String {
     }
     val breaksSummary = "${clip.manualBreaks.forcedBreaks.sorted().joinToString(",")}|${clip.manualBreaks.forcedJoins.sorted().joinToString(",")}"
     val layoutSummary = "${clip.layoutOverride ?: settings.layout}"
+    val colorSummary = "${clip.colorOverride ?: settings.colorAdjustments}"
     val audioSummary = (clip.audioOverride ?: settings.audioSettings).resolvedSummary()
     val hook = clip.hookTitle
-    val hookSummary = "${hook.enabled}:${hook.text}:${hook.style}:${hook.durationMode}:${hook.durationSec}:${hook.positionX}:${hook.positionY}:${hook.positionPreset}:${hook.fontId}:${hook.textColor}:${hook.textGradientEndColor}:${hook.highlightColor}:${hook.sizeScale}:${hook.opacity}:${hook.boxEnabled}:${hook.boxColor}:${hook.boxGradientEndColor}:${hook.boxCornerRadiusDp}:${hook.entranceAnimation}:${hook.useCustomStyling}"
+    val hookSummary = "${hook.enabled}:${hook.text}:${hook.style}:${hook.durationMode}:${hook.durationSec}:${hook.startSec}:${hook.positionX}:${hook.positionY}:${hook.positionPreset}:${hook.fontId}:${hook.textColor}:${hook.textGradientEndColor}:${hook.highlightColor}:${hook.sizeScale}:${hook.opacity}:${hook.boxEnabled}:${hook.boxColor}:${hook.boxGradientEndColor}:${hook.boxCornerRadiusDp}:${hook.entranceAnimation}:${hook.useCustomStyling}:${hook.rotationDeg}"
     val resolvedTemplateId = clip.captionStyleOverrides?.templateId ?: settings.captionSettings.templateId
     val captionSummary = "${settings.captionSettings.enabled}:${settings.captionSettings.emojisEnabled}:$resolvedTemplateId:${settings.captionSettings.activeVariantId}:${settings.captionSettings.fontIdOverride}:${settings.captionSettings.syncMs}:${settings.captionSettings.sizeScale}:${settings.captionSettings.positionX}:${settings.captionSettings.positionY}:${settings.captionSettings.censorProfanity}:${settings.captionSettings.wordsPerCaption}:${settings.captionSettings.languageCode}:${settings.captionSettings.showPunctuation}:${settings.captionSettings.removePunctuation}:${settings.captionSettings.autoContrast}:$breaksSummary:${clip.captionStyleOverrides ?: settings.captionStyleOverrides}:${settings.captionSettings.templateVariants[resolvedTemplateId]}"
     val encodingSummary = "${settings.sharpeningMode}:${settings.sharpeningCustomPct}:${settings.encodingQuality}:${settings.useHevc}:${settings.performanceMode}:${settings.basicFramingSafe}"
-    val base = "${clip.startMs}-${clip.endMs}-$layoutSummary-$captionSummary-$audioSummary-$hookSummary-$encodingSummary-${settings.aspect}-${settings.resolution}-${settings.textCardsEnabled}-${settings.textCardsPace}-$wordSummary-$cardsSummary"
+    val base = "${clip.startMs}-${clip.endMs}-$layoutSummary-$colorSummary-$captionSummary-$audioSummary-$hookSummary-$encodingSummary-${settings.aspect}-${settings.resolution}-${settings.textCardsEnabled}-${settings.textCardsPace}-$wordSummary-$cardsSummary"
     return base.hashCode().toString()
 }
 
@@ -636,7 +639,7 @@ data class CaptionSettings(
     val showPunctuation: Boolean? = null,
     val removePunctuation: Boolean? = null,
     val autoContrast: Boolean = false,
-    val emojisEnabled: Boolean = true,
+    val emojisEnabled: Boolean = false,
     val activeVariantId: String = "A",
     val templateVariants: Map<String, TemplateVariantPair> = emptyMap()
 ) {
@@ -801,6 +804,29 @@ data class CaptionTemplate(
 )
 
 @Serializable
+data class ColorAdjustments(
+    val brightness: Float = 0f,
+    val contrast: Float = 0f,
+    val saturation: Float = 0f,
+    val warmth: Float = 0f
+) {
+    val isDefault: Boolean
+        get() = kotlin.math.abs(brightness) < 0.001f &&
+            kotlin.math.abs(contrast) < 0.001f &&
+            kotlin.math.abs(saturation) < 0.001f &&
+            kotlin.math.abs(warmth) < 0.001f
+}
+
+enum class ColorPreset(val label: String, val adjustments: ColorAdjustments) {
+    NONE("None", ColorAdjustments(0f, 0f, 0f, 0f)),
+    VIVID("Vivid", ColorAdjustments(0.05f, 0.20f, 0.35f, 0f)),
+    WARM("Warm", ColorAdjustments(0.04f, 0.08f, 0.12f, 0.35f)),
+    COOL("Cool", ColorAdjustments(0.02f, 0.10f, 0.08f, -0.35f)),
+    CINEMATIC("Cinematic", ColorAdjustments(-0.05f, 0.25f, -0.15f, 0.12f)),
+    BLACK_AND_WHITE("Black & White", ColorAdjustments(0f, 0f, -1f, 0f))
+}
+
+@Serializable
 data class JobSettings(
     val captionsEnabled: Boolean = true,
     val captionStyle: String = "default",
@@ -809,6 +835,7 @@ data class JobSettings(
     val customWords: String = "", // Names, brands, terms passed to Whisper
     val aspect: AspectRatio = AspectRatio.NINE_SIXTEEN,
     val layout: Layout = Layout.Canvas(),
+    val colorAdjustments: ColorAdjustments = ColorAdjustments(),
     val layoutType: String = "single",
     val aspectRatio: String = "9:16",
     val panX: Float = 0.5f,

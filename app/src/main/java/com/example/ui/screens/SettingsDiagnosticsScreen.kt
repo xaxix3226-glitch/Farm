@@ -64,6 +64,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
+import androidx.compose.foundation.layout.defaultMinSize
+import com.example.domain.findclips.FindClipsDiagnostics
 import com.example.ui.MainViewModel
 import com.example.ui.theme.Accent
 import com.example.ui.theme.Amber
@@ -92,6 +94,7 @@ fun SettingsDiagnosticsScreen(
     val captionTimingResult by viewModel.captionTimingCheckResult.collectAsState()
     val isFontCheckOpen by viewModel.isFontCheckOpen.collectAsState()
     val fontSelfCheckResult by viewModel.fontSelfCheckResult.collectAsState()
+    val findClipsDiagnostics by viewModel.findClipsDiagnostics.collectAsState()
     var selectedEntry by remember { mutableStateOf<AppErrorEntry?>(null) }
 
     if (isFontCheckOpen) {
@@ -218,137 +221,154 @@ fun SettingsDiagnosticsScreen(
             }
         }
 
-        // SELF-TEST SHORTCUT ROW
-        Row(
+        // SCROLLABLE DIAGNOSTICS BODY (Shortcut rows + Last Find Clips run + Caption timing + Log entries)
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
-                .background(Surface)
-                .border(1.dp, DividerColor, RoundedCornerShape(12.dp))
-                .clickable { viewModel.openSelfTest() }
-                .padding(horizontal = 14.dp, vertical = 14.dp)
-                .testTag("diagnostics_open_selftest_row"),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+                .weight(1f)
+                .verticalScroll(rememberScrollState())
+                .padding(bottom = 20.dp)
+                .testTag("diagnostics_scroll_body"),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text("Codec & Layout Self-Test", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
-                Text("Run on-device diagnostics and frame verification", fontSize = 12.sp, color = TextSecondary)
-            }
-            Text("Open", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Accent)
-        }
-
-        // CHECK CAPTION TIMING BUTTON ROW
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
-                .background(Surface)
-                .border(1.dp, DividerColor, RoundedCornerShape(12.dp))
-                .clickable { viewModel.checkCurrentClipCaptionTiming() }
-                .padding(horizontal = 14.dp, vertical = 14.dp)
-                .testTag("diagnostics_check_caption_timing_row"),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text("Check caption timing", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
-                Text("Verify real words of current clip against current template rules", fontSize = 12.sp, color = TextSecondary)
-            }
-            Text("Run", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Accent)
-        }
-
-        // FONT CHECK ROW
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
-                .background(Surface)
-                .border(1.dp, DividerColor, RoundedCornerShape(12.dp))
-                .clickable { viewModel.openFontCheck() }
-                .padding(horizontal = 14.dp, vertical = 14.dp)
-                .testTag("diagnostics_font_check_row"),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text("Font check", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
-                val fontSummary = fontSelfCheckResult?.let { res ->
-                    "${res.fontFiles.size} files • ${res.duplicateCount} duplicate • ${res.templateWarnings.size} missing weight"
-                } ?: "Inspect res/font files, sizes, SHA-256 checksums, rendered samples & weights"
-                Text(fontSummary, fontSize = 12.sp, color = TextSecondary)
-            }
-            Text("Open", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Accent)
-        }
-
-        captionTimingResult?.let { result ->
-            val cardTint = when {
-                !result.hasTranscript -> Amber
-                result.violations.isNotEmpty() -> ErrorRed
-                else -> Accent
-            }
-            Column(
+            // SELF-TEST SHORTCUT ROW
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(12.dp))
                     .background(Surface)
-                    .border(1.dp, cardTint.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
-                    .padding(12.dp)
-                    .testTag("diagnostics_caption_timing_result"),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
+                    .border(1.dp, DividerColor, RoundedCornerShape(12.dp))
+                    .clickable { viewModel.openSelfTest() }
+                    .padding(horizontal = 14.dp, vertical = 14.dp)
+                    .testTag("diagnostics_open_selftest_row"),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                val headline = when {
-                    !result.hasTranscript -> "No transcript words on ${result.clipTitle}"
-                    result.violations.isEmpty() -> "Caption timing OK (${result.wordCount} words, ${result.groupCount} groups)"
-                    else -> "${result.violations.size} timing violation${if (result.violations.size == 1) "" else "s"} found"
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Codec & Layout Self-Test", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                    Text("Run on-device diagnostics and frame verification", fontSize = 12.sp, color = TextSecondary)
                 }
-                Text(headline, fontSize = 13.sp, fontWeight = FontWeight.Bold, color = cardTint)
-                if (result.templateName.isNotBlank()) {
-                    Text(
-                        text = "${result.clipTitle} • ${result.templateName} • ${result.checkedSampleCount} samples",
-                        fontSize = 11.sp,
-                        color = TextSecondary
-                    )
-                }
-                result.violations.take(6).forEach { v ->
-                    Text(
-                        text = "• \"${v.wordText}\" @ ${v.timeMs}ms (${v.rule}): ${v.details}",
-                        fontSize = 11.sp,
-                        color = TextPrimary
-                    )
-                }
-                if (result.violations.size > 6) {
-                    Text(
-                        text = "+ ${result.violations.size - 6} more (see diagnostic log below)",
-                        fontSize = 11.sp,
-                        color = TextSecondary
-                    )
-                }
+                Text("Open", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Accent)
             }
-        }
 
-        // ENTRIES LIST
-        if (entries.isEmpty()) {
-            Box(
+            // CHECK CAPTION TIMING BUTTON ROW
+            Row(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(Surface),
-                contentAlignment = Alignment.Center
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Surface)
+                    .border(1.dp, DividerColor, RoundedCornerShape(12.dp))
+                    .clickable { viewModel.checkCurrentClipCaptionTiming() }
+                    .padding(horizontal = 14.dp, vertical = 14.dp)
+                    .testTag("diagnostics_check_caption_timing_row"),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Icon(Icons.Default.Info, contentDescription = null, tint = Accent, modifier = Modifier.size(32.dp))
-                    Text("No errors or warnings recorded", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
-                    Text("Errors, warnings, and fallback notices will appear here.", fontSize = 12.sp, color = TextSecondary)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Check caption timing", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                    Text("Verify real words of current clip against current template rules", fontSize = 12.sp, color = TextSecondary)
+                }
+                Text("Run", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Accent)
+            }
+
+            // FONT CHECK ROW
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Surface)
+                    .border(1.dp, DividerColor, RoundedCornerShape(12.dp))
+                    .clickable { viewModel.openFontCheck() }
+                    .padding(horizontal = 14.dp, vertical = 14.dp)
+                    .testTag("diagnostics_font_check_row"),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Font check", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                    val fontSummary = fontSelfCheckResult?.let { res ->
+                        "${res.fontFiles.size} files • ${res.duplicateCount} duplicate • ${res.templateWarnings.size} missing weight"
+                    } ?: "Inspect res/font files, sizes, SHA-256 checksums, rendered samples & weights"
+                    Text(fontSummary, fontSize = 12.sp, color = TextSecondary)
+                }
+                Text("Open", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Accent)
+            }
+
+            if (findClipsDiagnostics != null) {
+                FindClipsDiagnosticsCard(
+                    diagnostics = findClipsDiagnostics!!,
+                    onCopy = { formatted ->
+                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        clipboard?.setPrimaryClip(ClipData.newPlainText("Find Clips Diagnostics", formatted))
+                        Toast.makeText(context, "Copied Find Clips diagnostics", Toast.LENGTH_SHORT).show()
+                    }
+                )
+            }
+
+            captionTimingResult?.let { result ->
+                val cardTint = when {
+                    !result.hasTranscript -> Amber
+                    result.violations.isNotEmpty() -> ErrorRed
+                    else -> Accent
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Surface)
+                        .border(1.dp, cardTint.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                        .padding(12.dp)
+                        .testTag("diagnostics_caption_timing_result"),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    val headline = when {
+                        !result.hasTranscript -> "No transcript words on ${result.clipTitle}"
+                        result.violations.isEmpty() -> "Caption timing OK (${result.wordCount} words, ${result.groupCount} groups)"
+                        else -> "${result.violations.size} timing violation${if (result.violations.size == 1) "" else "s"} found"
+                    }
+                    Text(headline, fontSize = 13.sp, fontWeight = FontWeight.Bold, color = cardTint)
+                    if (result.templateName.isNotBlank()) {
+                        Text(
+                            text = "${result.clipTitle} • ${result.templateName} • ${result.checkedSampleCount} samples",
+                            fontSize = 11.sp,
+                            color = TextSecondary
+                        )
+                    }
+                    result.violations.take(6).forEach { v ->
+                        Text(
+                            text = "• \"${v.wordText}\" @ ${v.timeMs}ms (${v.rule}): ${v.details}",
+                            fontSize = 11.sp,
+                            color = TextPrimary
+                        )
+                    }
+                    if (result.violations.size > 6) {
+                        Text(
+                            text = "+ ${result.violations.size - 6} more (see diagnostic log below)",
+                            fontSize = 11.sp,
+                            color = TextSecondary
+                        )
+                    }
                 }
             }
-        } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                contentPadding = PaddingValues(bottom = 20.dp)
-            ) {
-                items(entries, key = { it.id }) { entry ->
+
+            if (entries.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 24.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Surface)
+                        .padding(24.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Icon(Icons.Default.Info, contentDescription = null, tint = Accent, modifier = Modifier.size(32.dp))
+                        Text("No errors or warnings recorded", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                        Text("Errors, warnings, and fallback notices will appear here.", fontSize = 12.sp, color = TextSecondary)
+                    }
+                }
+            } else {
+                entries.forEach { entry ->
                     val tint = when (entry.severity) {
                         AppErrorSeverity.ERROR -> ErrorRed
                         AppErrorSeverity.WARNING -> Amber
@@ -707,5 +727,156 @@ private fun FontCheckItemCard(item: FontFileCheckItem) {
             }
         }
     }
+}
+
+@Composable
+private fun FindClipsDiagnosticsCard(
+    diagnostics: FindClipsDiagnostics,
+    onCopy: (String) -> Unit
+) {
+    val formattedText = remember(diagnostics) {
+        formatFindClipsDiagnosticsForCopy(diagnostics)
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(Surface)
+            .border(1.dp, DividerColor, RoundedCornerShape(12.dp))
+            .padding(12.dp)
+            .testTag("diagnostics_find_clips_section"),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Last Find Clips run",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TextPrimary
+                )
+                if (diagnostics.videoName.isNotBlank()) {
+                    Text(
+                        text = diagnostics.videoName,
+                        fontSize = 11.sp,
+                        color = TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            OutlinedButton(
+                onClick = { onCopy(formattedText) },
+                shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                modifier = Modifier
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("diagnostics_copy_find_clips_button")
+            ) {
+                Icon(Icons.Default.ContentCopy, contentDescription = "Copy Find Clips diagnostics", tint = Accent, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Copy", fontSize = 12.sp, color = TextPrimary)
+            }
+        }
+
+        Text(
+            text = "Gemini raw replies (${diagnostics.chunkReplies.size} chunk${if (diagnostics.chunkReplies.size == 1) "" else "s"})",
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = Accent
+        )
+        if (diagnostics.chunkReplies.isEmpty()) {
+            Text(
+                text = "No Gemini replies recorded.",
+                fontSize = 12.sp,
+                color = TextSecondary
+            )
+        } else {
+            diagnostics.chunkReplies.forEach { chunk ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Raised)
+                        .padding(8.dp)
+                        .testTag("diagnostics_find_clips_chunk_${chunk.chunkIndex}"),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = "Chunk ${chunk.chunkIndex + 1}/${chunk.totalChunks.coerceAtLeast(1)} (${chunk.startMs}ms..${chunk.endMs}ms)",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = TextPrimary
+                    )
+                    Text(
+                        text = chunk.rawReply,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = TextSecondary
+                    )
+                }
+            }
+        }
+
+        Text(
+            text = "Changed or dropped moments (${diagnostics.momentAdjustments.size})",
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = Amber
+        )
+        if (diagnostics.momentAdjustments.isEmpty()) {
+            Text(
+                text = "No moments changed or dropped.",
+                fontSize = 12.sp,
+                color = TextSecondary
+            )
+        } else {
+            Column(
+                modifier = Modifier.testTag("diagnostics_find_clips_adjustments"),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                diagnostics.momentAdjustments.forEach { adj ->
+                    Text(
+                        text = "• ${adj.kind}: ${adj.details}",
+                        fontSize = 12.sp,
+                        color = TextPrimary
+                    )
+                }
+            }
+        }
+    }
+}
+
+internal fun formatFindClipsDiagnosticsForCopy(diagnostics: FindClipsDiagnostics): String {
+    return buildString {
+        appendLine("Last Find Clips run${if (diagnostics.videoName.isNotBlank()) ": ${diagnostics.videoName}" else ""}")
+        if (diagnostics.jobId.isNotBlank()) {
+            appendLine("Job ID: ${diagnostics.jobId}")
+        }
+        appendLine()
+        appendLine("=== Gemini raw replies ===")
+        if (diagnostics.chunkReplies.isEmpty()) {
+            appendLine("(none)")
+        } else {
+            diagnostics.chunkReplies.forEach { chunk ->
+                appendLine("Chunk ${chunk.chunkIndex + 1}/${chunk.totalChunks.coerceAtLeast(1)} (${chunk.startMs}ms..${chunk.endMs}ms):")
+                appendLine(chunk.rawReply)
+            }
+        }
+        appendLine()
+        appendLine("=== Changed or dropped moments ===")
+        if (diagnostics.momentAdjustments.isEmpty()) {
+            appendLine("(none)")
+        } else {
+            diagnostics.momentAdjustments.forEach { adj ->
+                appendLine("- ${adj.kind}: ${adj.details}")
+            }
+        }
+    }.trim()
 }
 

@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -115,8 +116,10 @@ fun TemplatesTabStripContent(
     hasWords: Boolean,
     isTranscribing: Boolean,
     captionCustomNotice: String?,
+    isRemovePunctuationEnabled: Boolean = false,
     onSelectTemplate: (CaptionTemplate) -> Unit,
     onSelectStylePreset: (String) -> Unit,
+    onToggleRemovePunctuation: (Boolean) -> Unit = {},
     onSelectLookEffect: (String?) -> Unit,
     onLookEffectStrengthChange: (Float) -> Unit,
     onSelectMotionEffect: (String?) -> Unit,
@@ -456,10 +459,42 @@ fun TemplatesTabStripContent(
             }
 
             TemplateSubSection.STYLES -> {
-                StylesAaRow(
-                    selectedStylePresetId = activeOverrides.stylePresetId,
-                    onSelectStyle = onSelectStylePreset
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    StylesAaRow(
+                        selectedStylePresetId = activeOverrides.stylePresetId,
+                        onSelectStyle = onSelectStylePreset
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 48.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(com.example.ui.theme.Surface)
+                            .border(1.dp, DividerColor, RoundedCornerShape(10.dp))
+                            .clickable { onToggleRemovePunctuation(!isRemovePunctuationEnabled) }
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Remove punctuation",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextPrimary
+                        )
+                        Switch(
+                            checked = isRemovePunctuationEnabled,
+                            onCheckedChange = onToggleRemovePunctuation,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Ground,
+                                checkedTrackColor = Accent,
+                                uncheckedThumbColor = TextSecondary,
+                                uncheckedTrackColor = Raised
+                            ),
+                            modifier = Modifier.testTag("captions_remove_punctuation_switch")
+                        )
+                    }
+                }
             }
 
             TemplateSubSection.EFFECTS -> {

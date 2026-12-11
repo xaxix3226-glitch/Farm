@@ -22,15 +22,46 @@ enum class FindClipsTranscriptionOption(
     ONLINE("Online", "Faster, uses mobile data")
 }
 
-@Serializable
+@Serializable(with = ClipLengthOptionSerializer::class)
 enum class ClipLengthOption(
     val label: String,
     val minSec: Int,
     val maxSec: Int
 ) {
-    SHORT_15_30("15-30s", 15, 30),
-    MEDIUM_30_60("30-60s", 30, 60),
-    LONG_60_90("60-90s", 60, 90)
+    SHORT("Short", 10, 20),
+    MEDIUM("Medium", 20, 40);
+
+    companion object {
+        fun fromSerializedName(raw: String?): ClipLengthOption {
+            return when (raw?.trim()?.uppercase()) {
+                "SHORT", "SHORT_15_30" -> SHORT
+                "MEDIUM", "MEDIUM_30_60", "LONG", "LONG_60_90" -> MEDIUM
+                else -> MEDIUM
+            }
+        }
+
+        fun resolveRangeSeconds(selected: Collection<ClipLengthOption>): Pair<Int, Int> {
+            val effective = if (selected.isEmpty()) listOf(MEDIUM) else selected
+            return effective.minOf { it.minSec } to effective.maxOf { it.maxSec }
+        }
+    }
+}
+
+object ClipLengthOptionSerializer : kotlinx.serialization.KSerializer<ClipLengthOption> {
+    override val descriptor: kotlinx.serialization.descriptors.SerialDescriptor =
+        kotlinx.serialization.descriptors.PrimitiveSerialDescriptor(
+            "ClipLengthOption",
+            kotlinx.serialization.descriptors.PrimitiveKind.STRING
+        )
+
+    override fun serialize(encoder: kotlinx.serialization.encoding.Encoder, value: ClipLengthOption) {
+        encoder.encodeString(value.name)
+    }
+
+    override fun deserialize(decoder: kotlinx.serialization.encoding.Decoder): ClipLengthOption {
+        val raw = runCatching { decoder.decodeString() }.getOrNull()
+        return ClipLengthOption.fromSerializedName(raw)
+    }
 }
 
 @Serializable
@@ -102,6 +133,30 @@ data class FoundClipCandidate(
 }
 
 @Serializable
+data class FindClipsChunkReplyDiagnostic(
+    val chunkIndex: Int,
+    val totalChunks: Int,
+    val startMs: Long,
+    val endMs: Long,
+    val rawReply: String
+)
+
+@Serializable
+data class FindClipsMomentAdjustment(
+    val kind: String,
+    val details: String
+)
+
+@Serializable
+data class FindClipsDiagnostics(
+    val jobId: String = "",
+    val videoName: String = "",
+    val recordedAtMs: Long = 0L,
+    val chunkReplies: List<FindClipsChunkReplyDiagnostic> = emptyList(),
+    val momentAdjustments: List<FindClipsMomentAdjustment> = emptyList()
+)
+
+@Serializable
 data class FindClipsJobRecord(
     val jobId: String = "",
     val status: FindClipsJobStatus = FindClipsJobStatus.IDLE,
@@ -110,7 +165,9 @@ data class FindClipsJobRecord(
     val videoDurationMs: Long = 0L,
     val clipCount: ClipCountOption = ClipCountOption.AUTO,
     val transcription: FindClipsTranscriptionOption = FindClipsTranscriptionOption.ONLINE,
-    val clipLength: ClipLengthOption = ClipLengthOption.MEDIUM_30_60,
+    val clipLength: ClipLengthOption = ClipLengthOption.MEDIUM,
+    val clipLengths: Set<ClipLengthOption> = emptySet(),
+    val lookForQuery: String = "",
     val whisperModelId: String = "fast",
     val overallProgressPercent: Int = 0,
     val currentStep: FindClipsStep = FindClipsStep.READING_AUDIO,
@@ -121,6 +178,10 @@ data class FindClipsJobRecord(
     val startedAtMs: Long = 0L,
     val updatedAtMs: Long = 0L
 ) {
+    fun resolvedClipLengths(): Set<ClipLengthOption> {
+        return if (clipLengths.isNotEmpty()) clipLengths else setOf(clipLength)
+    }
+
     companion object {
         fun defaultSteps(): List<FindClipsStepProgress> =
             FindClipsStep.entries.map { FindClipsStepProgress(step = it) }

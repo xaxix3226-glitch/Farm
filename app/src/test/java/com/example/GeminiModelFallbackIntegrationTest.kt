@@ -216,7 +216,7 @@ class GeminiModelFallbackIntegrationTest {
             videoUri = "content://video/1",
             totalDurationMs = 5_000L,
             clipCount = ClipCountOption.AUTO,
-            clipLength = ClipLengthOption.SHORT_15_30,
+            clipLength = ClipLengthOption.SHORT,
             apiKey = "AIzaSyTestKey123456"
         )
         assertEquals(1, picks.size)
@@ -240,7 +240,7 @@ class GeminiModelFallbackIntegrationTest {
                 videoUri = "content://video/1",
                 totalDurationMs = 5_000L,
                 clipCount = ClipCountOption.AUTO,
-                clipLength = ClipLengthOption.SHORT_15_30,
+                clipLength = ClipLengthOption.SHORT,
                 apiKey = "AIzaSyBadKey123456"
             )
             false
@@ -262,7 +262,7 @@ class GeminiModelFallbackIntegrationTest {
                 videoUri = "content://video/1",
                 totalDurationMs = 5_000L,
                 clipCount = ClipCountOption.AUTO,
-                clipLength = ClipLengthOption.SHORT_15_30,
+                clipLength = ClipLengthOption.SHORT,
                 apiKey = "AIzaSyTestKey123456"
             )
             false

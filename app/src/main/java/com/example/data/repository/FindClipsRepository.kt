@@ -1,6 +1,7 @@
 package com.example.data.repository
 
 import android.content.Context
+import com.example.domain.findclips.FindClipsDiagnostics
 import com.example.domain.findclips.FindClipsJobRecord
 import com.example.domain.findclips.FindClipsJobStatus
 import com.example.domain.findclips.FindClipsStep
@@ -25,12 +26,14 @@ class FindClipsRepository(context: Context) {
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val stateFile = File(appContext.filesDir, STATE_FILE_NAME)
+    private val diagnosticsFile = File(appContext.filesDir, DIAGNOSTICS_FILE_NAME)
 
     init {
         ensureLoaded()
     }
 
     val jobRecord: StateFlow<FindClipsJobRecord> = sharedState.asStateFlow()
+    val diagnostics: StateFlow<FindClipsDiagnostics?> = sharedDiagnostics.asStateFlow()
 
     fun getLastTranscriptionOption(): FindClipsTranscriptionOption {
         val raw = prefs.getString(KEY_LAST_TRANSCRIPTION, null)
@@ -51,6 +54,27 @@ class FindClipsRepository(context: Context) {
         synchronized(stateLock) {
             sharedState.value = record
             writeRecordToDiskLocked(record)
+        }
+    }
+
+    fun currentDiagnostics(): FindClipsDiagnostics? {
+        ensureLoaded()
+        return sharedDiagnostics.value
+    }
+
+    fun saveDiagnostics(diagnostics: FindClipsDiagnostics) {
+        synchronized(stateLock) {
+            sharedDiagnostics.value = diagnostics
+            writeDiagnosticsToDiskLocked(diagnostics)
+        }
+    }
+
+    fun clearDiagnostics() {
+        synchronized(stateLock) {
+            sharedDiagnostics.value = null
+            if (diagnosticsFile.exists()) {
+                diagnosticsFile.delete()
+            }
         }
     }
 
@@ -327,6 +351,7 @@ class FindClipsRepository(context: Context) {
             if (loaded != null) {
                 sharedState.value = loaded
             }
+            sharedDiagnostics.value = readDiagnosticsFromDiskLocked()
             return sharedState.value
         }
     }
@@ -338,6 +363,7 @@ class FindClipsRepository(context: Context) {
                 sharedState.value = disk ?: FindClipsJobRecord(
                     transcription = getLastTranscriptionOption()
                 )
+                sharedDiagnostics.value = readDiagnosticsFromDiskLocked()
                 loadedFromDisk = true
                 lastFilesDirPath = appContext.filesDir.absolutePath
             }
@@ -381,10 +407,48 @@ class FindClipsRepository(context: Context) {
         }
     }
 
+    private fun readDiagnosticsFromDiskLocked(): FindClipsDiagnostics? {
+        if (!diagnosticsFile.exists()) return null
+        return try {
+            val raw = diagnosticsFile.readText()
+            if (raw.isBlank()) null else json.decodeFromString<FindClipsDiagnostics>(raw)
+        } catch (e: Exception) {
+            AppErrorReporter.report(
+                source = "FindClipsRepository.readDiagnostics",
+                throwable = e,
+                userMessage = "Failed reading Find Clips diagnostics: ${e.localizedMessage}",
+                severity = AppErrorSeverity.WARNING,
+                showBanner = false
+            )
+            null
+        }
+    }
+
+    private fun writeDiagnosticsToDiskLocked(diagnostics: FindClipsDiagnostics) {
+        try {
+            val tmp = File(appContext.filesDir, "$DIAGNOSTICS_FILE_NAME.tmp")
+            tmp.writeText(json.encodeToString(diagnostics))
+            if (diagnosticsFile.exists()) diagnosticsFile.delete()
+            if (!tmp.renameTo(diagnosticsFile)) {
+                diagnosticsFile.writeText(tmp.readText())
+                tmp.delete()
+            }
+        } catch (e: Exception) {
+            AppErrorReporter.report(
+                source = "FindClipsRepository.writeDiagnostics",
+                throwable = e,
+                userMessage = "Failed saving Find Clips diagnostics: ${e.localizedMessage}",
+                severity = AppErrorSeverity.WARNING,
+                showBanner = false
+            )
+        }
+    }
+
     companion object {
         private const val PREFS_NAME = "clip_farm_find_clips_prefs"
         private const val KEY_LAST_TRANSCRIPTION = "last_transcription_option"
         private const val STATE_FILE_NAME = "find_clips_state.json"
+        private const val DIAGNOSTICS_FILE_NAME = "find_clips_diagnostics.json"
 
         private val json = Json {
             ignoreUnknownKeys = true
@@ -395,6 +459,7 @@ class FindClipsRepository(context: Context) {
         private var loadedFromDisk = false
         private var lastFilesDirPath: String? = null
         private val sharedState = MutableStateFlow(FindClipsJobRecord())
+        private val sharedDiagnostics = MutableStateFlow<FindClipsDiagnostics?>(null)
 
         fun computeOverallPercent(step: FindClipsStep, stepPercent: Int): Int {
             val frac = stepPercent.coerceIn(0, 100) / 100f

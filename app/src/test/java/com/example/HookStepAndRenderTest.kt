@@ -51,7 +51,7 @@ import org.robolectric.annotation.Config
 import java.io.File
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36])
+@Config(sdk = [36], qualifiers = "w411dp-h915dp")
 class HookStepAndRenderTest {
 
     @get:Rule
@@ -278,14 +278,14 @@ class HookStepAndRenderTest {
         composeTestRule.waitForIdle()
 
         // Pick Gemini card 0
-        composeTestRule.onNodeWithTag("hook_option_card_0").performClick()
+        composeTestRule.onNodeWithTag("hook_option_card_0").performScrollTo().performClick()
         composeTestRule.waitForIdle()
         var hook = vm.currentJob.value!!.clips.first().hookTitle
         assertTrue(hook.enabled)
         assertEquals("First viral hook", hook.text)
 
         // Choose "None"
-        composeTestRule.onNodeWithTag("hook_option_none_card").performClick()
+        composeTestRule.onNodeWithTag("hook_option_none_card").performScrollTo().performClick()
         composeTestRule.waitForIdle()
         hook = vm.currentJob.value!!.clips.first().hookTitle
         assertFalse(hook.enabled)
@@ -306,10 +306,14 @@ class HookStepAndRenderTest {
         assertTrue(hook.positionY >= 0.70f)
         assertEquals(HookEntranceAnimation.SLIDE, hook.entranceAnimation)
 
-        // Toggle Background Box off -> on
-        composeTestRule.onNodeWithTag("hook_box_enabled_toggle").performScrollTo().performClick()
+        // Set Box behind text to None -> White -> Black
+        composeTestRule.onNodeWithTag("hook_box_none_button").performScrollTo().performClick()
         composeTestRule.waitForIdle()
         assertFalse(vm.currentJob.value!!.clips.first().hookTitle.boxEnabled)
+
+        composeTestRule.onNodeWithTag("hook_box_white_button").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        assertTrue(vm.currentJob.value!!.clips.first().hookTitle.boxEnabled)
 
         // Open Font Picker Bottom Sheet
         composeTestRule.onNodeWithTag("hook_font_button").performScrollTo().performClick()
@@ -334,6 +338,7 @@ class HookStepAndRenderTest {
         composeTestRule.waitForIdle()
 
         composeTestRule.onNodeWithTag("hook_error_text")
+            .performScrollTo()
             .assertIsDisplayed()
             .assertTextContains("Gemini API returned HTTP 429 rate limit exceeded")
 

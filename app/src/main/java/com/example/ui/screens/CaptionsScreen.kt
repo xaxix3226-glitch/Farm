@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -13,12 +14,15 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.activity.compose.BackHandler
 import androidx.compose.material.icons.Icons
@@ -28,6 +32,7 @@ import androidx.compose.material.icons.filled.CloseFullscreen
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudOff
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.Refresh
@@ -140,6 +145,7 @@ fun CaptionsScreen(
     val networkStatus by viewModel.networkStatus.collectAsState()
     val micDictationState by viewModel.micDictationState.collectAsState()
     val clipTranscriptionState by viewModel.clipTranscriptionState.collectAsState()
+    val clipTranscriptionStatuses by viewModel.clipTranscriptionStatuses.collectAsState()
     val pendingTranscriptionRequest by viewModel.pendingTranscriptionRequest.collectAsState()
     val pendingRegenerateClipId by viewModel.pendingRegenerateConfirmationClipId.collectAsState()
     val transcriptionKeyStatus by viewModel.transcriptionKeyStatus.collectAsState()
@@ -147,6 +153,7 @@ fun CaptionsScreen(
     val brandColors by viewModel.brandColors.collectAsState()
     val captionCustomNotice by viewModel.captionCustomNotice.collectAsState()
     val applyAllConfirmCount by viewModel.applyAllConfirmCount.collectAsState()
+    val pendingModeSwitchTarget by viewModel.pendingModeSwitchTarget.collectAsState()
 
     val currentJob = job ?: return
     val activeClip = currentJob.clips.find { it.id == currentJob.activeClipId }
@@ -174,6 +181,11 @@ fun CaptionsScreen(
     BackHandler(enabled = isPreviewExpanded) { isPreviewExpanded = false }
     var showTranscriptionSheet by remember { mutableStateOf(false) }
     val transcriptionSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    LaunchedEffect(pendingModeSwitchTarget) {
+        if (pendingModeSwitchTarget != null) {
+            showTranscriptionSheet = false
+        }
+    }
     var showManualCaptionDialog by remember { mutableStateOf(false) }
     var manualCaptionDraft by remember { mutableStateOf("") }
 
@@ -212,6 +224,10 @@ fun CaptionsScreen(
         FontRepository.resolveEmojiTypeface(context)
     }
 
+    LaunchedEffect(currentJob.id, activeClip.id) {
+        viewModel.syncOnDeviceTranscriptionWorkerState(currentJob.id, activeClip.id)
+    }
+
     LaunchedEffect(settings.quality) {
         if (viewModel.whisperModelManager.selectedModelId.value != settings.quality) {
             viewModel.whisperModelManager.selectModel(settings.quality)
@@ -225,11 +241,24 @@ fun CaptionsScreen(
         }
     }
 
-    val previewWords = remember(activeClip.words, clipTranscriptionState) {
-        val partial = (clipTranscriptionState as? MainViewModel.ClipTranscriptionState.Running)?.partialWords
+    val activeClipStatus = remember(activeClip.id, activeClip.words, activeClip.transcriptHash, activeClip.hasManualTranscriptEdits, clipTranscriptionStatuses, clipTranscriptionState) {
+        clipTranscriptionStatuses[activeClip.id] ?: when {
+            (clipTranscriptionState as? MainViewModel.ClipTranscriptionState.Running)?.clipId == activeClip.id ->
+                MainViewModel.ClipTranscriptionStatus.TRANSCRIBING
+            activeClip.hasManualTranscriptEdits || activeClip.transcriptHash != null || activeClip.words.any { !it.outsideClip } ->
+                MainViewModel.ClipTranscriptionStatus.READY
+            else -> MainViewModel.ClipTranscriptionStatus.WAITING
+        }
+    }
+    val isDownloadTranscriptEnabled = activeClipStatus == MainViewModel.ClipTranscriptionStatus.READY
+    val previewWords = remember(activeClip.id, activeClip.words, clipTranscriptionState) {
+        val runningForActiveClip = (clipTranscriptionState as? MainViewModel.ClipTranscriptionState.Running)
+            ?.takeIf { it.clipId == activeClip.id }
+        val partial = runningForActiveClip?.partialWords.orEmpty()
         when {
-            activeClip.words.any { !it.outsideClip } -> activeClip.words
-            !partial.isNullOrEmpty() -> partial
+            runningForActiveClip != null &&
+                partial.count { !it.outsideClip } > activeClip.words.count { !it.outsideClip } -> partial
+            runningForActiveClip != null && activeClip.words.isEmpty() && partial.isNotEmpty() -> partial
             else -> activeClip.words
         }
     }
@@ -310,27 +339,29 @@ fun CaptionsScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Text(
-                        text = "Apply to all clips",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = TextSecondary
-                    )
-                    Switch(
-                        checked = currentJob.studioApplyToAllClips,
-                        onCheckedChange = { viewModel.toggleStudioApplyToAll(it) },
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = Ground,
-                            checkedTrackColor = Accent,
-                            uncheckedThumbColor = TextSecondary,
-                            uncheckedTrackColor = Raised
-                        ),
-                        modifier = Modifier.testTag("captions_apply_all_switch")
-                    )
+                if (currentJob.clips.size > 1 && !currentJob.isBatch) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "Apply to all clips",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = TextSecondary
+                        )
+                        Switch(
+                            checked = currentJob.studioApplyToAllClips,
+                            onCheckedChange = { viewModel.toggleStudioApplyToAll(it) },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Ground,
+                                checkedTrackColor = Accent,
+                                uncheckedThumbColor = TextSecondary,
+                                uncheckedTrackColor = Raised
+                            ),
+                            modifier = Modifier.testTag("captions_apply_all_switch")
+                        )
+                    }
                 }
 
                 val isOnlineMode = settings.mode == TranscriptionMode.ONLINE_CLOUD
@@ -366,6 +397,129 @@ fun CaptionsScreen(
                         tint = pillTint,
                         modifier = Modifier.size(18.dp)
                     )
+                }
+            }
+        }
+
+        // Visible Emojis on/off switch + Download transcript action
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Emojis",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextPrimary
+                )
+                Switch(
+                    checked = settings.emojisEnabled,
+                    onCheckedChange = { viewModel.setEmojisEnabled(it) },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Ground,
+                        checkedTrackColor = Accent,
+                        uncheckedThumbColor = TextSecondary,
+                        uncheckedTrackColor = Raised
+                    ),
+                    modifier = Modifier.testTag("captions_emojis_switch")
+                )
+            }
+
+            OutlinedButton(
+                onClick = { viewModel.exportClipSrt(activeClip.id) },
+                enabled = isDownloadTranscriptEnabled,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, if (isDownloadTranscriptEnabled) Accent else DividerColor),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                modifier = Modifier
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("captions_download_transcript_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Download,
+                    contentDescription = "Download transcript",
+                    tint = if (isDownloadTranscriptEnabled) Accent else TextSecondary,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Download transcript",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (isDownloadTranscriptEnabled) Accent else TextSecondary
+                )
+            }
+        }
+
+        // Per-clip status strip (waiting / transcribing / ready); click any clip to open & edit
+        LazyRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 2.dp)
+                .testTag("captions_clips_strip"),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            items(currentJob.clips, key = { it.id }) { clip ->
+                val isSelected = clip.id == activeClip.id
+                val clipStatus = clipTranscriptionStatuses[clip.id] ?: when {
+                    (clipTranscriptionState as? MainViewModel.ClipTranscriptionState.Running)?.clipId == clip.id ->
+                        MainViewModel.ClipTranscriptionStatus.TRANSCRIBING
+                    clip.hasManualTranscriptEdits || clip.transcriptHash != null || clip.words.any { !it.outsideClip } ->
+                        MainViewModel.ClipTranscriptionStatus.READY
+                    else -> MainViewModel.ClipTranscriptionStatus.WAITING
+                }
+                val statusColor = when (clipStatus) {
+                    MainViewModel.ClipTranscriptionStatus.READY -> Accent
+                    MainViewModel.ClipTranscriptionStatus.TRANSCRIBING -> Amber
+                    MainViewModel.ClipTranscriptionStatus.WAITING -> TextSecondary
+                }
+                Row(
+                    modifier = Modifier
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (isSelected) Raised else Surface)
+                        .border(
+                            width = if (isSelected) 1.5.dp else 1.dp,
+                            color = if (isSelected) Accent else DividerColor,
+                            shape = RoundedCornerShape(10.dp)
+                        )
+                        .clickable { viewModel.setActiveClip(clip.id) }
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                        .testTag("captions_clip_chip_${clip.id}"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = clip.title.ifBlank { clip.id },
+                        fontSize = 12.sp,
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                        color = if (isSelected) TextPrimary else TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(statusColor.copy(alpha = 0.16f))
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            text = clipStatus.label,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = statusColor,
+                            maxLines = 1,
+                            modifier = Modifier.testTag("captions_clip_status_${clip.id}")
+                        )
+                    }
                 }
             }
         }
@@ -716,9 +870,17 @@ fun CaptionsScreen(
                         }
 
                         val transcriptionErr = clipTranscriptionState as? MainViewModel.ClipTranscriptionState.Error
+                        val isEmptySuccess = clipTranscriptionState is MainViewModel.ClipTranscriptionState.Success &&
+                            (clipTranscriptionState as MainViewModel.ClipTranscriptionState.Success).isSpeechEmpty &&
+                            !hasPreviewWords
+                        val isCancelledState = clipTranscriptionState is MainViewModel.ClipTranscriptionState.Cancelled
                         val isTranscriptionKeyMissing = settings.enabled &&
                             settings.mode == TranscriptionMode.ONLINE_CLOUD &&
-                            (transcriptionErr?.isMissingKey == true || (!hasTranscriptionKey && !hasPreviewWords))
+                            (transcriptionErr?.isMissingKey == true ||
+                                (!hasTranscriptionKey && !hasPreviewWords &&
+                                    transcriptionErr == null &&
+                                    !isEmptySuccess &&
+                                    !isCancelledState))
                         if (isTranscriptionKeyMissing) {
                             Row(
                                 modifier = Modifier
@@ -768,7 +930,9 @@ fun CaptionsScreen(
                                 }
                             }
                         } else if (clipTranscriptionState is MainViewModel.ClipTranscriptionState.Running ||
-                            clipTranscriptionState is MainViewModel.ClipTranscriptionState.Error
+                            clipTranscriptionState is MainViewModel.ClipTranscriptionState.Error ||
+                            isCancelledState ||
+                            isEmptySuccess
                         ) {
                             CaptionsStatusBanner(
                                 state = clipTranscriptionState,
@@ -975,10 +1139,15 @@ fun CaptionsScreen(
                                     activeOverrides = activeOverrides,
                                     previewWords = previewWords,
                                     hasWords = hasPreviewWords,
-                                    isTranscribing = clipTranscriptionState is MainViewModel.ClipTranscriptionState.Running,
+                                    isTranscribing = activeClipStatus == MainViewModel.ClipTranscriptionStatus.TRANSCRIBING,
                                     captionCustomNotice = captionCustomNotice,
+                                    isRemovePunctuationEnabled = settings.isRemovePunctuationEnabled(
+                                        overrides = activeOverrides,
+                                        templateDefaultShowPunct = activeTemplate.defaultShowPunctuation
+                                    ),
                                     onSelectTemplate = { tpl -> viewModel.setCaptionTemplate(tpl.id) },
                                     onSelectStylePreset = { styleId -> viewModel.applyStylePreset(styleId) },
+                                    onToggleRemovePunctuation = { enabled -> viewModel.setRemovePunctuation(enabled) },
                                     onSelectLookEffect = { effId -> viewModel.selectLookEffect(effId) },
                                     onLookEffectStrengthChange = { str -> viewModel.setLookEffectStrength(str) },
                                     onSelectMotionEffect = { motId -> viewModel.setMotionEffect(motId) },
@@ -1034,11 +1203,11 @@ fun CaptionsScreen(
                                 )
 
                                 else -> HighlightTabContent(
-                                    words = activeClip.words,
+                                    words = previewWords,
                                     activeTemplate = activeTemplate,
                                     activeOverrides = activeOverrides,
                                     brandColors = brandColors,
-                                    isTranscribing = clipTranscriptionState is MainViewModel.ClipTranscriptionState.Running,
+                                    isTranscribing = activeClipStatus == MainViewModel.ClipTranscriptionStatus.TRANSCRIBING,
                                     onToggleWordHighlight = { wordIndex ->
                                         viewModel.toggleWordHighlightSimple(activeClip.id, wordIndex)
                                     },
@@ -1276,6 +1445,41 @@ fun CaptionsScreen(
                 }
             },
             modifier = Modifier.testTag("apply_all_confirm_dialog")
+        )
+    }
+
+    if (pendingModeSwitchTarget != null) {
+        AlertDialog(
+            onDismissRequest = { viewModel.dismissModeSwitchConfirmation() },
+            containerColor = Surface,
+            title = {
+                Text("Replace edited captions?", fontWeight = FontWeight.Bold, color = TextPrimary)
+            },
+            text = {
+                Text(
+                    text = "Switching will replace your edited captions.",
+                    fontSize = 13.sp,
+                    color = TextSecondary
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = { viewModel.confirmModeSwitchAndRetranscribe() },
+                    colors = ButtonDefaults.buttonColors(containerColor = ErrorRed, contentColor = TextPrimary),
+                    modifier = Modifier.testTag("mode_switch_anyway_button")
+                ) {
+                    Text("Switch anyway", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { viewModel.dismissModeSwitchConfirmation() },
+                    modifier = Modifier.testTag("mode_switch_keep_editing_button")
+                ) {
+                    Text("Keep editing", color = Accent, fontWeight = FontWeight.Bold)
+                }
+            },
+            modifier = Modifier.testTag("mode_switch_confirm_dialog")
         )
     }
 }

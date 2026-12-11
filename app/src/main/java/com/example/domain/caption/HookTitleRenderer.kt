@@ -2,10 +2,8 @@ package com.example.domain.caption
 
 import android.content.Context
 import android.graphics.Canvas
-import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.RectF
-import android.graphics.Shader
 import android.graphics.Typeface
 import com.example.domain.model.HookEntranceAnimation
 import com.example.domain.model.HookPositionPreset
@@ -19,9 +17,9 @@ import kotlin.math.abs
 
 /**
  * Shared Canvas renderer for Hook Titles used identically by live preview, Hook step, and Transformer export.
- * Supports full custom styling (fonts, solid/gradient text & box colors, corner roundness, size, opacity,
- * top/middle/bottom/custom draggable coordinates, 2-6s duration capped to clip length, entrance animations,
- * bundled Noto Color Emoji runs), auto-wrap + shrink-to-fit for long hooks, and strict caption collision
+ * Supports custom fonts, solid text & box colors, fixed 14dp corner roundness, fixed opacity 1, size,
+ * top/middle/bottom/custom draggable coordinates, startSec + 0..clipLength duration, entrance animations,
+ * bundled Noto Color Emoji runs, auto-wrap + shrink-to-fit for long hooks, and strict caption collision
  * resolution with warning reporting when both cannot fit without overlap.
  */
 object HookTitleRenderer {
@@ -54,20 +52,31 @@ object HookTitleRenderer {
         return 1f - u * u * u
     }
 
-    fun resolvedDurationMs(hookTitle: HookTitle, clipDurationMs: Long? = null): Long? {
-        val customSec = hookTitle.durationSec
-        val requestedMs: Long? = if (customSec != null) {
-            (customSec.coerceIn(2f, 6f) * 1000f).toLong()
+    fun resolvedWindowMs(hookTitle: HookTitle, clipDurationMs: Long? = null): Pair<Long, Long?> {
+        val startMs = (hookTitle.startSec.coerceAtLeast(0f) * 1000f).toLong()
+        val requestedDurMs: Long? = if (hookTitle.durationSec != null) {
+            (hookTitle.durationSec.coerceAtLeast(0f) * 1000f).toLong()
         } else {
             when (val dur = hookTitle.durationMode) {
                 is HookTitleDuration.WholeClip -> null
-                is HookTitleDuration.FirstSeconds -> dur.seconds.coerceAtLeast(1) * 1000L
+                is HookTitleDuration.FirstSeconds -> dur.seconds.coerceAtLeast(0) * 1000L
             }
         }
-        if (clipDurationMs != null && clipDurationMs > 0L) {
-            return if (requestedMs != null) minOf(requestedMs, clipDurationMs) else clipDurationMs
+        val endMs: Long? = if (clipDurationMs != null && clipDurationMs > 0L) {
+            if (requestedDurMs != null) {
+                minOf(startMs + requestedDurMs, clipDurationMs)
+            } else {
+                clipDurationMs
+            }
+        } else {
+            requestedDurMs?.let { startMs + it }
         }
-        return requestedMs
+        return startMs to endMs
+    }
+
+    fun resolvedDurationMs(hookTitle: HookTitle, clipDurationMs: Long? = null): Long? {
+        val (startMs, endMs) = resolvedWindowMs(hookTitle, clipDurationMs)
+        return endMs?.let { (it - startMs).coerceAtLeast(0L) }
     }
 
     fun resolveSafePositionY(hookTitle: HookTitle, captionPosY: Float, captionsEnabled: Boolean): Float {
@@ -89,20 +98,21 @@ object HookTitleRenderer {
         if (!hookTitle.enabled || hookTitle.text.isBlank()) return false
         if (timeMs < 0L) return false
         if (clipDurationMs != null && clipDurationMs > 0L && timeMs > clipDurationMs) return false
-        val endMs = resolvedDurationMs(hookTitle, clipDurationMs) ?: return true
-        return timeMs in 0L..endMs
+        val (startMs, endMs) = resolvedWindowMs(hookTitle, clipDurationMs)
+        if (timeMs < startMs) return false
+        if (endMs == null) return true
+        if (endMs <= startMs) return false
+        return timeMs in startMs..endMs
     }
 
     private fun hasCustomPlacementOrStyle(hookTitle: HookTitle): Boolean {
         return hookTitle.useCustomStyling ||
             hookTitle.positionPreset != HookPositionPreset.TOP ||
             hookTitle.fontId != null ||
-            hookTitle.textGradientEndColor != null ||
-            hookTitle.boxGradientEndColor != null ||
             !hookTitle.boxEnabled ||
             abs(hookTitle.sizeScale - 1.0f) > 0.001f ||
-            abs(hookTitle.opacity - 1.0f) > 0.001f ||
             hookTitle.durationSec != null ||
+            abs(hookTitle.startSec) > 0.001f ||
             hookTitle.entranceAnimation != HookEntranceAnimation.FADE ||
             abs(hookTitle.positionX - 0.5f) > 0.001f ||
             abs(hookTitle.rotationDeg) > 0.05f
@@ -327,11 +337,7 @@ object HookTitleRenderer {
 
         val maxMeasuredW = lineWidths.maxOrNull()?.coerceAtMost(frameW * 0.88f) ?: 0f
         val minDim = minOf(frameW, frameH).toFloat()
-        val cornerRadius = if (usesCustom) {
-            (hookTitle.boxCornerRadiusDp.coerceIn(0f, 40f) / 360f) * minDim
-        } else {
-            fontSizePx * 0.42f
-        }
+        val cornerRadius = (14f / 360f) * minDim
         val boxHalfW = (maxMeasuredW * 0.5f + padH).coerceAtMost(frameW * 0.47f)
         val boxHalfH = (totalTextH * 0.5f + padV).coerceAtMost(frameH * 0.44f)
 
@@ -638,8 +644,9 @@ object HookTitleRenderer {
     ): RectF? {
         if (!isVisibleAt(hookTitle, timeMs, clipDurationMs) || frameW <= 0 || frameH <= 0) return null
 
-        val endMs = resolvedDurationMs(hookTitle, clipDurationMs)
-        val exitAlpha = if (endMs != null) {
+        val (startMs, endMs) = resolvedWindowMs(hookTitle, clipDurationMs)
+        val elapsedMs = (timeMs - startMs).coerceAtLeast(0L)
+        val exitAlpha = if (endMs != null && (endMs - startMs) > EXIT_FADE_MS) {
             val remaining = (endMs - timeMs).coerceAtLeast(0L)
             if (remaining < EXIT_FADE_MS) (remaining.toFloat() / EXIT_FADE_MS).coerceIn(0f, 1f) else 1.0f
         } else {
@@ -666,13 +673,13 @@ object HookTitleRenderer {
         when (hookTitle.entranceAnimation) {
             HookEntranceAnimation.NONE -> Unit
             HookEntranceAnimation.FADE -> {
-                if (timeMs < ENTRANCE_ANIM_MS) {
-                    entranceAlpha = easeOutCubic(timeMs.coerceAtLeast(0L).toFloat() / ENTRANCE_ANIM_MS)
+                if (elapsedMs < ENTRANCE_ANIM_MS) {
+                    entranceAlpha = easeOutCubic(elapsedMs.toFloat() / ENTRANCE_ANIM_MS)
                 }
             }
             HookEntranceAnimation.POP -> {
-                if (timeMs < POP_ANIM_MS) {
-                    val p = (timeMs.coerceAtLeast(0L).toFloat() / POP_ANIM_MS).coerceIn(0f, 1f)
+                if (elapsedMs < POP_ANIM_MS) {
+                    val p = (elapsedMs.toFloat() / POP_ANIM_MS).coerceIn(0f, 1f)
                     entranceAlpha = easeOutCubic((p * 1.45f).coerceIn(0f, 1f))
                     animScale = if (p < 0.65f) {
                         val t = easeOutCubic(p / 0.65f)
@@ -684,8 +691,8 @@ object HookTitleRenderer {
                 }
             }
             HookEntranceAnimation.SLIDE -> {
-                if (timeMs < ENTRANCE_ANIM_MS) {
-                    val t = easeOutCubic(timeMs.coerceAtLeast(0L).toFloat() / ENTRANCE_ANIM_MS)
+                if (elapsedMs < ENTRANCE_ANIM_MS) {
+                    val t = easeOutCubic(elapsedMs.toFloat() / ENTRANCE_ANIM_MS)
                     entranceAlpha = t
                     val slideDist = frameH * 0.045f
                     val dir = if (centerY > frameH * 0.55f) 1f else -1f
@@ -694,7 +701,7 @@ object HookTitleRenderer {
             }
         }
 
-        val userOpacity = hookTitle.opacity.coerceIn(0f, 1f)
+        val userOpacity = 1.0f
         val combinedAlpha = (entranceAlpha * exitAlpha * userOpacity).coerceIn(0f, 1f)
         val alphaInt = (combinedAlpha * 255).toInt().coerceIn(0, 255)
         if (alphaInt == 0) return null
@@ -880,24 +887,10 @@ object HookTitleRenderer {
             val boxStartCol = hookTitle.boxColor.toInt()
             val boxBaseAlpha = ((boxStartCol ushr 24) and 0xFF).let { if (it == 0) 230 else it }
             val boxFinalAlpha = ((boxBaseAlpha / 255f) * combinedAlpha * 255f).toInt().coerceIn(0, 255)
-            val boxGradEnd = hookTitle.boxGradientEndColor
-            if (boxGradEnd != null) {
-                bgPaint.shader = LinearGradient(
-                    boxBounds.left,
-                    boxBounds.top,
-                    boxBounds.right,
-                    boxBounds.bottom,
-                    boxStartCol or 0xFF000000.toInt(),
-                    boxGradEnd.toInt() or 0xFF000000.toInt(),
-                    Shader.TileMode.CLAMP
-                )
-            } else {
-                bgPaint.shader = null
-                bgPaint.color = boxStartCol
-            }
+            bgPaint.shader = null
+            bgPaint.color = boxStartCol
             bgPaint.alpha = boxFinalAlpha
             canvas.drawRoundRect(boxBounds, measured.cornerRadius, measured.cornerRadius, bgPaint)
-            bgPaint.shader = null
         } else {
             strokePaint.typeface = measured.typeface
             strokePaint.textSize = fontSizePx
@@ -914,21 +907,8 @@ object HookTitleRenderer {
         }
 
         val textStartCol = hookTitle.textColor.toInt()
-        val textGradEnd = hookTitle.textGradientEndColor
-        if (textGradEnd != null) {
-            textPaint.shader = LinearGradient(
-                boxBounds.left,
-                centerY - totalTextH / 2f,
-                boxBounds.right,
-                centerY + totalTextH / 2f,
-                textStartCol or 0xFF000000.toInt(),
-                textGradEnd.toInt() or 0xFF000000.toInt(),
-                Shader.TileMode.CLAMP
-            )
-        } else {
-            textPaint.shader = null
-            textPaint.color = textStartCol
-        }
+        textPaint.shader = null
+        textPaint.color = textStartCol
         textPaint.alpha = alphaInt
 
         var y = centerY - totalTextH / 2f + fontSizePx * 0.86f

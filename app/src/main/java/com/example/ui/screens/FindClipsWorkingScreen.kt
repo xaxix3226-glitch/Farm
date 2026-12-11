@@ -233,7 +233,7 @@ fun FindClipsWorkingScreen(
                             .testTag("find_clips_retry_button")
                     ) {
                         Text(
-                            text = "Try again",
+                            text = "Retry",
                             fontSize = 15.sp,
                             fontWeight = FontWeight.Bold
                         )

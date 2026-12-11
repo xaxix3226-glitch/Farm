@@ -8,6 +8,9 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -51,6 +54,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -62,6 +66,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.semantics
@@ -74,6 +79,7 @@ import com.example.domain.caption.CaptionRenderer
 import com.example.domain.layout.SharpnessMeter
 import com.example.domain.layout.SharpnessTipAction
 import com.example.domain.model.Background
+import com.example.domain.model.ColorPreset
 import com.example.domain.model.VideoWindow
 import com.example.domain.model.toCanvasLayout
 import com.example.ui.MainViewModel
@@ -126,15 +132,24 @@ fun LayoutScreen(
     val currentPositionMs by viewModel.clipPlayer.currentPositionMs.collectAsState()
     val clipTranscriptionState by viewModel.clipTranscriptionState.collectAsState()
     val layoutGestureHudActive by viewModel.layoutGestureHudActive.collectAsState()
+    val isHoldToCompare by viewModel.isColorHoldToCompare.collectAsState()
     val currentJob = job ?: return
 
     val settings = currentJob.settings
+    val showApplyAllSwitch = currentJob.clips.size > 1 && !currentJob.isBatch
     val applyToAllClips = currentJob.layoutApplyToAllClips
     val activeClip = currentJob.clips.find { it.id == currentJob.activeClipId } ?: currentJob.clips.firstOrNull()
     val rawActiveLayout = if (applyToAllClips) {
         settings.layout
     } else {
         activeClip?.layoutOverride ?: settings.layout
+    }
+    val activeColor = remember(applyToAllClips, settings.colorAdjustments, activeClip?.colorOverride) {
+        if (applyToAllClips) {
+            settings.colorAdjustments
+        } else {
+            activeClip?.colorOverride ?: settings.colorAdjustments
+        }
     }
     val canvasLayout = remember(rawActiveLayout) { rawActiveLayout.toCanvasLayout() }
     val window = canvasLayout.window
@@ -253,8 +268,14 @@ fun LayoutScreen(
         }
     }
 
-    LaunchedEffect(canvasLayout, aspect) {
+    LaunchedEffect(canvasLayout, activeColor, aspect) {
         viewModel.applyCurrentLayoutEffect()
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            viewModel.setColorHoldToCompare(false)
+        }
     }
 
     Column(
@@ -275,7 +296,7 @@ fun LayoutScreen(
                     .padding(horizontal = 16.dp, vertical = 2.dp)
             )
 
-            // TOP BAR: Apply to all clips switch + Safe zones + Recipe
+            // TOP BAR: Apply to all clips switch (conditional) + Safe zones + Recipe + Hold to compare
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -283,43 +304,83 @@ fun LayoutScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier
-                        .defaultMinSize(minHeight = 44.dp)
-                        .clickable { viewModel.toggleLayoutApplyToAllClips(!applyToAllClips) }
-                ) {
-                    Text(
-                        text = "Apply to all clips",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = if (applyToAllClips) Accent else TextSecondary
-                    )
-                    Switch(
-                        checked = applyToAllClips,
-                        onCheckedChange = { all -> viewModel.toggleLayoutApplyToAllClips(all) },
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = Ground,
-                            checkedTrackColor = Accent,
-                            uncheckedThumbColor = TextSecondary,
-                            uncheckedTrackColor = Raised
-                        ),
-                        modifier = Modifier.testTag("layout_apply_all_switch")
-                    )
+                if (showApplyAllSwitch) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .clickable { viewModel.toggleLayoutApplyToAllClips(!applyToAllClips) }
+                    ) {
+                        Text(
+                            text = "Apply to all clips",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = if (applyToAllClips) Accent else TextSecondary
+                        )
+                        Switch(
+                            checked = applyToAllClips,
+                            onCheckedChange = { all -> viewModel.toggleLayoutApplyToAllClips(all) },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Ground,
+                                checkedTrackColor = Accent,
+                                uncheckedThumbColor = TextSecondary,
+                                uncheckedTrackColor = Raised
+                            ),
+                            modifier = Modifier.testTag("layout_apply_all_switch")
+                        )
+                    }
+                } else {
+                    Spacer(Modifier.size(1.dp))
                 }
 
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.horizontalScroll(rememberScrollState())
                 ) {
                     Box(
                         modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (isHoldToCompare) Accent else Surface)
+                            .border(
+                                width = 1.dp,
+                                color = if (isHoldToCompare) Accent else DividerColor,
+                                shape = RoundedCornerShape(12.dp)
+                            )
+                            .pointerInput(Unit) {
+                                awaitEachGesture {
+                                    awaitFirstDown(requireUnconsumed = false)
+                                    viewModel.setColorHoldToCompare(true)
+                                    try {
+                                        waitForUpOrCancellation()
+                                    } finally {
+                                        viewModel.setColorHoldToCompare(false)
+                                    }
+                                }
+                            }
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                            .testTag("layout_hold_to_compare_button"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "Hold to compare",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (isHoldToCompare) OnAccent else TextPrimary
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
                             .clip(RoundedCornerShape(10.dp))
                             .background(if (showSafeZones) Accent.copy(alpha = 0.2f) else Raised)
                             .clickable { showSafeZones = !showSafeZones }
                             .padding(horizontal = 10.dp, vertical = 7.dp)
-                            .testTag("layout_safe_zones_toggle")
+                            .testTag("layout_safe_zones_toggle"),
+                        contentAlignment = Alignment.Center
                     ) {
                         Text(
                             text = "Safe zones",
@@ -331,11 +392,13 @@ fun LayoutScreen(
 
                     Box(
                         modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
                             .clip(RoundedCornerShape(10.dp))
                             .background(Raised)
                             .clickable { showRecipeDialog = true }
                             .padding(horizontal = 10.dp, vertical = 7.dp)
-                            .testTag("layout_recipe_button")
+                            .testTag("layout_recipe_button"),
+                        contentAlignment = Alignment.Center
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -988,6 +1051,197 @@ fun LayoutScreen(
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = if (window.flipHorizontal) Accent else TextPrimary
+                                )
+                            }
+                        }
+                    }
+
+                    // 6. Color section (Presets + Brightness, Contrast, Saturation, Warmth + Reset + Apply to all clips)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Surface)
+                            .border(1.dp, DividerColor, RoundedCornerShape(16.dp))
+                            .padding(horizontal = 14.dp, vertical = 12.dp)
+                            .testTag("layout_color_section"),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Color",
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = TextPrimary
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(Raised)
+                                    .border(
+                                        width = 1.dp,
+                                        color = if (activeColor.isDefault) DividerColor else Accent.copy(alpha = 0.6f),
+                                        shape = RoundedCornerShape(10.dp)
+                                    )
+                                    .clickable { viewModel.resetActiveColorAdjustments() }
+                                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                                    .testTag("layout_color_reset_button"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.RestartAlt,
+                                    contentDescription = "Reset color adjustments",
+                                    tint = if (activeColor.isDefault) TextSecondary else Accent,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Text(
+                                    text = "Reset",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (activeColor.isDefault) TextSecondary else Accent
+                                )
+                            }
+                        }
+
+                        // Preset chips: None, Vivid, Warm, Cool, Cinematic, Black & White
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val bPct = (activeColor.brightness * 100f).roundToInt()
+                            val cPct = (activeColor.contrast * 100f).roundToInt()
+                            val sPct = (activeColor.saturation * 100f).roundToInt()
+                            val wPct = (activeColor.warmth * 100f).roundToInt()
+                            ColorPreset.entries.forEach { preset ->
+                                val matchesPreset =
+                                    bPct == (preset.adjustments.brightness * 100f).roundToInt() &&
+                                        cPct == (preset.adjustments.contrast * 100f).roundToInt() &&
+                                        sPct == (preset.adjustments.saturation * 100f).roundToInt() &&
+                                        wPct == (preset.adjustments.warmth * 100f).roundToInt()
+                                Box(
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(if (matchesPreset) Accent else Raised)
+                                        .border(
+                                            width = 1.dp,
+                                            color = if (matchesPreset) Accent else DividerColor,
+                                            shape = RoundedCornerShape(10.dp)
+                                        )
+                                        .clickable { viewModel.applyColorPreset(preset) }
+                                        .padding(horizontal = 14.dp, vertical = 10.dp)
+                                        .testTag("color_preset_${preset.name.lowercase()}"),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = preset.label,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (matchesPreset) OnAccent else TextPrimary
+                                    )
+                                }
+                            }
+                        }
+
+                        val bPct = (activeColor.brightness * 100f).roundToInt()
+                        DesignSystemSlider(
+                            label = "Brightness",
+                            value = (activeColor.brightness * 100f).coerceIn(-100f, 100f),
+                            onValueChange = { v ->
+                                viewModel.updateActiveColorAdjustments(throttlePreview = true) {
+                                    it.copy(brightness = (v / 100f).coerceIn(-1f, 1f))
+                                }
+                            },
+                            onValueChangeFinished = { viewModel.flushColorAdjustmentsPreview() },
+                            valueRange = -100f..100f,
+                            valueText = if (bPct > 0) "+$bPct" else "$bPct",
+                            labelWidth = 82.dp,
+                            modifier = Modifier.testTag("layout_color_brightness_slider")
+                        )
+
+                        val cPct = (activeColor.contrast * 100f).roundToInt()
+                        DesignSystemSlider(
+                            label = "Contrast",
+                            value = (activeColor.contrast * 100f).coerceIn(-100f, 100f),
+                            onValueChange = { v ->
+                                viewModel.updateActiveColorAdjustments(throttlePreview = true) {
+                                    it.copy(contrast = (v / 100f).coerceIn(-1f, 1f))
+                                }
+                            },
+                            onValueChangeFinished = { viewModel.flushColorAdjustmentsPreview() },
+                            valueRange = -100f..100f,
+                            valueText = if (cPct > 0) "+$cPct" else "$cPct",
+                            labelWidth = 82.dp,
+                            modifier = Modifier.testTag("layout_color_contrast_slider")
+                        )
+
+                        val sPct = (activeColor.saturation * 100f).roundToInt()
+                        DesignSystemSlider(
+                            label = "Saturation",
+                            value = (activeColor.saturation * 100f).coerceIn(-100f, 100f),
+                            onValueChange = { v ->
+                                viewModel.updateActiveColorAdjustments(throttlePreview = true) {
+                                    it.copy(saturation = (v / 100f).coerceIn(-1f, 1f))
+                                }
+                            },
+                            onValueChangeFinished = { viewModel.flushColorAdjustmentsPreview() },
+                            valueRange = -100f..100f,
+                            valueText = if (sPct > 0) "+$sPct" else "$sPct",
+                            labelWidth = 82.dp,
+                            modifier = Modifier.testTag("layout_color_saturation_slider")
+                        )
+
+                        val wPct = (activeColor.warmth * 100f).roundToInt()
+                        DesignSystemSlider(
+                            label = "Warmth",
+                            value = (activeColor.warmth * 100f).coerceIn(-100f, 100f),
+                            onValueChange = { v ->
+                                viewModel.updateActiveColorAdjustments(throttlePreview = true) {
+                                    it.copy(warmth = (v / 100f).coerceIn(-1f, 1f))
+                                }
+                            },
+                            onValueChangeFinished = { viewModel.flushColorAdjustmentsPreview() },
+                            valueRange = -100f..100f,
+                            valueText = if (wPct > 0) "+$wPct" else "$wPct",
+                            labelWidth = 82.dp,
+                            modifier = Modifier.testTag("layout_color_warmth_slider")
+                        )
+
+                        if (showApplyAllSwitch) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .clickable { viewModel.toggleLayoutApplyToAllClips(!applyToAllClips) }
+                                    .padding(top = 4.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Apply to all clips",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = TextPrimary
+                                )
+                                Switch(
+                                    checked = applyToAllClips,
+                                    onCheckedChange = { all -> viewModel.toggleLayoutApplyToAllClips(all) },
+                                    colors = SwitchDefaults.colors(
+                                        checkedThumbColor = Ground,
+                                        checkedTrackColor = Accent,
+                                        uncheckedThumbColor = TextSecondary,
+                                        uncheckedTrackColor = Raised
+                                    ),
+                                    modifier = Modifier.testTag("layout_color_apply_all_switch")
                                 )
                             }
                         }

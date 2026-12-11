@@ -34,7 +34,10 @@ import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -99,6 +102,17 @@ fun FindClipsResultsScreen(
 
     val candidates = record.candidates
     val count = candidates.size
+    var selectedMomentIds by remember(record.jobId) { mutableStateOf(emptySet<String>()) }
+    val validSelectedIds = remember(candidates, selectedMomentIds) {
+        val activeIds = candidates
+            .filter { it.momentStatus != FoundMomentStatus.DISCARDED }
+            .map { it.id }
+            .toSet()
+        selectedMomentIds.intersect(activeIds)
+    }
+    val orderedSelectedIds = remember(candidates, validSelectedIds) {
+        candidates.filter { it.id in validSelectedIds }.map { it.id }
+    }
 
     fun openExportedMoment(candidate: FoundClipCandidate) {
         try {
@@ -314,6 +328,14 @@ fun FindClipsResultsScreen(
                             candidate = candidate,
                             sourceUri = record.videoUri,
                             cutOnlyExportState = cutOnlyState,
+                            isSelected = candidate.id in validSelectedIds,
+                            onToggleSelect = {
+                                selectedMomentIds = if (candidate.id in validSelectedIds) {
+                                    validSelectedIds - candidate.id
+                                } else {
+                                    validSelectedIds + candidate.id
+                                }
+                            },
                             loadThumbnail = { uri, ms ->
                                 viewModel.thumbnailRepository.getFrameAt(uri, ms, 280, 180)
                             },
@@ -323,6 +345,43 @@ fun FindClipsResultsScreen(
                             onDiscard = { viewModel.discardFindClipsCandidate(candidate.id) },
                             onUndoDiscard = { viewModel.undoDiscardFindClipsCandidate(candidate.id) },
                             onOpenExported = { openExportedMoment(candidate) }
+                        )
+                    }
+                }
+            }
+
+            if (orderedSelectedIds.isNotEmpty()) {
+                HorizontalDivider(color = DividerColor)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Surface)
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                        .testTag("find_clips_multi_select_bar"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "${orderedSelectedIds.size} selected",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = TextPrimary
+                    )
+                    Button(
+                        onClick = { viewModel.editSelectedFindClipsMoments(orderedSelectedIds) },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Accent,
+                            contentColor = OnAccent
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("find_clips_edit_selected_button")
+                    ) {
+                        Text(
+                            text = "Edit selected",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold
                         )
                     }
                 }
@@ -353,6 +412,8 @@ private fun MomentResultCard(
     candidate: FoundClipCandidate,
     sourceUri: String,
     cutOnlyExportState: MainViewModel.CutOnlyExportState,
+    isSelected: Boolean,
+    onToggleSelect: () -> Unit,
     loadThumbnail: suspend (String, Long) -> Bitmap?,
     onOpenPreview: () -> Unit,
     onSaveToWorkflow: () -> Unit,
@@ -381,6 +442,7 @@ private fun MomentResultCard(
             .border(
                 width = 1.dp,
                 color = when {
+                    isSelected -> Accent
                     isExported -> Accent.copy(alpha = 0.6f)
                     isDiscarded -> DividerColor.copy(alpha = 0.6f)
                     else -> DividerColor
@@ -393,9 +455,23 @@ private fun MomentResultCard(
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.Top
         ) {
+            if (!isDiscarded) {
+                Checkbox(
+                    checked = isSelected,
+                    onCheckedChange = { onToggleSelect() },
+                    colors = CheckboxDefaults.colors(
+                        checkedColor = Accent,
+                        uncheckedColor = TextSecondary,
+                        checkmarkColor = OnAccent
+                    ),
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("find_clips_result_checkbox_${candidate.id}")
+                )
+            }
             // Video thumbnail -> opens preview
             Box(
                 modifier = Modifier

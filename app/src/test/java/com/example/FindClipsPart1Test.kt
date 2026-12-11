@@ -65,9 +65,13 @@ class FindClipsPart1Test {
         File(app.filesDir, "last_job.json").delete()
         File(app.filesDir, "projects.json").delete()
         File(app.filesDir, "find_clips_state.json").delete()
+        File(app.filesDir, "find_clips_diagnostics.json").delete()
         app.getSharedPreferences("clip_farm_find_clips_prefs", android.content.Context.MODE_PRIVATE)
             .edit().clear().commit()
-        FindClipsRepository(app).resetToIdle()
+        FindClipsRepository(app).apply {
+            resetToIdle()
+            clearDiagnostics()
+        }
     }
 
     @Test
@@ -119,15 +123,15 @@ class FindClipsPart1Test {
         composeTestRule.onNodeWithTag("home_find_clips_button").performClick()
         composeTestRule.waitForIdle()
 
-        // Choose clip count, transcription (Online), clip length
-        composeTestRule.onNodeWithTag("find_clips_count_5").performClick()
-        composeTestRule.onNodeWithTag("find_clips_transcription_online").performClick()
-        composeTestRule.onNodeWithTag("find_clips_length_60_90").performClick()
+        // Choose clip count, transcription (Online), clip length (Short added alongside Medium)
+        composeTestRule.onNodeWithTag("find_clips_count_5").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("find_clips_transcription_online").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("find_clips_length_short").performScrollTo().performClick()
         composeTestRule.waitForIdle()
 
         assertEquals(ClipCountOption.FIVE, viewModel.findClipsCount.value)
         assertEquals(FindClipsTranscriptionOption.ONLINE, viewModel.findClipsTranscription.value)
-        assertEquals(ClipLengthOption.LONG_60_90, viewModel.findClipsLength.value)
+        assertEquals(setOf(ClipLengthOption.SHORT, ClipLengthOption.MEDIUM), viewModel.findClipsLengths.value)
 
         // Verify persisted choice across ViewModel recreation
         val recreatedVm = MainViewModel(app, keyStore)
@@ -156,7 +160,10 @@ class FindClipsPart1Test {
             Word("end", 2_900_000L, 2_900_600L)
         )
 
-        val shortChunks = FindClipsMomentAnalyzer.planTranscriptChunks(words, twentyFiveMinMs)
+        val shortChunks = FindClipsMomentAnalyzer.planTranscriptChunks(
+            words.filter { it.endMs <= twentyFiveMinMs },
+            twentyFiveMinMs
+        )
         assertEquals(1, shortChunks.size)
         assertEquals(0L, shortChunks[0].startMs)
         assertEquals(twentyFiveMinMs, shortChunks[0].endMs)
@@ -175,7 +182,7 @@ class FindClipsPart1Test {
         val payload = analyzer.buildPromptPayload(
             chunk = longChunks[0],
             targetClipCount = 5,
-            clipLength = ClipLengthOption.MEDIUM_30_60,
+            clipLength = ClipLengthOption.MEDIUM,
             totalChunks = longChunks.size
         )
         val serialized = payload.toString()
@@ -233,18 +240,18 @@ class FindClipsPart1Test {
         composeTestRule.waitForIdle()
 
         // Home card shows running badge & opens Working screen directly
-        composeTestRule.onNodeWithTag("home_find_clips_running_badge").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("home_find_clips_running_badge", useUnmergedTree = true).assertIsDisplayed()
         composeTestRule.onNodeWithTag("home_find_clips_button").performClick()
         composeTestRule.waitForIdle()
 
         composeTestRule.onNodeWithTag("find_clips_working_screen").assertIsDisplayed()
         composeTestRule.onNodeWithTag("find_clips_progress_percent").assertIsDisplayed()
         composeTestRule.onNodeWithText("42%").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("find_clips_step_reading_audio").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("find_clips_step_transcribing").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("find_clips_step_asking_gemini").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("find_clips_step_picking_moments").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("find_clips_leave_notice").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("find_clips_step_reading_audio").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("find_clips_step_transcribing").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("find_clips_step_asking_gemini").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("find_clips_step_picking_moments").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("find_clips_leave_notice").performScrollTo().assertIsDisplayed()
         composeTestRule.onNodeWithTag("find_clips_cancel_button").assertIsDisplayed()
 
         // Keep working in background returns to Home while job remains RUNNING
@@ -265,8 +272,8 @@ class FindClipsPart1Test {
         // Re-open working screen to inspect failure
         viewModel.openFindClipsWorkingFromNotification()
         composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithTag("find_clips_error_card").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithText("Gemini API key is invalid.").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("find_clips_error_card").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Gemini API key is invalid.").performScrollTo().assertIsDisplayed()
         composeTestRule.onNodeWithTag("find_clips_open_settings_button").assertIsDisplayed()
         composeTestRule.onNodeWithTag("find_clips_retry_button").assertIsDisplayed()
     }

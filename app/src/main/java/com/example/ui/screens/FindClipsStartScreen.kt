@@ -46,6 +46,8 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -97,7 +99,8 @@ fun FindClipsStartScreen(
     val pickError by viewModel.findClipsPickError.collectAsState()
     val clipCount by viewModel.findClipsCount.collectAsState()
     val transcriptionOption by viewModel.findClipsTranscription.collectAsState()
-    val clipLength by viewModel.findClipsLength.collectAsState()
+    val clipLengths by viewModel.findClipsLengths.collectAsState()
+    val lookForQuery by viewModel.findClipsLookForQuery.collectAsState()
 
     val selectedModelId by viewModel.whisperModelManager.selectedModelId.collectAsState()
     val downloadedModelIds by viewModel.whisperModelManager.downloadedModelIds.collectAsState()
@@ -405,22 +408,55 @@ fun FindClipsStartScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         ClipLengthOption.entries.forEach { option ->
-                            val selected = clipLength == option
+                            val selected = option in clipLengths
                             val tag = when (option) {
-                                ClipLengthOption.SHORT_15_30 -> "find_clips_length_15_30"
-                                ClipLengthOption.MEDIUM_30_60 -> "find_clips_length_30_60"
-                                ClipLengthOption.LONG_60_90 -> "find_clips_length_60_90"
+                                ClipLengthOption.SHORT -> "find_clips_length_short"
+                                ClipLengthOption.MEDIUM -> "find_clips_length_medium"
                             }
                             SegmentedOptionPill(
                                 label = option.label,
                                 selected = selected,
-                                onClick = { viewModel.setFindClipsLength(option) },
+                                onClick = { viewModel.toggleFindClipsLength(option) },
                                 modifier = Modifier
                                     .weight(1f)
                                     .testTag(tag)
                             )
                         }
                     }
+                }
+
+                // 5. Optional focus prompt
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "What should it look for?",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = TextPrimary
+                    )
+                    OutlinedTextField(
+                        value = lookForQuery,
+                        onValueChange = { viewModel.setFindClipsLookForQuery(it) },
+                        placeholder = {
+                            Text(
+                                text = "e.g. controversial moments, funny moments, mentions of a person",
+                                color = TextSecondary,
+                                fontSize = 12.sp
+                            )
+                        },
+                        maxLines = 3,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = Accent,
+                            unfocusedBorderColor = DividerColor,
+                            focusedTextColor = TextPrimary,
+                            unfocusedTextColor = TextPrimary,
+                            focusedContainerColor = Raised,
+                            unfocusedContainerColor = Raised
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("find_clips_look_for_input")
+                    )
                 }
 
                 Spacer(Modifier.height(8.dp))

@@ -768,7 +768,7 @@ object CaptionRenderer {
                 val captionAvoidPx = captionNorm?.let {
                     var topNorm = it.top
                     var botNorm = it.bottom
-                    if (hookTitle != null && hookTitle.enabled &&
+                    if (hookTitle != null && HookTitleRenderer.isVisibleAt(hookTitle, timeMs, clipDurationMs) &&
                         hookTitle.positionPreset == HookPositionPreset.TOP &&
                         resolvedCaptionPosY < 0.30f
                     ) {

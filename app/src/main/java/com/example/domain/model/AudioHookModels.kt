@@ -104,7 +104,8 @@ data class HookTitle(
     val boxColor: Long = 0xE60D0E11L,
     val boxGradientEndColor: Long? = null,
     val boxCornerRadiusDp: Float = 14f,
-    val durationSec: Float? = null, // 2f..6f custom duration override when non-null
+    val durationSec: Float? = null, // 0f..clip length custom duration override when non-null
+    val startSec: Float = 0f,
     val entranceAnimation: HookEntranceAnimation = HookEntranceAnimation.FADE,
     val useCustomStyling: Boolean = false,
     val rotationDeg: Float = 0f

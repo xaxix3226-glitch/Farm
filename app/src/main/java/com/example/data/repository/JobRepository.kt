@@ -1,10 +1,12 @@
 package com.example.data.repository
 
 import android.content.Context
+import com.example.domain.model.CaptionSettings
 import com.example.domain.model.Clip
 import com.example.domain.model.ClipStatus
 import com.example.domain.model.Job
 import com.example.domain.model.JobSettings
+import com.example.domain.model.TranscriptionMode
 import com.example.domain.model.WizardStep
 import com.example.util.AppErrorReporter
 import com.example.util.AppErrorSeverity
@@ -22,17 +24,21 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.jsonArray
 import java.io.File
 import java.util.UUID
 
 class JobRepository(private val context: Context) {
     companion object {
+        private val fileLock = Any()
         private val _backgroundJobUpdates = MutableSharedFlow<Job>(extraBufferCapacity = 16)
         val backgroundJobUpdates = _backgroundJobUpdates.asSharedFlow()
     }
 
     private val json = Json {
         ignoreUnknownKeys = true
+        coerceInputValues = true
         prettyPrint = false
         encodeDefaults = true
     }
@@ -41,7 +47,7 @@ class JobRepository(private val context: Context) {
     private val projectsFile = File(context.filesDir, "projects.json")
     private val scope = CoroutineScope(Dispatchers.IO)
     private var autosaveJob: CoroutineJob? = null
-    private val lock = Any()
+    private val lock get() = fileLock
 
     private val _currentJob = MutableStateFlow<Job?>(null)
     val currentJob: StateFlow<Job?> = _currentJob.asStateFlow()
@@ -60,8 +66,48 @@ class JobRepository(private val context: Context) {
                     val filtered = _recentProjects.value.filterNot { it.id == external.id }
                     _recentProjects.value = (listOf(external) + filtered).sortedByDescending { it.lastEditedAt }
                     val cur = _currentJob.value
-                    if (cur?.id == external.id && cur.lastEditedAt <= external.lastEditedAt) {
-                        _currentJob.value = external
+                    if (cur?.id == external.id && cur !== external) {
+                        val mergedClips = cur.clips.map { curClip ->
+                            val extClip = external.clips.find { it.id == curClip.id } ?: return@map curClip
+                            if (curClip.hasManualTranscriptEdits) {
+                                curClip.copy(
+                                    status = extClip.status,
+                                    failureReason = extClip.failureReason,
+                                    outputs = extClip.outputs,
+                                    renderHash = extClip.renderHash,
+                                    renderedSettingsHash = extClip.renderedSettingsHash,
+                                    lastRenderedSnapshotJson = extClip.lastRenderedSnapshotJson,
+                                    outdated = extClip.outdated
+                                )
+                            } else {
+                                curClip.copy(
+                                    status = extClip.status,
+                                    failureReason = extClip.failureReason,
+                                    outputs = extClip.outputs,
+                                    renderHash = extClip.renderHash,
+                                    renderedSettingsHash = extClip.renderedSettingsHash,
+                                    lastRenderedSnapshotJson = extClip.lastRenderedSnapshotJson,
+                                    outdated = extClip.outdated,
+                                    words = extClip.words,
+                                    sourceHash = extClip.sourceHash ?: curClip.sourceHash,
+                                    transcriptHash = extClip.transcriptHash ?: curClip.transcriptHash,
+                                    detectedLanguageCode = extClip.detectedLanguageCode ?: curClip.detectedLanguageCode,
+                                    detectedLanguageConfidence = extClip.detectedLanguageConfidence ?: curClip.detectedLanguageConfidence,
+                                    geminiAnalysis = if (extClip.geminiAnalysis != curClip.geminiAnalysis &&
+                                        (extClip.geminiAnalysis.status != com.example.domain.model.GeminiAnalysisStatus.IDLE ||
+                                            (extClip.transcriptHash != null && extClip.transcriptHash != curClip.transcriptHash))
+                                    ) {
+                                        extClip.geminiAnalysis
+                                    } else {
+                                        curClip.geminiAnalysis
+                                    }
+                                )
+                            }
+                        }
+                        _currentJob.value = cur.copy(
+                            clips = mergedClips,
+                            lastEditedAt = maxOf(cur.lastEditedAt, external.lastEditedAt)
+                        )
                     }
                 }
             }
@@ -88,44 +134,79 @@ class JobRepository(private val context: Context) {
         return loaded.copy(name = resolvedName, clips = sanitizedClips, currentStepId = resolvedStepId)
     }
 
+    private fun backupUnreadableFileLocked(file: File): File? {
+        if (!file.exists()) return null
+        return try {
+            val backupFile = File(file.parentFile ?: context.filesDir, "${file.name}.bak")
+            file.copyTo(backupFile, overwrite = true)
+            backupFile
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun loadPersistedJob() {
-        try {
-            if (jobFile.exists()) {
-                val content = jobFile.readText()
-                if (content.isNotBlank()) {
-                    val loaded = json.decodeFromString<Job>(content)
-                    _currentJob.value = sanitizeLoadedJob(loaded)
+        synchronized(fileLock) {
+            try {
+                if (jobFile.exists()) {
+                    val content = jobFile.readText()
+                    if (content.isNotBlank()) {
+                        val loaded = json.decodeFromString<Job>(content)
+                        _currentJob.value = sanitizeLoadedJob(loaded)
+                    }
                 }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                backupUnreadableFileLocked(jobFile)
+                AppErrorReporter.report("JobRepository", e, "Couldn't open this project")
+                _currentJob.value = null
             }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (e: Exception) {
-            AppErrorReporter.report("JobRepository", e, "Failed to load saved project: ${e.localizedMessage}")
-            _currentJob.value = null
         }
     }
 
     private fun loadRecentProjects() {
-        try {
-            val loadedList = if (projectsFile.exists()) {
-                val content = projectsFile.readText()
-                if (content.isNotBlank()) {
-                    json.decodeFromString<List<Job>>(content).map { sanitizeLoadedJob(it) }
+        synchronized(fileLock) {
+            try {
+                val loadedList = if (projectsFile.exists()) {
+                    val content = projectsFile.readText()
+                    if (content.isNotBlank()) {
+                        val elements = json.parseToJsonElement(content).jsonArray
+                        val decoded = mutableListOf<Job>()
+                        var firstProjectError: Exception? = null
+                        for (element in elements) {
+                            try {
+                                decoded.add(sanitizeLoadedJob(json.decodeFromJsonElement<Job>(element)))
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (e: Exception) {
+                                if (firstProjectError == null) {
+                                    firstProjectError = e
+                                }
+                            }
+                        }
+                        if (firstProjectError != null) {
+                            backupUnreadableFileLocked(projectsFile)
+                            AppErrorReporter.report("JobRepository", firstProjectError, "Couldn't open this project")
+                        }
+                        decoded
+                    } else emptyList()
                 } else emptyList()
-            } else emptyList()
 
-            val current = _currentJob.value
-            val merged = if (current != null && loadedList.none { it.id == current.id }) {
-                listOf(current) + loadedList
-            } else {
-                loadedList
+                val current = _currentJob.value
+                val merged = if (current != null && loadedList.none { it.id == current.id }) {
+                    listOf(current) + loadedList
+                } else {
+                    loadedList
+                }
+                _recentProjects.value = merged.sortedByDescending { it.lastEditedAt }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                backupUnreadableFileLocked(projectsFile)
+                AppErrorReporter.report("JobRepository", e, "Couldn't open this project")
+                _recentProjects.value = listOfNotNull(_currentJob.value)
             }
-            _recentProjects.value = merged.sortedByDescending { it.lastEditedAt }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (e: Exception) {
-            AppErrorReporter.report("JobRepository", e, "Failed to load recent projects: ${e.localizedMessage}")
-            _recentProjects.value = listOfNotNull(_currentJob.value)
         }
     }
 
@@ -200,14 +281,23 @@ class JobRepository(private val context: Context) {
         if (jobId.isBlank()) return null
         _recentProjects.value.find { it.id == jobId }?.let { return it }
         _currentJob.value?.takeIf { it.id == jobId }?.let { return it }
+        return findPersistedJobById(jobId)
+    }
+
+    fun findPersistedJobById(jobId: String): Job? {
+        if (jobId.isBlank()) return null
         return synchronized(lock) {
             try {
                 if (projectsFile.exists()) {
                     val content = projectsFile.readText()
                     if (content.isNotBlank()) {
-                        json.decodeFromString<List<Job>>(content)
-                            .find { it.id == jobId }
-                            ?.let { return@synchronized sanitizeLoadedJob(it) }
+                        val elements = json.parseToJsonElement(content).jsonArray
+                        for (element in elements) {
+                            val decoded = runCatching { json.decodeFromJsonElement<Job>(element) }.getOrNull()
+                            if (decoded != null && decoded.id == jobId) {
+                                return@synchronized sanitizeLoadedJob(decoded)
+                            }
+                        }
                     }
                 }
                 if (jobFile.exists()) {
@@ -219,9 +309,9 @@ class JobRepository(private val context: Context) {
                 }
             } catch (e: Exception) {
                 AppErrorReporter.report(
-                    source = "JobRepository.findJobById",
+                    source = "JobRepository.findPersistedJobById",
                     throwable = e,
-                    userMessage = "Failed reading saved project $jobId: ${e.localizedMessage}",
+                    userMessage = "Couldn't open this project",
                     severity = AppErrorSeverity.WARNING,
                     showBanner = true
                 )
@@ -243,11 +333,19 @@ class JobRepository(private val context: Context) {
                 _recentProjects.value = (listOf(normalized) + filtered).sortedByDescending { it.lastEditedAt }
                 val cur = _currentJob.value
                 if (cur?.id == normalized.id) {
-                    _currentJob.value = normalized
-                    try {
-                        jobFile.writeText(json.encodeToString(normalized))
-                    } catch (e: Exception) {
-                        AppErrorReporter.report("JobRepository", e, "Failed to update active job: ${e.localizedMessage}")
+                    val diskJobId = try {
+                        if (jobFile.exists()) {
+                            val c = jobFile.readText()
+                            if (c.isNotBlank()) json.decodeFromString<Job>(c).id else null
+                        } else null
+                    } catch (_: Exception) { null }
+                    if (diskJobId == null || diskJobId == normalized.id) {
+                        _currentJob.value = normalized
+                        try {
+                            jobFile.writeText(json.encodeToString(normalized))
+                        } catch (e: Exception) {
+                            AppErrorReporter.report("JobRepository", e, "Failed to update active job: ${e.localizedMessage}")
+                        }
                     }
                 }
                 saveProjectsListOnlyLocked()
@@ -427,7 +525,8 @@ class JobRepository(private val context: Context) {
         sourceHeight: Int = 1080,
         sourceFrameRate: Float = 30f,
         sourceBitrateBps: Long = 0L,
-        sourceRotationDeg: Int = 0
+        sourceRotationDeg: Int = 0,
+        defaultTranscriptionMode: TranscriptionMode = TranscriptionMode.ONLINE_CLOUD
     ): Job {
         val initialClip = Clip(
             id = "clip_1",
@@ -448,7 +547,9 @@ class JobRepository(private val context: Context) {
             sourceBitrateBps = sourceBitrateBps,
             sourceRotationDeg = sourceRotationDeg,
             clips = listOf(initialClip),
-            settings = JobSettings(),
+            settings = JobSettings(
+                captionSettings = CaptionSettings(mode = defaultTranscriptionMode)
+            ),
             currentStepId = WizardStep.CUT.id,
             activeClipId = initialClip.id
         )

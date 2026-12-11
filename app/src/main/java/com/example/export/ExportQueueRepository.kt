@@ -508,6 +508,116 @@ class ExportQueueRepository(private val context: Context) {
             .addTag(jobWorkTag(jobId))
             .build()
 
+    internal fun buildClipQueueWorkRequest(
+        itemId: String,
+        jobId: String,
+        clipId: String
+    ): OneTimeWorkRequest =
+        OneTimeWorkRequestBuilder<ExportQueueWorker>()
+            .setInputData(
+                workDataOf(
+                    ExportQueueWorker.KEY_QUEUE_ITEM_ID to itemId,
+                    ExportQueueWorker.KEY_JOB_ID to jobId,
+                    ExportQueueWorker.KEY_CLIP_ID to clipId
+                )
+            )
+            .setConstraints(Constraints.NONE)
+            .addTag(WORK_TAG_ALL)
+            .addTag(jobWorkTag(jobId))
+            .addTag(clipWorkTag(clipId))
+            .build()
+
+    fun enqueueClipsWithExportQueueWorker(
+        job: Job,
+        clipsToQueue: List<Clip>,
+        enqueueWithWorkManager: Boolean = true
+    ): List<ExportQueueItem> {
+        if (clipsToQueue.isEmpty()) return emptyList()
+        val now = System.currentTimeMillis()
+        val created = mutableListOf<ExportQueueItem>()
+
+        synchronized(sharedLock) {
+            val current = sharedItemsFlow.value.toMutableList()
+            for (clip in clipsToQueue) {
+                val existingActive = current.find {
+                    it.jobId == job.id &&
+                        it.clipId == clip.id &&
+                        (it.status == QueueItemStatus.QUEUED || it.status == QueueItemStatus.RUNNING)
+                }
+                if (existingActive != null) {
+                    created.add(existingActive)
+                    continue
+                }
+                val itemId = UUID.randomUUID().toString()
+                val workReqId = if (enqueueWithWorkManager) {
+                    scheduleClipQueueWorker(itemId = itemId, jobId = job.id, clipId = clip.id)
+                } else {
+                    null
+                }
+                val item = ExportQueueItem(
+                    id = itemId,
+                    jobId = job.id,
+                    projectName = job.name.ifBlank { job.sourceName.substringBeforeLast(".") },
+                    clipId = clip.id,
+                    clipTitle = clip.title,
+                    sourceUri = job.sourceUri,
+                    sourceName = job.sourceName,
+                    startMs = clip.startMs,
+                    endMs = clip.endMs,
+                    status = QueueItemStatus.QUEUED,
+                    progressPercent = 0,
+                    phaseMessage = "Queued",
+                    workRequestId = workReqId,
+                    runLater = false,
+                    orderIndex = nextOrder(),
+                    createdAt = now,
+                    updatedAt = now
+                )
+                current.add(item)
+                created.add(item)
+            }
+            persistLocked(current)
+        }
+        return created
+    }
+
+    private fun scheduleClipQueueWorker(
+        itemId: String,
+        jobId: String,
+        clipId: String
+    ): String? {
+        return try {
+            val wm = WorkManager.getInstance(appContext)
+            val req = buildClipQueueWorkRequest(itemId = itemId, jobId = jobId, clipId = clipId)
+            val chainInfos = runCatching {
+                wm.getWorkInfosForUniqueWork(UNIQUE_EXPORT_CHAIN).get()
+            }.getOrNull().orEmpty()
+            val chainDead = chainInfos.isNotEmpty() && chainInfos.all {
+                it.state == WorkInfo.State.FAILED || it.state == WorkInfo.State.CANCELLED
+            }
+            val policy = if (chainDead) {
+                ExistingWorkPolicy.APPEND_OR_REPLACE
+            } else {
+                ExistingWorkPolicy.APPEND
+            }
+            wm.enqueueUniqueWork(
+                UNIQUE_EXPORT_CHAIN,
+                policy,
+                req
+            )
+            req.id.toString()
+        } catch (t: Throwable) {
+            AppErrorReporter.report(
+                source = "ExportQueueRepository.scheduleClipQueueWorker",
+                throwable = t,
+                userMessage = "Could not schedule clip export: ${t.localizedMessage}",
+                severity = AppErrorSeverity.ERROR,
+                showBanner = true
+            )
+            null
+        }
+    }
+
     private fun scheduleJobWorker(jobId: String): String? {
         return try {
             val wm = WorkManager.getInstance(appContext)
@@ -839,6 +949,7 @@ class ExportQueueRepository(private val context: Context) {
         const val WORK_TAG_ALL = "clip_farm_export_queue"
         const val UNIQUE_EXPORT_CHAIN = "clip_farm_export_chain"
         fun jobWorkTag(jobId: String): String = "clip_export_$jobId"
+        fun clipWorkTag(clipId: String): String = "clip_export_clip_$clipId"
 
         private val sharedLock = Any()
         private val sharedItemsFlow = MutableStateFlow<List<ExportQueueItem>>(emptyList())

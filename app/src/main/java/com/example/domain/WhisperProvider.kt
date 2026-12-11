@@ -46,8 +46,19 @@ class WhisperProvider(
     var lastDiagnostics: TranscriptionDiagnostics? = null
         private set
 
+    internal var hasTestHookOverrides: Boolean = false
+        private set
+
     internal var nativeLoadedCheck: () -> Boolean = { WhisperNative.isNativeLoaded }
+        set(value) {
+            field = value
+            hasTestHookOverrides = true
+        }
     internal var initContextFn: (String) -> Long = { WhisperNative.initContext(it) }
+        set(value) {
+            field = value
+            hasTestHookOverrides = true
+        }
     internal var audioExtractorFn: suspend (Context, String, Long, Long, (Float) -> Unit) -> FloatArray =
         { appContext, uri, startMs, endMs, onProgress ->
             AudioExtractor.extractClipAudioPcm(
@@ -59,6 +70,33 @@ class WhisperProvider(
                 throwOnFailure = true
             )
         }
+        set(value) {
+            field = value
+            hasTestHookOverrides = true
+        }
+
+    internal var transcribeWindowFn: (Long, FloatArray, Int, String, String) -> WhisperTranscriptionJniResult =
+        { ptr, samples, threads, lang, prompt ->
+            WhisperNative.transcribeTokensWithLanguage(
+                contextPtr = ptr,
+                samples = samples,
+                numThreads = threads,
+                languageCode = lang,
+                initialPrompt = prompt
+            )
+        }
+        set(value) {
+            field = value
+            hasTestHookOverrides = true
+        }
+
+    internal fun copyTestHooksTo(target: WhisperProvider) {
+        if (!hasTestHookOverrides) return
+        target.nativeLoadedCheck = nativeLoadedCheck
+        target.initContextFn = initContextFn
+        target.audioExtractorFn = audioExtractorFn
+        target.transcribeWindowFn = transcribeWindowFn
+    }
 
     fun isNativeLoaded(): Boolean = nativeLoadedCheck()
 
@@ -234,6 +272,13 @@ class WhisperProvider(
         val numThreads = minOf(4, Runtime.getRuntime().availableProcessors()).coerceAtLeast(1)
         val initialPrompt = CustomWordCorrector.parseCustomWords(customWords).joinToString(", ")
         val requestedLang = TranscriptionLanguages.normalizeCode(languageCode)
+        val nativeLangCode = if (languageCode == TranscriptionLanguages.AUTO_DETECT_CODE ||
+            requestedLang == TranscriptionLanguages.AUTO_DETECT_CODE
+        ) {
+            "en"
+        } else {
+            requestedLang
+        }
 
         val rawWords = mutableListOf<Word>()
         val chunkWindows = planChunkWindows(totalSamples = pcm.size)
@@ -264,12 +309,12 @@ class WhisperProvider(
             if (windowHasSpeech) {
                 val windowOffsetMs = (window.startSample.toLong() * 1000L) / SAMPLE_RATE
                 val windowSamples = pcm.copyOfRange(window.startSample, window.endSample)
-                val jniResult = WhisperNative.transcribeTokensWithLanguage(
-                    contextPtr = activeContextPtr,
-                    samples = windowSamples,
-                    numThreads = numThreads,
-                    languageCode = requestedLang,
-                    initialPrompt = initialPrompt
+                val jniResult = transcribeWindowFn(
+                    activeContextPtr,
+                    windowSamples,
+                    numThreads,
+                    nativeLangCode,
+                    initialPrompt
                 )
 
                 val chunkWords = jniResult.words.map { nw ->
@@ -387,7 +432,7 @@ class WhisperProvider(
 
     fun releaseModelContext() {
         if (activeContextPtr != 0L) {
-            WhisperNative.freeContext(activeContextPtr)
+            freeContext(activeContextPtr)
             activeContextPtr = 0L
             loadedModelPath = null
         }

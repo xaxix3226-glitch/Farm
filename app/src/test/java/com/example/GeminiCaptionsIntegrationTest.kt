@@ -183,7 +183,7 @@ class GeminiCaptionsIntegrationTest {
                                 {
                                   "hooks": [
                                     "Stop editing slowly right now",
-                                    "Rocket speed wins every single clip view every day",
+                                    "Rocket speed wins every single clip view every day all year long always",
                                     "Edit faster today"
                                   ],
                                   "highlightWords": [
@@ -230,7 +230,7 @@ class GeminiCaptionsIntegrationTest {
 
                 assertTrue("Expected Success after retry, got $outcome", outcome is GeminiAnalysisOutcome.Success)
                 val res = (outcome as GeminiAnalysisOutcome.Success).result
-                // Hooks > 8 words are discarded (not truncated), leaving the 2 valid hooks
+                // Hooks > 12 words are discarded (not truncated), leaving the 2 valid hooks
                 assertEquals(2, res.hooks.size)
                 assertTrue(res.hooks.all { it.split(" ").size <= GeminiClipAnalyzer.MAX_HOOK_WORDS })
                 assertEquals(setOf(0, 6), res.highlightWordIndices)

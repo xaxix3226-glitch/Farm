@@ -2,6 +2,7 @@ package com.example.domain.transcription
 
 import android.content.Context
 import android.util.Base64
+import androidx.annotation.VisibleForTesting
 import com.example.BuildConfig
 import com.example.domain.GeminiModels
 import com.example.domain.TranscriptionDiagnostics
@@ -13,7 +14,15 @@ import com.example.util.NetworkMonitor
 import com.example.util.SecureApiKeyStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job as CoroutineJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -25,11 +34,13 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.coroutineContext
 import kotlin.math.roundToInt
 
 class MissingTranscriptionKeyException(message: String) : IllegalStateException(message)
 class InvalidTranscriptionKeyException(message: String) : IllegalStateException(message)
+class RateLimitTranscriptionException(message: String) : IllegalStateException(message)
 
 private const val SAMPLE_RATE = 16000
 private const val CLOUD_CHUNK_DURATION_MS = 30_000L // ~30s chunks for streaming progress & low memory (~960 KB WAV per chunk)
@@ -55,6 +66,9 @@ class CloudTranscriptionProvider(
 
     var lastDiagnostics: TranscriptionDiagnostics? = null
         private set
+
+    @VisibleForTesting
+    internal var pcmExtractorOverrideForTests: (suspend (ClipAudioRange, (Float) -> Unit) -> FloatArray)? = null
 
     suspend fun testApiKey(apiKey: String): ApiKeyTestResult = withContext(Dispatchers.IO) {
         val cleanKey = ApiKeyErrorFormatter.normalizePastedApiKey(apiKey)
@@ -147,7 +161,17 @@ class CloudTranscriptionProvider(
                 isGranular = true
             )
         )
-        val pcm = AudioExtractor.extractClipAudioPcm(
+        val pcm = pcmExtractorOverrideForTests?.invoke(clipAudioRange) { p ->
+            onProgressUpdate(
+                TranscriptionProgressUpdate(
+                    overallProgress = TranscriptionStage.EXTRACT_AUDIO.stageToOverall(p),
+                    stage = TranscriptionStage.EXTRACT_AUDIO,
+                    transcribedAudioSec = 0f,
+                    totalAudioSec = totalAudioSec,
+                    isGranular = true
+                )
+            )
+        } ?: AudioExtractor.extractClipAudioPcm(
             context = context,
             sourceUriString = clipAudioRange.sourceUri,
             startMs = clipAudioRange.startMs,
@@ -230,88 +254,183 @@ class CloudTranscriptionProvider(
             )
         )
 
-        for (chunkIndex in 0 until totalChunks) {
-            coroutineContext.ensureActive()
+        data class ChunkSpec(
+            val index: Int,
+            val fromSample: Int,
+            val toSample: Int,
+            val chunkOffsetMs: Long,
+            val chunkEndMs: Long,
+            val chunkDurationMs: Long,
+            val hasSpeech: Boolean
+        )
 
+        data class ChunkOutput(
+            val words: List<Word>,
+            val langCode: String?,
+            val langWordCount: Int,
+            val confidence: Float?
+        )
+
+        val specs = List(totalChunks) { chunkIndex ->
             val fromSample = chunkIndex * samplesPerChunk
             val toSample = minOf(fromSample + samplesPerChunk, pcm.size)
             val chunkOffsetMs = (fromSample.toLong() * 1000L) / SAMPLE_RATE
             val chunkEndMs = (toSample.toLong() * 1000L) / SAMPLE_RATE
             val chunkDurationMs = (chunkEndMs - chunkOffsetMs).coerceAtLeast(100L)
+            ChunkSpec(
+                index = chunkIndex,
+                fromSample = fromSample,
+                toSample = toSample,
+                chunkOffsetMs = chunkOffsetMs,
+                chunkEndMs = chunkEndMs,
+                chunkDurationMs = chunkDurationMs,
+                hasSpeech = AudioTimingRefiner.hasSpeechEnergy(pcm, fromSample, toSample)
+            )
+        }
 
-            val chunkHasSpeech = AudioTimingRefiner.hasSpeechEnergy(pcm, fromSample, toSample)
-            if (chunkHasSpeech) {
-                val chunkBlock = networkMonitor.checkOnlineAllowed(allowMobileData, "online transcription")
-                if (chunkBlock != null) {
-                    throw IllegalStateException(chunkBlock)
-                }
+        val chunkResults = arrayOfNulls<ChunkOutput?>(totalChunks)
+        val completedFlags = BooleanArray(totalChunks)
+        val stateMutex = Mutex()
+        val progressMutex = Mutex()
 
-                val chunkPcm = pcm.copyOfRange(fromSample, toSample)
-                val wavBytes = encodePcm16kMonoToWav(chunkPcm)
-                val hintClause = if (customWords.isNotBlank()) {
-                    "\nAlways spell these custom names/brands/terms exactly as written: $customWords."
-                } else {
-                    ""
-                }
-                val langClause = if (requestedLang != TranscriptionLanguages.AUTO_DETECT_CODE) {
-                    val langName = TranscriptionLanguages.displayNameFor(requestedLang)
-                    "\nThe spoken language is $langName ($requestedLang). Transcribe in $langName using its native script (including RTL scripts like Arabic or Hebrew if applicable)."
-                } else {
-                    "\nAuto-detect the spoken language, preserve its native script (including Arabic/Hebrew RTL), and report ISO code in `languageCode` and your recognition confidence (0.0-1.0) in `confidence`."
-                }
-                val promptText = """
-                    Transcribe all spoken words in this audio segment (duration ${chunkDurationMs}ms).
-                    Return accurate word-level timestamps (`startMs` and `endMs` relative to the start of this segment, within 0..$chunkDurationMs).
-                    If there is no speech (only silence or music/noise), return an empty `words` array and do not invent filler like "thanks for watching".$langClause$hintClause
-                """.trimIndent()
-
-                val requestJson = buildGeminiAudioRequestJson(
-                    wavBytes = wavBytes,
-                    promptText = promptText,
-                    responseSchema = buildTranscriptResponseSchema()
-                )
-
-                val responseText = executeGeminiRequest(apiKey, requestJson)
-                val parsed = parseChunkResponseJson(responseText, chunkDurationMs)
-                parsed.words.forEach { w ->
-                    allWords.add(
-                        w.copy(
-                            startMs = chunkOffsetMs + w.startMs,
-                            endMs = chunkOffsetMs + w.endMs
-                        )
-                    )
-                }
-                if (parsed.words.isNotEmpty() && !parsed.languageCode.isNullOrBlank()) {
-                    val norm = TranscriptionLanguages.normalizeCode(parsed.languageCode)
-                    if (norm != TranscriptionLanguages.AUTO_DETECT_CODE) {
-                        langVotes[norm] = (langVotes[norm] ?: 0) + parsed.words.size
-                    }
-                }
-                if (parsed.confidence != null && parsed.words.isNotEmpty()) {
-                    confidenceSum += parsed.confidence.toDouble() * parsed.words.size
-                    confidenceWeight += parsed.words.size
-                }
+        suspend fun processChunk(spec: ChunkSpec): ChunkOutput {
+            coroutineContext.ensureActive()
+            if (!spec.hasSpeech) {
+                return ChunkOutput(emptyList(), null, 0, null)
+            }
+            val chunkBlock = networkMonitor.checkOnlineAllowed(allowMobileData, "online transcription")
+            if (chunkBlock != null) {
+                throw IllegalStateException(chunkBlock)
             }
 
-            val transcribedSec = (chunkEndMs / 1000f).coerceIn(0f, totalAudioSec)
-            val chunkFrac = (transcribedSec / totalAudioSec).coerceIn(0f, 1f)
-            val partialCleaned = if (allWords.isNotEmpty()) {
-                CustomWordCorrector.applyToWords(
-                    WordCleaner.cleanWords(AudioTimingRefiner.filterHallucinations(allWords)),
-                    customWords
-                )
-            } else emptyList()
+            val chunkPcm = pcm.copyOfRange(spec.fromSample, spec.toSample)
+            val wavBytes = encodePcm16kMonoToWav(chunkPcm)
+            val hintClause = if (customWords.isNotBlank()) {
+                "\nAlways spell these custom names/brands/terms exactly as written: $customWords."
+            } else {
+                ""
+            }
+            val langClause = if (requestedLang != TranscriptionLanguages.AUTO_DETECT_CODE) {
+                val langName = TranscriptionLanguages.displayNameFor(requestedLang)
+                "\nThe spoken language is $langName ($requestedLang). Transcribe in $langName using its native script (including RTL scripts like Arabic or Hebrew if applicable)."
+            } else {
+                "\nAuto-detect the spoken language, preserve its native script (including Arabic/Hebrew RTL), and report ISO code in `languageCode` and your recognition confidence (0.0-1.0) in `confidence`."
+            }
+            val promptText = """
+                Transcribe all spoken words in this audio segment (duration ${spec.chunkDurationMs}ms).
+                Return accurate word-level timestamps (`startMs` and `endMs` relative to the start of this segment, within 0..${spec.chunkDurationMs}).
+                If there is no speech (only silence or music/noise), return an empty `words` array and do not invent filler like "thanks for watching".$langClause$hintClause
+            """.trimIndent()
 
-            onProgressUpdate(
-                TranscriptionProgressUpdate(
-                    overallProgress = TranscriptionStage.TRANSCRIBE.stageToOverall(chunkFrac),
-                    stage = TranscriptionStage.TRANSCRIBE,
-                    transcribedAudioSec = transcribedSec,
-                    totalAudioSec = totalAudioSec,
-                    isGranular = true,
-                    partialWords = partialCleaned
-                )
+            val requestJson = buildGeminiAudioRequestJson(
+                wavBytes = wavBytes,
+                promptText = promptText,
+                responseSchema = buildTranscriptResponseSchema()
             )
+
+            val responseText = executeGeminiRequest(apiKey, requestJson)
+            val parsed = parseChunkResponseJson(responseText, spec.chunkDurationMs)
+            val shiftedWords = parsed.words.map { w ->
+                w.copy(
+                    startMs = spec.chunkOffsetMs + w.startMs,
+                    endMs = spec.chunkOffsetMs + w.endMs
+                )
+            }
+            val normLang = if (parsed.words.isNotEmpty() && !parsed.languageCode.isNullOrBlank()) {
+                TranscriptionLanguages.normalizeCode(parsed.languageCode)
+                    .takeIf { it != TranscriptionLanguages.AUTO_DETECT_CODE }
+            } else {
+                null
+            }
+            return ChunkOutput(
+                words = shiftedWords,
+                langCode = normLang,
+                langWordCount = parsed.words.size,
+                confidence = if (parsed.words.isNotEmpty()) parsed.confidence else null
+            )
+        }
+
+        suspend fun recordChunkCompleted(spec: ChunkSpec, output: ChunkOutput) {
+            var completedDurationMs = 0L
+            var completedCount = 0
+            val snapshotWords = mutableListOf<Word>()
+            stateMutex.withLock {
+                chunkResults[spec.index] = output
+                completedFlags[spec.index] = true
+                for (i in 0 until totalChunks) {
+                    if (completedFlags[i]) {
+                        completedCount++
+                        completedDurationMs += (specs[i].chunkEndMs - specs[i].chunkOffsetMs)
+                        chunkResults[i]?.words?.let { snapshotWords.addAll(it) }
+                    }
+                }
+            }
+            progressMutex.withLock {
+                val transcribedSec = if (completedCount >= totalChunks) {
+                    totalAudioSec
+                } else {
+                    (completedDurationMs / 1000f).coerceIn(0f, totalAudioSec)
+                }
+                val chunkFrac = (transcribedSec / totalAudioSec).coerceIn(0f, 1f)
+                val partialCleaned = if (snapshotWords.isNotEmpty()) {
+                    CustomWordCorrector.applyToWords(
+                        WordCleaner.cleanWords(AudioTimingRefiner.filterHallucinations(snapshotWords)),
+                        customWords
+                    )
+                } else emptyList()
+
+                onProgressUpdate(
+                    TranscriptionProgressUpdate(
+                        overallProgress = TranscriptionStage.TRANSCRIBE.stageToOverall(chunkFrac),
+                        stage = TranscriptionStage.TRANSCRIBE,
+                        transcribedAudioSec = transcribedSec,
+                        totalAudioSec = totalAudioSec,
+                        isGranular = true,
+                        partialWords = partialCleaned
+                    )
+                )
+            }
+        }
+
+        val semaphore = Semaphore(3)
+        val rateLimitHit = AtomicBoolean(false)
+        coroutineScope {
+            specs.map { spec ->
+                async {
+                    if (rateLimitHit.get()) return@async
+                    semaphore.withPermit {
+                        coroutineContext.ensureActive()
+                        if (rateLimitHit.get()) return@withPermit
+                        try {
+                            val output = processChunk(spec)
+                            recordChunkCompleted(spec, output)
+                        } catch (_: RateLimitTranscriptionException) {
+                            rateLimitHit.set(true)
+                        }
+                    }
+                }
+            }.awaitAll()
+        }
+
+        if (rateLimitHit.get()) {
+            for (spec in specs) {
+                if (completedFlags[spec.index]) continue
+                coroutineContext.ensureActive()
+                val output = processChunk(spec)
+                recordChunkCompleted(spec, output)
+            }
+        }
+
+        for (i in 0 until totalChunks) {
+            val output = chunkResults[i] ?: continue
+            allWords.addAll(output.words)
+            if (output.langCode != null && output.langWordCount > 0) {
+                langVotes[output.langCode] = (langVotes[output.langCode] ?: 0) + output.langWordCount
+            }
+            if (output.confidence != null && output.langWordCount > 0) {
+                confidenceSum += output.confidence.toDouble() * output.langWordCount
+                confidenceWeight += output.langWordCount
+            }
         }
 
         // STAGE 4: Build captions
@@ -510,6 +629,9 @@ class CloudTranscriptionProvider(
                 .build()
 
             val call = httpClient.newCall(request)
+            val cancelHandle = coroutineContext[CoroutineJob]?.invokeOnCompletion { cause ->
+                if (cause != null) call.cancel()
+            }
             var shouldFallbackToNext = false
             val resultText: String? = try {
                 call.execute().use { response ->
@@ -522,10 +644,13 @@ class CloudTranscriptionProvider(
                             retryAfterHeader = response.header("Retry-After"),
                             sensitiveKeys = arrayOf(apiKey)
                         )
-                        val ex = if (response.code == 400 || response.code == 401 || response.code == 403) {
-                            InvalidTranscriptionKeyException(friendly)
-                        } else {
-                            IllegalStateException(friendly)
+                        val ex = when {
+                            response.code == 400 || response.code == 401 || response.code == 403 ->
+                                InvalidTranscriptionKeyException(friendly)
+                            response.code == 429 ->
+                                RateLimitTranscriptionException(friendly)
+                            else ->
+                                IllegalStateException(friendly)
                         }
                         if (isDefaultRemoteEndpoint() && index < targets.lastIndex && GeminiModels.shouldFallback(response.code)) {
                             shouldFallbackToNext = true
@@ -577,6 +702,8 @@ class CloudTranscriptionProvider(
                 )
                 AppErrorReporter.report("CloudTranscription", e, msg, showBanner = true)
                 throw IllegalStateException(msg, e)
+            } finally {
+                cancelHandle?.dispose()
             }
 
             if (resultText != null) {

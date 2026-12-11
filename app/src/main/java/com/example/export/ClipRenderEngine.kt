@@ -455,6 +455,8 @@ class ClipRenderEngine(
         var glFallbackUsed = false
 
         val videoEffects = mutableListOf<Effect>()
+        val activeColor = clip.colorOverride ?: settings.colorAdjustments
+        videoEffects.addAll(ColorEffectFactory.buildVideoEffects(activeColor))
         if (useBasicFraming) {
             Log.i(TAG, "Configuring render path '$renderPathLabel' using Media3 Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP (${outW}x${outH})")
             videoEffects.add(

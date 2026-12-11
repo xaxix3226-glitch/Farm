@@ -130,6 +130,7 @@ fun HomeScreen(
     val errorEntries by AppErrorReporter.entries.collectAsState()
     val pendingDelete by viewModel.pendingMediaDelete.collectAsState()
     val findClipsRecord by viewModel.findClipsJobRecord.collectAsState()
+    val transcribingProjectIds by viewModel.transcribingProjectIds.collectAsState()
 
     var projectForRename by remember { mutableStateOf<Job?>(null) }
     var renameInput by remember { mutableStateOf("") }
@@ -842,6 +843,7 @@ fun HomeScreen(
                 itemsIndexed(recentProjects, key = { _, p -> p.id }) { index, project ->
                     RecentProjectRow(
                         project = project,
+                        isTranscribing = project.id in transcribingProjectIds,
                         getFrameAt = { uri, ms ->
                             viewModel.thumbnailRepository.getFrameAt(uri, ms, 240, 160)
                         },
@@ -1371,6 +1373,7 @@ private fun shareExportQueueItem(
 @Composable
 private fun RecentProjectRow(
     project: Job,
+    isTranscribing: Boolean,
     getFrameAt: suspend (String, Long) -> Bitmap?,
     onResume: () -> Unit,
     onRename: () -> Unit,
@@ -1427,6 +1430,16 @@ private fun RecentProjectRow(
                 fontSize = 12.sp,
                 color = TextSecondary
             )
+            if (isTranscribing) {
+                Text(
+                    text = "Transcribing\u2026",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = Accent,
+                    maxLines = 1,
+                    modifier = Modifier.testTag("project_transcribing_${project.id}")
+                )
+            }
         }
 
         Box(
