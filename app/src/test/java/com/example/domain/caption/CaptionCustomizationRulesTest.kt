@@ -190,13 +190,12 @@ class CaptionCustomizationRulesTest {
         val vm = prepareViewModel()
         vm.updateStudioOverrides { it.copy(textColor = 0xFF19E3F2L) }
 
-        // Look + Motion conflict
+        // Look + Motion work together independently without conflict
         vm.selectLookEffect("glitch_print")
         assertEquals("glitch_print", effectiveOverrides(vm).lookEffectId)
         vm.setMotionEffect("glitch_rgb")
-        assertNull(effectiveOverrides(vm).motionEffectId)
-        assertEquals("Not available together", vm.captionCustomNotice.value)
-        vm.dismissCaptionCustomNotice()
+        assertEquals("glitch_rgb", effectiveOverrides(vm).motionEffectId)
+        assertNull(vm.captionCustomNotice.value)
 
         // Style clears Look; Look keeps Style textColor (Rule 20)
         vm.applyStylePreset("box_black")
@@ -425,15 +424,13 @@ class CaptionCustomizationRulesTest {
         vm.setMotionEffect("wave")
         assertEquals("wave", effectiveOverrides(vm).motionEffectId)
 
-        // Switching to template 4 (green_box_highlight) blocks wave and emits notice (#96)
+        // Switching to template 4 (green_box_highlight) preserves motion effect without blocking
         vm.setCaptionTemplate("green_box_highlight")
-        assertNull(effectiveOverrides(vm).motionEffectId)
-        assertEquals("Effect removed for this style", vm.captionCustomNotice.value)
+        assertEquals("wave", effectiveOverrides(vm).motionEffectId)
 
-        // Trying to select blocked wave on template 4 is rejected (#92)
-        vm.setMotionEffect("wave")
-        assertNull(effectiveOverrides(vm).motionEffectId)
-        assertEquals("Not available for this style", vm.captionCustomNotice.value)
+        // Changing motion effect on template 4 succeeds without rejection
+        vm.setMotionEffect("pulse")
+        assertEquals("pulse", effectiveOverrides(vm).motionEffectId)
 
         // Check #94 & #93: scrubbing wave back & forth gives identical deterministic result scaled by intensity
         val tpl = BuiltInTemplates.getById("yellow_word_highlight")

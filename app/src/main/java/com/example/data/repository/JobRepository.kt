@@ -526,7 +526,8 @@ class JobRepository(private val context: Context) {
         sourceFrameRate: Float = 30f,
         sourceBitrateBps: Long = 0L,
         sourceRotationDeg: Int = 0,
-        defaultTranscriptionMode: TranscriptionMode = TranscriptionMode.ONLINE_CLOUD
+        defaultTranscriptionMode: TranscriptionMode = TranscriptionMode.ONLINE_CLOUD,
+        defaultWhisperModelId: String = "fast"
     ): Job {
         val initialClip = Clip(
             id = "clip_1",
@@ -548,7 +549,10 @@ class JobRepository(private val context: Context) {
             sourceRotationDeg = sourceRotationDeg,
             clips = listOf(initialClip),
             settings = JobSettings(
-                captionSettings = CaptionSettings(mode = defaultTranscriptionMode)
+                captionSettings = CaptionSettings(
+                    mode = defaultTranscriptionMode,
+                    quality = defaultWhisperModelId
+                )
             ),
             currentStepId = WizardStep.CUT.id,
             activeClipId = initialClip.id

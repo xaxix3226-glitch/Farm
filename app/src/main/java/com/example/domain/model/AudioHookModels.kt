@@ -78,7 +78,12 @@ data class GeminiClipAnalysis(
     val errorMessage: String? = null,
     val analyzedTranscriptHash: String? = null,
     val hooksErrorMessage: String? = null,
-    val retryAfterEpochMs: Long? = null
+    val retryAfterEpochMs: Long? = null,
+    val postTitle: String? = null,
+    val postDescription: String? = null,
+    val postHashtags: List<String> = emptyList(),
+    val postTextStatus: GeminiAnalysisStatus = GeminiAnalysisStatus.IDLE,
+    val postTextErrorMessage: String? = null
 )
 
 /**

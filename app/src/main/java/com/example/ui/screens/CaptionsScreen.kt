@@ -96,6 +96,7 @@ import com.example.domain.caption.HookTitleRenderer
 import com.example.domain.model.AspectRatio
 import com.example.domain.model.GeminiAnalysisStatus
 import com.example.domain.model.TranscriptionMode
+import com.example.domain.transcription.PauseDetector
 import com.example.ui.MainViewModel
 import com.example.ui.components.AspectRatioPreviewContainer
 import com.example.ui.components.CaptionsStatusBanner
@@ -154,6 +155,8 @@ fun CaptionsScreen(
     val captionCustomNotice by viewModel.captionCustomNotice.collectAsState()
     val applyAllConfirmCount by viewModel.applyAllConfirmCount.collectAsState()
     val pendingModeSwitchTarget by viewModel.pendingModeSwitchTarget.collectAsState()
+    val canUndoPauseCuts by viewModel.canUndoPauseCuts.collectAsState()
+    val lastAppliedPauseCutCount by viewModel.lastAppliedPauseCutCount.collectAsState()
 
     val currentJob = job ?: return
     val activeClip = currentJob.clips.find { it.id == currentJob.activeClipId }
@@ -265,10 +268,12 @@ fun CaptionsScreen(
     val hasPreviewWords = remember(previewWords) {
         previewWords.any { !it.outsideClip }
     }
-    val previewTimeMs = (currentPositionMs - activeClip.startMs).coerceAtLeast(0L)
+    val rawClipRelMs = (currentPositionMs - activeClip.startMs).coerceAtLeast(0L)
+    val previewTimeMs = PauseDetector.sourceRelToEditedMs(rawClipRelMs, activeClip.pauseCuts)
 
-    val resolvedPosX = activeOverrides.positionX ?: settings.positionX
-    val resolvedPosY = activeOverrides.positionY ?: activeTemplate.defaultPositionY ?: settings.positionY
+    val resolvedBehavior = settings.resolveBehavior(activeOverrides, activeClip.captionBehavior)
+    val resolvedPosX = resolvedBehavior.positionX
+    val resolvedPosY = resolvedBehavior.positionY
     val resolvedSizeScale = activeOverrides.sizeScale ?: settings.sizeScale
 
     val latestPosX by rememberUpdatedState(resolvedPosX)
@@ -701,7 +706,8 @@ fun CaptionsScreen(
                                             hookTitle = activeClip.hookTitle,
                                             backgroundLuminance = if (resolvedAutoContrast) sampledLuminance else null,
                                             clipDurationMs = (activeClip.endMs - activeClip.startMs).coerceAtLeast(100L),
-                                            lowFpsFallback = isLowFpsPreview
+                                            lowFpsFallback = isLowFpsPreview,
+                                            clipBehavior = activeClip.captionBehavior
                                         )
 
                                         // Rule 23: orange outline on both visible text items if overlapping > 20%
@@ -715,7 +721,8 @@ fun CaptionsScreen(
                                                 frameW = size.width.toInt(),
                                                 frameH = size.height.toInt(),
                                                 manualBreaks = activeClip.manualBreaks,
-                                                overrides = activeOverrides
+                                                overrides = activeOverrides,
+                                                clipBehavior = activeClip.captionBehavior
                                             )
                                             val capPx = capNorm?.let {
                                                 android.graphics.RectF(
@@ -943,6 +950,42 @@ fun CaptionsScreen(
                         }
 
                         val geminiAnalysis = activeClip.geminiAnalysis
+                        if (canUndoPauseCuts && activeClip.pauseCuts.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .shadow(4.dp, RoundedCornerShape(10.dp))
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(Surface.copy(alpha = 0.96f))
+                                    .border(1.dp, Accent.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
+                                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                                    .testTag("pause_cuts_undo_banner"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "$lastAppliedPauseCutCount pause cut${if (lastAppliedPauseCutCount == 1) "" else "s"} applied",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = TextPrimary,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(
+                                    onClick = { viewModel.undoPauseCuts(activeClip.id) },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("pause_cuts_undo_button")
+                                ) {
+                                    Text(
+                                        text = "Undo",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Accent
+                                    )
+                                }
+                            }
+                        }
                         when (geminiAnalysis.status) {
                             GeminiAnalysisStatus.ANALYZING -> {
                                 Row(
@@ -1141,10 +1184,7 @@ fun CaptionsScreen(
                                     hasWords = hasPreviewWords,
                                     isTranscribing = activeClipStatus == MainViewModel.ClipTranscriptionStatus.TRANSCRIBING,
                                     captionCustomNotice = captionCustomNotice,
-                                    isRemovePunctuationEnabled = settings.isRemovePunctuationEnabled(
-                                        overrides = activeOverrides,
-                                        templateDefaultShowPunct = activeTemplate.defaultShowPunctuation
-                                    ),
+                                    isRemovePunctuationEnabled = resolvedBehavior.removePunctuation,
                                     onSelectTemplate = { tpl -> viewModel.setCaptionTemplate(tpl.id) },
                                     onSelectStylePreset = { styleId -> viewModel.applyStylePreset(styleId) },
                                     onToggleRemovePunctuation = { enabled -> viewModel.setRemovePunctuation(enabled) },
@@ -1159,6 +1199,9 @@ fun CaptionsScreen(
                                     onAddManualWords = {
                                         manualCaptionDraft = ""
                                         showManualCaptionDialog = true
+                                    },
+                                    onSelectBuildUpEmphasisColor = { isGreen ->
+                                        viewModel.setBuildUpFadeEmphasisColor(isGreen)
                                     }
                                 )
 

@@ -100,7 +100,7 @@ class GeometryAndTimeTest {
 
     @Test
     fun testBuiltInTemplatesCount() {
-        assertEquals(28, BuiltInTemplates.TEMPLATES.size)
+        assertEquals(29, BuiltInTemplates.TEMPLATES.size)
         assertNotNull(BuiltInTemplates.getById("creator_clean"))
         assertNotNull(BuiltInTemplates.getById("bold_outline"))
         assertNotNull(BuiltInTemplates.getById("boxed_highlight"))

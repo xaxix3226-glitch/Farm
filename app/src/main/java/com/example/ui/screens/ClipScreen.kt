@@ -52,6 +52,8 @@ import com.example.ui.MainViewModel
 import com.example.ui.components.ClipTimeline
 import com.example.ui.components.ClipTimelineMath
 import com.example.ui.components.VideoPlayerView
+import com.example.ui.components.sourceToDisplayMs
+import com.example.ui.components.totalKeptDurationMs
 import com.example.ui.theme.Accent
 import com.example.ui.theme.DividerColor
 import com.example.ui.theme.ErrorRed
@@ -218,13 +220,19 @@ fun ClipScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
+            val displayPlayheadMs = remember(currentPositionMs, segments) {
+                ClipTimelineMath.sourceToDisplayMs(currentPositionMs, segments)
+            }
+            val displayTotalDurationMs = remember(segments, totalDuration) {
+                ClipTimelineMath.totalKeptDurationMs(segments, totalDuration)
+            }
             val posLabel = if (isScrubbingTimeline || timelineZoomScale >= 4f) {
-                TimeUtil.formatMsWithTenths(currentPositionMs)
+                TimeUtil.formatMsWithTenths(displayPlayheadMs)
             } else {
-                TimeUtil.formatMs(currentPositionMs)
+                TimeUtil.formatMs(displayPlayheadMs)
             }
             Text(
-                text = "$posLabel / ${TimeUtil.formatMs(totalDuration)}",
+                text = "$posLabel / ${TimeUtil.formatMs(displayTotalDurationMs)}",
                 fontSize = 20.sp,
                 fontWeight = FontWeight.Bold,
                 color = TextPrimary,

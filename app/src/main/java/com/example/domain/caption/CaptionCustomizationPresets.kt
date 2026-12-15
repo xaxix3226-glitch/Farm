@@ -508,35 +508,14 @@ object CaptionCustomizationPresets {
     fun getBubblePreset(id: String?): BubblePreset? =
         if (id.isNullOrBlank()) null else BUBBLE_PRESETS.find { it.id == id }
 
-    /** Rule 10 (Look effects): Glitch Print and Motion Glitch RGB cannot both be active. */
+    /** Look effects and motion effects are independent: look choices never block motion behavior. */
     fun isLookMotionConflict(lookEffectId: String?, motionEffectId: String?): Boolean {
-        return lookEffectId == "glitch_print" && motionEffectId == "glitch_rgb"
+        return false
     }
 
-    /** Motion compatibility matrix: block layout/attachment-breaking motion effects on templates 2, 4, 6, 8, 10, 11, 12. */
+    /** Motion effects are behavior-level and stay available regardless of the chosen visual template/style. */
     fun isMotionEffectAllowed(template: CaptionTemplate, motionId: String?): Boolean {
-        if (motionId.isNullOrBlank() || motionId == "none") return true
-        return when (template.id) {
-            // Templates 2 & 11: single-word scale/pop templates block extra positional/scale wobble
-            "rounded_pop_word", "bouncy_black_word", "single_word_pop" ->
-                motionId !in setOf("wave", "float_drift", "bounce", "pulse", "jitter", "shake")
-            // Template 4: Green Box sliding pill detaches from per-word offsets/scale
-            "green_box_highlight", "boxed_highlight" ->
-                motionId !in setOf("wave", "float_drift", "bounce", "pulse", "jitter", "shake")
-            // Template 6: Typewriter cursor alignment breaks on positional/glitch shifts
-            "typewriter_yellow_cursor", "typewriter" ->
-                motionId !in setOf("wave", "float_drift", "bounce", "pulse", "jitter", "shake", "glitch_rgb")
-            // Template 8: Red Glitch Spotlight already owns RGB glitch + spotlight alignment
-            "red_glitch_spotlight" ->
-                motionId !in setOf("glitch_rgb", "wave", "float_drift", "bounce", "jitter", "shake")
-            // Template 10: Handwritten underline bar breaks if word translates or scales independently
-            "handwritten_underline" ->
-                motionId !in setOf("wave", "float_drift", "bounce", "pulse", "jitter", "shake")
-            // Template 12: White Halo sits behind the group box and detaches on word translation/scale
-            "navy_on_white_halo" ->
-                motionId !in setOf("wave", "float_drift", "bounce", "pulse", "jitter", "shake")
-            else -> true
-        }
+        return true
     }
 
     /** Rule 16: Curve not available on templates 4, 6, 10, 12 (straight box, cursor, underline, halo). */
@@ -652,6 +631,18 @@ object CaptionCustomizationPresets {
                 curveAllowed = false,
                 isGlowCapable = true
             )
+            BuiltInTemplates.BUILD_UP_FADE_ID -> TemplateColorSlotMeta(
+                kind = TemplateColorKind.MOVING_HIGHLIGHT,
+                primaryLabel = "Text",
+                secondaryLabel = "Emphasis",
+                showSecondaryAndSwap = true,
+                defaultLinked = false,
+                supportsLinkToPrimary = false,
+                highlightTransitionOptions = emptyList(),
+                defaultTransition = HighlightTransitionMode.INSTANT,
+                curveAllowed = true,
+                isGlowCapable = false
+            )
             else -> {
                 if (template.activeWord == ActiveWordMode.COLOR || template.activeWord == ActiveWordMode.SCALE || template.stackedKeyWord) {
                     TemplateColorSlotMeta(
@@ -739,6 +730,25 @@ object CaptionCustomizationPresets {
         return ColorUtils.calculateLuminance(boxColor.toInt() or 0xFF000000.toInt()) > 0.50
     }
 
+    val BUILD_UP_FADE_RED_GRADIENT: Pair<Long, Long> = 0xFFFF5252L to 0xFF8E0000L
+    val BUILD_UP_FADE_GREEN_GRADIENT: Pair<Long, Long> = 0xFF4ADE80L to 0xFF0A5C28L
+
+    fun isBuildUpFadeGreen(highlightColor: Long?): Boolean {
+        if (highlightColor == null) return false
+        val r = ((highlightColor shr 16) and 0xFF).toInt()
+        val g = ((highlightColor shr 8) and 0xFF).toInt()
+        val b = (highlightColor and 0xFF).toInt()
+        return g > r + 25 && g > b
+    }
+
+    fun resolveBuildUpFadeGradient(highlightColor: Long?): Pair<Long, Long> {
+        return if (isBuildUpFadeGreen(highlightColor)) {
+            BUILD_UP_FADE_GREEN_GRADIENT
+        } else {
+            BUILD_UP_FADE_RED_GRADIENT
+        }
+    }
+
     fun templateSlotColors(template: CaptionTemplate): Pair<Long, Long?> {
         return when (template.id) {
             "chrome_glow_reveal", "gradient_fill" ->
@@ -751,6 +761,8 @@ object CaptionCustomizationPresets {
                 template.textColor to (template.defaultGlowColor ?: template.textColor)
             "navy_on_white_halo" ->
                 template.textColor to 0xFFFFFFFFL
+            BuiltInTemplates.BUILD_UP_FADE_ID ->
+                template.textColor to BuiltInTemplates.BUILD_UP_FADE_RED_COLOR
             else -> {
                 val meta = getColorSlotMeta(template)
                 template.textColor to (if (meta.showSecondaryAndSwap) template.highlightColor else null)

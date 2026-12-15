@@ -525,7 +525,8 @@ class ClipRenderEngine(
                 sourceUriString = sourceUriString,
                 clipStartMs = clip.startMs,
                 clipDurationMs = durationMs,
-                layout = activeLayout
+                layout = activeLayout,
+                clipBehavior = clip.captionBehavior
             )
         } else {
             null

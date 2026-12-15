@@ -99,6 +99,10 @@ class ClipPlayer(private val context: Context) {
     // Clip playback boundary (for previewing only the selected clip's range)
     private var clipBounds: Pair<Long, Long>? = null
     private var isLoopingClip = false
+    private var pauseCutSkipRanges: List<LongRange> = emptyList()
+    private var lastSkipJumpTargetMs: Long = -1L
+    private var lastSkipJumpWallMs: Long = 0L
+    private var restoreBoundsAfterOneShot: Triple<Long, Long, Boolean>? = null
 
     private val frameCallback = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
@@ -193,10 +197,13 @@ class ClipPlayer(private val context: Context) {
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
         clearClipBounds()
+        pauseCutSkipRanges = emptyList()
+        restoreBoundsAfterOneShot = null
         clearVideoEffects()
         setSeekParametersInternal(SeekParameters.EXACT)
         _loadedSourceUri.value = null
         _playerError.value = null
+        _videoEffectsError.value = null
         _playbackState.value = Player.STATE_IDLE
         _isPlaying.value = false
         _currentPositionMs.value = 0L
@@ -316,13 +323,61 @@ class ClipPlayer(private val context: Context) {
     }
 
     fun setClipBounds(startMs: Long, endMs: Long, loop: Boolean = false) {
+        restoreBoundsAfterOneShot = null
         clipBounds = Pair(startMs, endMs)
         isLoopingClip = loop
+    }
+
+    fun setPauseCutSkips(ranges: List<LongRange>) {
+        pauseCutSkipRanges = ranges.filter { it.last > it.first }.sortedBy { it.first }
+        lastSkipJumpTargetMs = -1L
+    }
+
+    /**
+     * Plays a temporary [startMs..endMs] preview window (skipping [skipRange] if non-null),
+     * then stops cleanly at [endMs] and restores previous clip bounds if desired.
+     */
+    fun playTemporaryWindow(
+        startMs: Long,
+        endMs: Long,
+        skipRange: LongRange? = null
+    ) {
+        if (restoreBoundsAfterOneShot == null && clipBounds != null) {
+            restoreBoundsAfterOneShot = clipBounds?.let { (s, e) -> Triple(s, e, isLoopingClip) }
+        }
+        val safeStart = startMs.coerceAtLeast(0L)
+        val safeEnd = endMs.coerceAtLeast(safeStart + 50L)
+        clipBounds = Pair(safeStart, safeEnd)
+        isLoopingClip = false
+        pauseCutSkipRanges = if (skipRange != null && skipRange.last > skipRange.first) {
+            listOf(skipRange)
+        } else {
+            emptyList()
+        }
+        lastSkipJumpTargetMs = -1L
+        seekTo(safeStart)
+        play()
+    }
+
+    fun restorePreviousBoundsIfTemporary() {
+        restoreBoundsAfterOneShot?.let { (s, e, loop) ->
+            clipBounds = Pair(s, e)
+            isLoopingClip = loop
+            restoreBoundsAfterOneShot = null
+        }
+        lastSkipJumpTargetMs = -1L
     }
 
     private var hasActiveVideoEffects = false
     private val _activeVideoEffects = MutableStateFlow<List<androidx.media3.common.Effect>>(emptyList())
     val activeVideoEffects: StateFlow<List<androidx.media3.common.Effect>> = _activeVideoEffects.asStateFlow()
+
+    private val _videoEffectsError = MutableStateFlow<String?>(null)
+    val videoEffectsError: StateFlow<String?> = _videoEffectsError.asStateFlow()
+
+    fun clearVideoEffectsError() {
+        _videoEffectsError.value = null
+    }
 
     fun setVideoEffects(effects: List<androidx.media3.common.Effect>) {
         if (effects.isEmpty()) {
@@ -330,25 +385,36 @@ class ClipPlayer(private val context: Context) {
             return
         }
         try {
+            _videoEffectsError.value = null
             hasActiveVideoEffects = true
             _activeVideoEffects.value = effects
             exoPlayer.setVideoEffects(effects)
             if (!exoPlayer.isPlaying && exoPlayer.playbackState == Player.STATE_READY) {
                 exoPlayer.seekTo(exoPlayer.currentPosition)
             }
-        } catch (e: Exception) {
-            AppErrorReporter.report("ClipPlayer.setVideoEffects", e, AppErrorSeverity.WARNING, showBanner = true)
+        } catch (e: Throwable) {
+            val msg = e.localizedMessage?.takeIf { it.isNotBlank() }
+                ?: "Unable to apply color preview (${e.javaClass.simpleName})"
+            _videoEffectsError.value = msg
+            AppErrorReporter.report("ClipPlayer.setVideoEffects", e, msg, AppErrorSeverity.WARNING, showBanner = true)
         }
     }
 
     fun clearVideoEffects() {
         _activeVideoEffects.value = emptyList()
+        _videoEffectsError.value = null
         if (!hasActiveVideoEffects) return
         try {
             hasActiveVideoEffects = false
             exoPlayer.setVideoEffects(emptyList())
-        } catch (e: Exception) {
-            AppErrorReporter.report("ClipPlayer.clearVideoEffects", e, AppErrorSeverity.WARNING, showBanner = true)
+            if (!exoPlayer.isPlaying && exoPlayer.playbackState == Player.STATE_READY) {
+                exoPlayer.seekTo(exoPlayer.currentPosition)
+            }
+        } catch (e: Throwable) {
+            val msg = e.localizedMessage?.takeIf { it.isNotBlank() }
+                ?: "Unable to reset color preview (${e.javaClass.simpleName})"
+            _videoEffectsError.value = msg
+            AppErrorReporter.report("ClipPlayer.clearVideoEffects", e, msg, AppErrorSeverity.WARNING, showBanner = true)
         }
     }
 
@@ -360,9 +426,31 @@ class ClipPlayer(private val context: Context) {
     fun clearClipBounds() {
         clipBounds = null
         isLoopingClip = false
+        pauseCutSkipRanges = emptyList()
+        restoreBoundsAfterOneShot = null
     }
 
     private fun handlePlaybackBounds(currentPos: Long) {
+        if (pauseCutSkipRanges.isNotEmpty()) {
+            val nowWall = SystemClock.elapsedRealtime()
+            val hitCut = pauseCutSkipRanges.firstOrNull { currentPos >= it.first && currentPos < it.last - 15L }
+            if (hitCut != null) {
+                val endMs = clipBounds?.second
+                if (endMs != null && hitCut.last >= endMs) {
+                    pause()
+                    seekTo(endMs)
+                    return
+                }
+                val alreadyJumpingThere = lastSkipJumpTargetMs == hitCut.last && (nowWall - lastSkipJumpWallMs) < 180L
+                if (!alreadyJumpingThere) {
+                    lastSkipJumpTargetMs = hitCut.last
+                    lastSkipJumpWallMs = nowWall
+                    seekTo(hitCut.last)
+                    return
+                }
+            }
+        }
+
         clipBounds?.let { (start, end) ->
             if (currentPos >= end) {
                 if (isLoopingClip) {

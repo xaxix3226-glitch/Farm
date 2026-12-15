@@ -38,27 +38,21 @@ object SrtExporter {
 
         val overrides = clip.captionStyleOverrides ?: settings.captionStyleOverrides
         val baseTemplate = BuiltInTemplates.getById(overrides.templateId ?: settings.captionSettings.templateId)
-        val effMaxWords = if (baseTemplate.groupMode == com.example.domain.model.CaptionGroupMode.SINGLE_WORD) {
-            1
-        } else {
-            (overrides.maxWordsPerGroup ?: settings.captionSettings.wordsPerCaption).coerceIn(1, 6)
-        }
-        val effSyncMs = overrides.syncMs ?: settings.captionSettings.syncMs
-        val is916 = settings.aspect.isPortraitOrSquare
-
-        val removePunctuation = settings.captionSettings.isRemovePunctuationEnabled(
+        val resolvedBehavior = settings.captionSettings.resolveBehavior(
             overrides = overrides,
-            templateDefaultShowPunct = baseTemplate.defaultShowPunctuation
+            clipBehavior = clip.captionBehavior
         )
+        val is916 = settings.aspect.isPortraitOrSquare
 
         val groups = CaptionGrouper.group(
             words = visibleWords,
             template = baseTemplate,
             manualBreaks = clip.manualBreaks,
-            syncMs = effSyncMs,
+            syncMs = resolvedBehavior.syncMs,
             is916 = is916,
-            wordsPerCaption = effMaxWords,
-            removePunctuation = removePunctuation
+            wordsPerCaption = resolvedBehavior.wordsPerCaption,
+            removePunctuation = resolvedBehavior.removePunctuation,
+            behavior = resolvedBehavior
         )
 
         val sb = StringBuilder()

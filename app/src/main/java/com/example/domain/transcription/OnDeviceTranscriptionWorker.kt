@@ -77,7 +77,7 @@ class OnDeviceTranscriptionWorker(
         )
 
         val modelManager = WhisperModelManager(applicationContext)
-        modelManager.selectModel(modelQuality)
+        modelManager.selectModel(modelQuality, persist = false)
         val whisperProvider = WhisperProvider(applicationContext, modelManager)
         whisperProviderOverrideForTests?.get()?.copyTestHooksTo(whisperProvider)
         val jobRepository = JobRepository(applicationContext)
@@ -215,6 +215,30 @@ class OnDeviceTranscriptionWorker(
             )
         } catch (ce: CancellationException) {
             throw ce
+        } catch (memEx: com.example.domain.WhisperModelMemoryException) {
+            val msg = memEx.message ?: "Not enough memory to load Medium model. Switched back to Small."
+            AppErrorReporter.report("OnDeviceTranscriptionWorker", memEx, msg, AppErrorSeverity.ERROR, showBanner = true)
+            Result.failure(
+                workDataOf(
+                    KEY_JOB_ID to jobId,
+                    KEY_CLIP_ID to clipId,
+                    KEY_ERROR_MESSAGE to msg,
+                    KEY_FAILED_MODEL_ID to memEx.modelId,
+                    KEY_FALLBACK_MODEL_ID to memEx.fallbackModelId
+                )
+            )
+        } catch (loadEx: com.example.domain.WhisperModelLoadException) {
+            val msg = loadEx.message ?: "Failed to load speech model"
+            AppErrorReporter.report("OnDeviceTranscriptionWorker", loadEx, msg, AppErrorSeverity.ERROR, showBanner = true)
+            Result.failure(
+                workDataOf(
+                    KEY_JOB_ID to jobId,
+                    KEY_CLIP_ID to clipId,
+                    KEY_ERROR_MESSAGE to msg,
+                    KEY_FAILED_MODEL_ID to loadEx.modelId,
+                    KEY_FALLBACK_MODEL_ID to loadEx.previousModelId
+                )
+            )
         } catch (t: Throwable) {
             val msg = t.localizedMessage?.takeIf { it.isNotBlank() } ?: "On-device transcription failed"
             AppErrorReporter.report("OnDeviceTranscriptionWorker", t, msg, AppErrorSeverity.ERROR, showBanner = true)
@@ -361,6 +385,8 @@ class OnDeviceTranscriptionWorker(
         const val KEY_DETECTED_LANG = "detected_lang"
         const val KEY_LANG_CONFIDENCE = "lang_confidence"
         const val KEY_ERROR_MESSAGE = "error_message"
+        const val KEY_FAILED_MODEL_ID = "failed_model_id"
+        const val KEY_FALLBACK_MODEL_ID = "fallback_model_id"
         const val KEY_DIAG_SPEED_RATIO = "diag_speed_ratio"
         const val KEY_DIAG_MODEL_USED = "diag_model_used"
         const val KEY_DIAG_PEAK_MEM_MB = "diag_peak_mem_mb"

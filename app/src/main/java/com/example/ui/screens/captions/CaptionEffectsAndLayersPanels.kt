@@ -371,6 +371,10 @@ fun MotionAndBubblesPanel(
     selectedMotionId: String?,
     motionIntensity: Float,
     selectedBubbleId: String?,
+    templateMotionEnabled: Boolean = true,
+    templateMotionStrength: Float = 100f,
+    onToggleTemplateMotion: (Boolean) -> Unit = {},
+    onTemplateMotionStrengthChange: (Float) -> Unit = {},
     onSelectMotion: (String?) -> Unit,
     onMotionIntensityChange: (Float) -> Unit,
     onSelectBubble: (String) -> Unit,
@@ -384,6 +388,73 @@ fun MotionAndBubblesPanel(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        // Section: Template animation (above existing motion effects)
+        Text(
+            text = "TEMPLATE ANIMATION",
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            color = TextSecondary,
+            letterSpacing = 0.8.sp
+        )
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = Raised,
+            border = BorderStroke(1.dp, DividerColor),
+            modifier = Modifier.fillMaxWidth().testTag("template_animation_card")
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Use template animation",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextPrimary
+                        )
+                        Text(
+                            text = "Turn off or tone down template motion",
+                            fontSize = 11.sp,
+                            color = TextSecondary
+                        )
+                    }
+                    Switch(
+                        checked = templateMotionEnabled,
+                        onCheckedChange = onToggleTemplateMotion,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Ground,
+                            checkedTrackColor = Accent,
+                            uncheckedThumbColor = TextSecondary,
+                            uncheckedTrackColor = Raised
+                        ),
+                        modifier = Modifier.testTag("template_motion_switch")
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .alpha(if (templateMotionEnabled) 1f else 0.45f)
+                ) {
+                    DesignSystemSlider(
+                        label = "Animation strength",
+                        value = templateMotionStrength.coerceIn(0f, 100f),
+                        onValueChange = onTemplateMotionStrengthChange,
+                        valueRange = 0f..100f,
+                        valueText = "${templateMotionStrength.roundToInt()}%",
+                        enabled = templateMotionEnabled,
+                        modifier = Modifier.testTag("template_motion_strength_slider")
+                    )
+                }
+            }
+        }
+
         Text(
             text = "MOTION EFFECTS",
             fontSize = 11.sp,
@@ -397,16 +468,14 @@ fun MotionAndBubblesPanel(
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             CaptionCustomizationPresets.MOTION_EFFECT_PRESETS.forEach { preset ->
-                val isAllowed = CaptionCustomizationPresets.isMotionEffectAllowed(activeTemplate, preset.id)
-                val isSelected = isAllowed && (selectedMotionId ?: "none") == preset.id
+                val isSelected = (selectedMotionId ?: "none") == preset.id
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = if (isSelected) Raised else Ground,
                     border = BorderStroke(if (isSelected) 1.5.dp else 1.dp, if (isSelected) Accent else DividerColor),
                     modifier = Modifier
-                        .alpha(if (isAllowed) 1f else 0.45f)
                         .clip(RoundedCornerShape(10.dp))
-                        .clickable(enabled = isAllowed) {
+                        .clickable {
                             onSelectMotion(if (preset.id == "none") null else preset.id)
                         }
                         .testTag("motion_effect_${preset.id}")
@@ -422,14 +491,6 @@ fun MotionAndBubblesPanel(
                             fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
                             color = if (isSelected) Accent else TextPrimary
                         )
-                        if (!isAllowed) {
-                            Text(
-                                text = "Not available for this style",
-                                fontSize = 9.sp,
-                                color = TextSecondary,
-                                maxLines = 1
-                            )
-                        }
                     }
                 }
             }

@@ -423,12 +423,12 @@ class HookNewFeaturesTest {
             .getJSONArray("parts")
             .getJSONObject(0)
             .getString("text")
-        assertTrue(prompt.contains("Use only facts, names and outcomes stated in the transcript and never invent any"))
-        assertTrue(prompt.contains("curiosity question"))
-        assertTrue(prompt.contains("bold statement"))
-        assertTrue(prompt.contains("stakes or number hook"))
-        assertTrue(prompt.contains("No emojis"))
-        assertTrue(prompt.contains("you won't believe"))
+        assertTrue(prompt.contains(GeminiClipAnalyzer.HOOK_INSTRUCTION))
+        assertTrue(prompt.contains("1) bold claim, 2) contrarian take, 3) curiosity gap"))
+        assertTrue(prompt.contains("maximum 8 words each"))
+        assertTrue(prompt.contains("no hashtags or emojis"))
+        assertTrue(prompt.contains("You won't believe this"))
+        assertTrue(prompt.contains("list of 5 objects with the fields style and text"))
 
         // Validation drops <3 words, >12 words, duplicates (case-insensitive), and banned filler
         val raw = """

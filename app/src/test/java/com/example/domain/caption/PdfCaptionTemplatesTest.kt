@@ -29,7 +29,7 @@ class PdfCaptionTemplatesTest {
 
     @Test
     fun all12PdfTemplates_matchExactSpecNumbersFromPdfs() {
-        assertEquals(28, BuiltInTemplates.TEMPLATES.size)
+        assertEquals(29, BuiltInTemplates.TEMPLATES.size)
         assertEquals(12, allPdfTemplates.map { it.id }.toSet().size)
         assertTrue(allPdfTemplates.all { it.usesPdfTimingSpec && it.sizeUsesFrameWidth })
 

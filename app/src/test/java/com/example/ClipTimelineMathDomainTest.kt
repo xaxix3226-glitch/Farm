@@ -1,7 +1,11 @@
 package com.example
 
 import com.example.ui.components.ClipTimelineMath
+import com.example.ui.components.TimelineSegment
 import com.example.ui.components.TimelineViewport
+import com.example.ui.components.computeDisplayRulerTicks
+import com.example.ui.components.sourceToDisplayMs
+import com.example.ui.components.totalKeptDurationMs
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -105,5 +109,55 @@ class ClipTimelineMathDomainTest {
             domainEndMs = domEnd
         )
         assertTrue(buckets.all { it in domStart until domEnd })
+    }
+
+    @Test
+    fun displayTimeConversion_singleAndMultiSegment_matchesCapCutBehavior() {
+        // 2-minute video, first 30 seconds deleted -> kept [30s..120s]
+        val singleKept = listOf(TimelineSegment("seg_1", 30_000L, 120_000L))
+        assertEquals(90_000L, ClipTimelineMath.totalKeptDurationMs(singleKept, 120_000L))
+        assertEquals(0L, ClipTimelineMath.sourceToDisplayMs(30_000L, singleKept))
+        assertEquals(15_000L, ClipTimelineMath.sourceToDisplayMs(45_000L, singleKept))
+        assertEquals(90_000L, ClipTimelineMath.sourceToDisplayMs(120_000L, singleKept))
+
+        val (_, singleTicks) = ClipTimelineMath.computeDisplayRulerTicks(
+            segments = singleKept,
+            visibleStartSourceMs = 30_000L,
+            visibleEndSourceMs = 120_000L,
+            visibleSpanMs = 90_000L,
+            fallbackTotalDurationMs = 120_000L
+        )
+        assertTrue(singleTicks.isNotEmpty())
+        assertEquals(30_000L, singleTicks.first().sourceMs)
+        assertEquals(0L, singleTicks.first().displayMs)
+        assertEquals(120_000L, singleTicks.last().sourceMs)
+        assertEquals(90_000L, singleTicks.last().displayMs)
+
+        // Multiple kept segments: [20s..50s] (30s) and [80s..120s] (40s) -> total 70s (1:10)
+        val multiKept = listOf(
+            TimelineSegment("seg_1", 20_000L, 50_000L),
+            TimelineSegment("seg_3", 80_000L, 120_000L)
+        )
+        assertEquals(70_000L, ClipTimelineMath.totalKeptDurationMs(multiKept, 120_000L))
+        assertEquals(0L, ClipTimelineMath.sourceToDisplayMs(20_000L, multiKept))
+        assertEquals(15_000L, ClipTimelineMath.sourceToDisplayMs(35_000L, multiKept))
+        assertEquals(30_000L, ClipTimelineMath.sourceToDisplayMs(50_000L, multiKept))
+        assertEquals(30_000L, ClipTimelineMath.sourceToDisplayMs(65_000L, multiKept)) // inside deleted gap
+        assertEquals(30_000L, ClipTimelineMath.sourceToDisplayMs(80_000L, multiKept))
+        assertEquals(50_000L, ClipTimelineMath.sourceToDisplayMs(100_000L, multiKept))
+        assertEquals(70_000L, ClipTimelineMath.sourceToDisplayMs(120_000L, multiKept))
+
+        val (_, multiTicks) = ClipTimelineMath.computeDisplayRulerTicks(
+            segments = multiKept,
+            visibleStartSourceMs = 0L,
+            visibleEndSourceMs = 120_000L,
+            visibleSpanMs = 120_000L,
+            fallbackTotalDurationMs = 120_000L
+        )
+        assertTrue(multiTicks.none { it.sourceMs in 50_001L until 80_000L })
+        assertEquals(20_000L, multiTicks.first().sourceMs)
+        assertEquals(0L, multiTicks.first().displayMs)
+        assertEquals(120_000L, multiTicks.last().sourceMs)
+        assertEquals(70_000L, multiTicks.last().displayMs)
     }
 }

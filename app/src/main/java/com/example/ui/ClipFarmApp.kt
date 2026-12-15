@@ -66,6 +66,7 @@ import com.example.ui.screens.QueueScreen
 import com.example.ui.screens.SelfTestScreen
 import com.example.ui.screens.SettingsDiagnosticsScreen
 import com.example.ui.screens.SettingsScreen
+import com.example.ui.screens.TightenPausesScreen
 import com.example.ui.theme.Accent
 import com.example.ui.theme.AppMotion
 import com.example.ui.theme.DividerColor
@@ -104,6 +105,8 @@ fun ClipFarmApp(
     val selectedImportVideo by viewModel.selectedImportVideo.collectAsState()
     val canContinueFromClip by viewModel.canContinueFromClip.collectAsState()
     val clipContinueLengthMs by viewModel.clipContinueLengthMs.collectAsState()
+    val tightenPausesState by viewModel.tightenPausesState.collectAsState()
+    val isPlayerPlaying by viewModel.clipPlayer.isPlaying.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
     val animationsEnabled = AppMotion.rememberAnimationsEnabled()
     var lastExportToastKey by remember { mutableStateOf("IDLE") }
@@ -547,6 +550,22 @@ fun ClipFarmApp(
                         )
                     }
                 }
+            }
+
+            if (tightenPausesState !is MainViewModel.TightenPausesUiState.Hidden) {
+                TightenPausesScreen(
+                    state = tightenPausesState,
+                    isPlaying = isPlayerPlaying,
+                    onSensitivityChange = { viewModel.setTightenPausesSensitivity(it) },
+                    onTogglePreview = { pauseId -> viewModel.togglePreviewPauseCut(pauseId) },
+                    onTogglePauseRestored = { pauseId -> viewModel.togglePauseCutRestored(pauseId) },
+                    onRetry = { viewModel.retryTightenPauses() },
+                    onSkip = { viewModel.skipTightenPauses() },
+                    onApplyCuts = { viewModel.applyTightenPausesCuts() },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .zIndex(15f)
+                )
             }
         }
     }

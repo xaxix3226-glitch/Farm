@@ -6,6 +6,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -467,5 +468,66 @@ class ClipTimelineTest {
         )
         viewModel.openSelectedVideoInEditor()
         assertEquals(null, viewModel.clipTimelineDomain.value)
+    }
+
+    @Test
+    fun clipScreenUi_afterDeletingFirst30sOfTwoMinuteVideo_displaysZeroBasedTimesAndPreservesSourceBounds() {
+        val viewModel = MainViewModel(app)
+        viewModel.selectVideoForPreview(
+            DeviceVideo(
+                id = 94L,
+                uri = "file:///nonexistent_capcut_display_video.mp4",
+                title = "Two Minute Video",
+                durationMs = 120_000L,
+                width = 1920,
+                height = 1080,
+                frameRate = 30f
+            )
+        )
+        viewModel.openSelectedVideoInEditor()
+
+        composeTestRule.setContent {
+            ClipFarmTheme {
+                ClipFarmApp(viewModel = viewModel)
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        // Before cutting: 0:00 / 2:00
+        composeTestRule.onNodeWithTag("clip_playback_time_text").assertIsDisplayed()
+        composeTestRule.onNodeWithText("0:00 / 2:00").assertIsDisplayed()
+        composeTestRule.onNodeWithContentDescription("Timeline ruler from 0:00 to 2:00").assertIsDisplayed()
+        composeTestRule.onNodeWithContentDescription("Clip handles 0:00 to 2:00").assertIsDisplayed()
+
+        // Split at 0:30, select first segment [0:00..0:30], and delete it
+        composeTestRule.runOnUiThread {
+            viewModel.clipPlayer.seekTo(30_000L)
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("clip_split_button").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.runOnUiThread {
+            viewModel.selectClipSegment("seg_0")
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("clip_delete_button").performClick()
+        composeTestRule.waitForIdle()
+
+        // Internal source timestamps stay intact for captions, export, and Find Clips
+        val activeClip = viewModel.currentJob.value!!.clips.first()
+        assertEquals(30_000L, activeClip.startMs)
+        assertEquals(120_000L, activeClip.endMs)
+
+        // Display shows 0:00 / 1:30 (NOT 0:30 / 2:00) across playhead/total, ruler, and handles
+        composeTestRule.onNodeWithText("0:00 / 1:30").assertIsDisplayed()
+        composeTestRule.onNodeWithContentDescription("Timeline ruler from 0:00 to 1:30").assertIsDisplayed()
+        composeTestRule.onNodeWithContentDescription("Clip handles 0:00 to 1:30").assertIsDisplayed()
+
+        // Seeking 15s into the kept clip (source 45s) shows 0:15 / 1:30
+        composeTestRule.runOnUiThread {
+            viewModel.clipPlayer.seekTo(45_000L)
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("0:15 / 1:30").assertIsDisplayed()
     }
 }

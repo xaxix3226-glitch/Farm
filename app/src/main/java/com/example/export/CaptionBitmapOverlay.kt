@@ -15,6 +15,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.BitmapOverlay
 import com.example.domain.caption.CaptionRenderer
 import com.example.domain.model.Background
+import com.example.domain.model.CaptionBehaviorSettings
 import com.example.domain.model.CaptionSettings
 import com.example.domain.model.CaptionStyleOverrides
 import com.example.domain.model.CaptionTemplate
@@ -43,7 +44,8 @@ class CaptionBitmapOverlay(
     private val sourceUriString: String? = null,
     private val clipStartMs: Long = 0L,
     private val clipDurationMs: Long? = null,
-    private val layout: Layout? = null
+    private val layout: Layout? = null,
+    private val clipBehavior: CaptionBehaviorSettings? = null
 ) : BitmapOverlay() {
 
     private var reusableBitmap: Bitmap? = null
@@ -153,7 +155,8 @@ class CaptionBitmapOverlay(
                 textCards = textCards,
                 hookTitle = hookTitle,
                 backgroundLuminance = bgLuminance,
-                clipDurationMs = clipDurationMs
+                clipDurationMs = clipDurationMs,
+                clipBehavior = clipBehavior
             )
 
             reusableBitmap!!

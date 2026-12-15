@@ -17,15 +17,25 @@ class CombinedColorRgbMatrix(
 @OptIn(UnstableApi::class)
 object ColorEffectFactory {
     private const val EPSILON = 0.001f
-    private const val WARMTH_SCALE_DELTA = 0.35f
+    private const val TEMP_RED_DELTA = 0.32f
+    private const val TEMP_GREEN_DELTA = 0.06f
+    private const val TEMP_BLUE_DELTA = 0.35f
+    private const val TINT_RB_DELTA = 0.16f
+    private const val TINT_GREEN_DELTA = 0.24f
 
     fun buildVideoEffects(color: ColorAdjustments): List<Effect> {
-        val b = color.brightness.coerceIn(-1f, 1f)
-        val c = color.contrast.coerceIn(-1f, 1f)
-        val s = color.saturation.coerceIn(-1f, 1f)
-        val w = color.warmth.coerceIn(-1f, 1f)
+        val b = safeUnit(color.brightness)
+        val c = safeUnit(color.contrast)
+        val s = safeUnit(color.saturation)
+        val w = safeUnit(color.warmth)
+        val ti = safeUnit(color.tint)
 
-        if (abs(b) < EPSILON && abs(c) < EPSILON && abs(s) < EPSILON && abs(w) < EPSILON) {
+        if (abs(b) < EPSILON &&
+            abs(c) < EPSILON &&
+            abs(s) < EPSILON &&
+            abs(w) < EPSILON &&
+            abs(ti) < EPSILON
+        ) {
             return emptyList()
         }
 
@@ -33,10 +43,11 @@ object ColorEffectFactory {
     }
 
     fun buildRgbMatrix(color: ColorAdjustments): FloatArray {
-        val b = color.brightness.coerceIn(-1f, 1f)
-        val c = color.contrast.coerceIn(-1f, 1f)
-        val s = color.saturation.coerceIn(-1f, 1f)
-        val w = color.warmth.coerceIn(-1f, 1f)
+        val b = safeUnit(color.brightness)
+        val c = safeUnit(color.contrast)
+        val s = safeUnit(color.saturation)
+        val w = safeUnit(color.warmth)
+        val ti = safeUnit(color.tint)
 
         var m = identityMatrix()
 
@@ -49,7 +60,7 @@ object ColorEffectFactory {
         }
 
         if (abs(c) >= EPSILON) {
-            val scale = (1f + c) / (1.0001f - c)
+            val scale = (1f + c) / (1.0001f - c * 0.90f)
             val offset = 0.5f * (1f - scale)
             val mc = identityMatrix()
             mc[0] = scale
@@ -77,16 +88,32 @@ object ColorEffectFactory {
         }
 
         if (abs(w) >= EPSILON) {
-            val redScale = (1f + w * WARMTH_SCALE_DELTA).coerceAtLeast(0.1f)
-            val blueScale = (1f - w * WARMTH_SCALE_DELTA).coerceAtLeast(0.1f)
+            val redScale = (1f + w * TEMP_RED_DELTA).coerceAtLeast(0.1f)
+            val greenScale = (1f + w * TEMP_GREEN_DELTA).coerceAtLeast(0.1f)
+            val blueScale = (1f - w * TEMP_BLUE_DELTA).coerceAtLeast(0.1f)
             val mw = identityMatrix()
             mw[0] = redScale
+            mw[5] = greenScale
             mw[10] = blueScale
             m = multiplyMatrices(mw, m)
         }
 
-        return m
+        if (abs(ti) >= EPSILON) {
+            val redScale = (1f + ti * TINT_RB_DELTA).coerceAtLeast(0.1f)
+            val greenScale = (1f - ti * TINT_GREEN_DELTA).coerceAtLeast(0.1f)
+            val blueScale = (1f + ti * TINT_RB_DELTA).coerceAtLeast(0.1f)
+            val mt = identityMatrix()
+            mt[0] = redScale
+            mt[5] = greenScale
+            mt[10] = blueScale
+            m = multiplyMatrices(mt, m)
+        }
+
+        return if (m.all { it.isFinite() }) m else identityMatrix()
     }
+
+    private fun safeUnit(value: Float): Float =
+        if (value.isFinite()) value.coerceIn(-1f, 1f) else 0f
 
     private fun identityMatrix(): FloatArray = floatArrayOf(
         1f, 0f, 0f, 0f,

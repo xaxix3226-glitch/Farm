@@ -57,6 +57,10 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
+import androidx.compose.material3.TabRowDefaults
+import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -64,6 +68,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -114,11 +119,13 @@ import com.example.domain.model.HookPositionPreset
 import com.example.domain.model.HookTitle
 import com.example.domain.model.HookTitleDuration
 import com.example.domain.model.Layout
+import com.example.domain.transcription.PauseDetector
 import com.example.ui.MainViewModel
 import com.example.ui.components.AspectRatioPreviewContainer
 import com.example.ui.components.FontPickerBottomSheet
 import com.example.ui.components.FullColorPickerDialog
 import com.example.ui.components.LayoutPreviewFrame
+import com.example.ui.screens.hook.PostTextTabContent
 import com.example.ui.theme.Accent
 import com.example.ui.theme.Amber
 import com.example.ui.theme.DividerColor
@@ -164,8 +171,11 @@ fun HookScreen(viewModel: MainViewModel) {
     val captionTemplate = remember(resolvedTemplateId) {
         BuiltInTemplates.getById(resolvedTemplateId)
     }
-    val previewTimeMs = (currentPositionMs - activeClip.startMs).coerceAtLeast(0L)
-    val clipDurationMs = (activeClip.endMs - activeClip.startMs).coerceAtLeast(100L)
+    val previewTimeMs = PauseDetector.sourceRelToEditedMs(
+        sourceRelMs = (currentPositionMs - activeClip.startMs).coerceAtLeast(0L),
+        cuts = activeClip.pauseCuts
+    )
+    val clipDurationMs = (activeClip.endMs - activeClip.startMs - activeClip.pauseCuts.sumOf { it.durationMs }).coerceAtLeast(100L)
 
     var showFontSheet by remember { mutableStateOf(false) }
     var showTextColorPicker by remember { mutableStateOf(false) }
@@ -421,6 +431,8 @@ fun HookScreen(viewModel: MainViewModel) {
         return
     }
 
+    var selectedHookScreenTab by rememberSaveable { mutableIntStateOf(0) }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -428,14 +440,60 @@ fun HookScreen(viewModel: MainViewModel) {
             .testTag("hook_screen"),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        // 1. LIVE VIDEO PREVIEW (~38% height) with expand button + drag/pinch/twist gestures
-        Box(
+        val hookTabs = listOf("Hook", "Post text")
+        TabRow(
+            selectedTabIndex = selectedHookScreenTab,
+            containerColor = Surface,
+            contentColor = Accent,
+            indicator = { tabPositions ->
+                TabRowDefaults.SecondaryIndicator(
+                    modifier = Modifier.tabIndicatorOffset(tabPositions[selectedHookScreenTab]),
+                    height = 2.5.dp,
+                    color = Accent
+                )
+            },
             modifier = Modifier
-                .weight(0.38f)
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 4.dp),
-            contentAlignment = Alignment.Center
+                .testTag("hook_screen_tab_row")
         ) {
+            hookTabs.forEachIndexed { idx, title ->
+                Tab(
+                    selected = selectedHookScreenTab == idx,
+                    onClick = { selectedHookScreenTab = idx },
+                    text = {
+                        Text(
+                            text = title,
+                            fontSize = 13.sp,
+                            fontWeight = if (selectedHookScreenTab == idx) FontWeight.Bold else FontWeight.Medium,
+                            color = if (selectedHookScreenTab == idx) Accent else TextSecondary,
+                            maxLines = 1
+                        )
+                    },
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag(if (idx == 0) "hook_tab_hook" else "hook_tab_post_text")
+                )
+            }
+        }
+
+        if (selectedHookScreenTab == 1) {
+            PostTextTabContent(
+                activeClip = activeClip,
+                onGenerate = { viewModel.generatePostTextForClip(activeClip.id) },
+                onOpenSettings = { viewModel.openSettings() },
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+            )
+        } else {
+            // 1. LIVE VIDEO PREVIEW (~38% height) with expand button + drag/pinch/twist gestures
+            Box(
+                modifier = Modifier
+                    .weight(0.38f)
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                contentAlignment = Alignment.Center
+            ) {
             HookInteractivePreview(
                 viewModel = viewModel,
                 sourceUri = currentJob.sourceUri,
@@ -893,7 +951,8 @@ fun HookScreen(viewModel: MainViewModel) {
                 onPickCustomTextColor = { showTextColorPicker = true }
             )
 
-            Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(12.dp))
+            }
         }
     }
 

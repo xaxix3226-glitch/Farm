@@ -35,13 +35,15 @@ class CaptionDesignSpecTest {
     @Test
     fun builtInTemplates_containsExact28TemplatesWithUniqueIdsAndVariants() {
         val expectedIds = listOf(
+            "plain_phrase",
+            "phrase_highlight",
+            "phrase_box",
             "creator_clean",
             "bold_outline",
             "boxed_highlight",
             "karaoke",
             "pop_scale",
             "neon_glow",
-            "gradient_fill",
             "minimal_lowercase",
             "impact_caps",
             "stacked_key_word",
@@ -54,25 +56,24 @@ class CaptionDesignSpecTest {
             "yellow_word_highlight",
             "rounded_pop_word",
             "cyan_heavy_caps",
-            "green_box_highlight",
             "neon_yellow_word",
-            "typewriter_yellow_cursor",
             "chrome_glow_reveal",
             "red_glitch_spotlight",
             "blur_in_heavy_word",
             "handwritten_underline",
             "bouncy_black_word",
-            "navy_on_white_halo"
+            "navy_on_white_halo",
+            "build_up_fade"
         )
-        assertEquals(28, BuiltInTemplates.TEMPLATES.size)
+        assertEquals(29, BuiltInTemplates.TEMPLATES.size)
         assertEquals(expectedIds, BuiltInTemplates.TEMPLATES.map { it.id })
-        assertEquals(28, BuiltInTemplates.TEMPLATES.map { it.name }.toSet().size)
+        assertEquals(29, BuiltInTemplates.TEMPLATES.map { it.name }.toSet().size)
 
         for (tpl in BuiltInTemplates.TEMPLATES) {
             assertTrue("${tpl.id} must define non-blank samplePhrase", tpl.samplePhrase.isNotBlank())
             assertTrue(
                 "${tpl.id} must have shadow enabled for legibility",
-                tpl.shadow || tpl.usesPdfTimingSpec
+                tpl.shadow || tpl.usesPdfTimingSpec || tpl.box != null
             )
             assertNotEquals(
                 "${tpl.id} must define distinct A and B variants",

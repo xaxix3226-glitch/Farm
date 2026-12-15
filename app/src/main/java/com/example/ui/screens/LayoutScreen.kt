@@ -133,6 +133,8 @@ fun LayoutScreen(
     val clipTranscriptionState by viewModel.clipTranscriptionState.collectAsState()
     val layoutGestureHudActive by viewModel.layoutGestureHudActive.collectAsState()
     val isHoldToCompare by viewModel.isColorHoldToCompare.collectAsState()
+    val layoutFallbackMessage by viewModel.layoutFallbackMessage.collectAsState()
+    val videoEffectsError by viewModel.clipPlayer.videoEffectsError.collectAsState()
     val currentJob = job ?: return
 
     val settings = currentJob.settings
@@ -268,7 +270,7 @@ fun LayoutScreen(
         }
     }
 
-    LaunchedEffect(canvasLayout, activeColor, aspect) {
+    LaunchedEffect(activeClip?.id, applyToAllClips, aspect) {
         viewModel.applyCurrentLayoutEffect()
     }
 
@@ -565,6 +567,26 @@ fun LayoutScreen(
                                 fontWeight = FontWeight.SemiBold,
                                 color = Accent
                             )
+                        }
+
+                        if (isHoldToCompare) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .padding(bottom = 10.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Ground.copy(alpha = 0.86f))
+                                    .border(1.dp, Accent.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                                    .testTag("layout_comparing_original_badge")
+                            ) {
+                                Text(
+                                    text = "Original (comparing)",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Accent
+                                )
+                            }
                         }
 
                         // Small Reset button to return video to fitted & centered (TopEnd, 48dp touch area)
@@ -1056,7 +1078,7 @@ fun LayoutScreen(
                         }
                     }
 
-                    // 6. Color section (Presets + Brightness, Contrast, Saturation, Warmth + Reset + Apply to all clips)
+                    // 6. Color section (Presets + Brightness, Contrast, Saturation, Temperature, Tint + Reset + Apply to all clips)
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1067,6 +1089,36 @@ fun LayoutScreen(
                             .testTag("layout_color_section"),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        val activeColorError = layoutFallbackMessage ?: videoEffectsError
+                        if (!activeColorError.isNullOrBlank()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(ErrorRed.copy(alpha = 0.14f))
+                                    .border(1.dp, ErrorRed.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
+                                    .padding(horizontal = 10.dp, vertical = 8.dp)
+                                    .testTag("layout_color_error_banner"),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = activeColorError,
+                                    fontSize = 12.sp,
+                                    color = ErrorRed,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(
+                                    onClick = { viewModel.clearLayoutFallbackMessage() },
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("layout_color_error_dismiss")
+                                ) {
+                                    Text("Dismiss", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = ErrorRed)
+                                }
+                            }
+                        }
+
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1121,12 +1173,14 @@ fun LayoutScreen(
                             val cPct = (activeColor.contrast * 100f).roundToInt()
                             val sPct = (activeColor.saturation * 100f).roundToInt()
                             val wPct = (activeColor.warmth * 100f).roundToInt()
+                            val tPct = (activeColor.tint * 100f).roundToInt()
                             ColorPreset.entries.forEach { preset ->
                                 val matchesPreset =
                                     bPct == (preset.adjustments.brightness * 100f).roundToInt() &&
                                         cPct == (preset.adjustments.contrast * 100f).roundToInt() &&
                                         sPct == (preset.adjustments.saturation * 100f).roundToInt() &&
-                                        wPct == (preset.adjustments.warmth * 100f).roundToInt()
+                                        wPct == (preset.adjustments.warmth * 100f).roundToInt() &&
+                                        tPct == (preset.adjustments.tint * 100f).roundToInt()
                                 Box(
                                     modifier = Modifier
                                         .defaultMinSize(minHeight = 48.dp)
@@ -1164,7 +1218,7 @@ fun LayoutScreen(
                             onValueChangeFinished = { viewModel.flushColorAdjustmentsPreview() },
                             valueRange = -100f..100f,
                             valueText = if (bPct > 0) "+$bPct" else "$bPct",
-                            labelWidth = 82.dp,
+                            labelWidth = 90.dp,
                             modifier = Modifier.testTag("layout_color_brightness_slider")
                         )
 
@@ -1180,7 +1234,7 @@ fun LayoutScreen(
                             onValueChangeFinished = { viewModel.flushColorAdjustmentsPreview() },
                             valueRange = -100f..100f,
                             valueText = if (cPct > 0) "+$cPct" else "$cPct",
-                            labelWidth = 82.dp,
+                            labelWidth = 90.dp,
                             modifier = Modifier.testTag("layout_color_contrast_slider")
                         )
 
@@ -1196,13 +1250,13 @@ fun LayoutScreen(
                             onValueChangeFinished = { viewModel.flushColorAdjustmentsPreview() },
                             valueRange = -100f..100f,
                             valueText = if (sPct > 0) "+$sPct" else "$sPct",
-                            labelWidth = 82.dp,
+                            labelWidth = 90.dp,
                             modifier = Modifier.testTag("layout_color_saturation_slider")
                         )
 
                         val wPct = (activeColor.warmth * 100f).roundToInt()
                         DesignSystemSlider(
-                            label = "Warmth",
+                            label = "Temperature",
                             value = (activeColor.warmth * 100f).coerceIn(-100f, 100f),
                             onValueChange = { v ->
                                 viewModel.updateActiveColorAdjustments(throttlePreview = true) {
@@ -1212,8 +1266,30 @@ fun LayoutScreen(
                             onValueChangeFinished = { viewModel.flushColorAdjustmentsPreview() },
                             valueRange = -100f..100f,
                             valueText = if (wPct > 0) "+$wPct" else "$wPct",
-                            labelWidth = 82.dp,
+                            labelWidth = 90.dp,
                             modifier = Modifier.testTag("layout_color_warmth_slider")
+                        )
+
+                        val tPct = (activeColor.tint * 100f).roundToInt()
+                        DesignSystemSlider(
+                            label = "Tint",
+                            value = (activeColor.tint * 100f).coerceIn(-100f, 100f),
+                            onValueChange = { v ->
+                                viewModel.updateActiveColorAdjustments(throttlePreview = true) {
+                                    it.copy(tint = (v / 100f).coerceIn(-1f, 1f))
+                                }
+                            },
+                            onValueChangeFinished = { viewModel.flushColorAdjustmentsPreview() },
+                            valueRange = -100f..100f,
+                            valueText = if (tPct > 0) "+$tPct" else "$tPct",
+                            labelWidth = 90.dp,
+                            modifier = Modifier.testTag("layout_color_tint_slider")
+                        )
+
+                        Text(
+                            text = "Temperature: cooler (blue) ↔ warmer (orange) · Tint: green ↔ magenta",
+                            fontSize = 11.sp,
+                            color = TextSecondary
                         )
 
                         if (showApplyAllSwitch) {

@@ -126,7 +126,12 @@ object GeminiAnalysisMerger {
             errorMessage = if (status == GeminiAnalysisStatus.ERROR) result.hooksErrorMessage else null,
             analyzedTranscriptHash = expectedTranscriptHash,
             hooksErrorMessage = result.hooksErrorMessage,
-            retryAfterEpochMs = null
+            retryAfterEpochMs = null,
+            postTitle = targetClip.geminiAnalysis.postTitle,
+            postDescription = targetClip.geminiAnalysis.postDescription,
+            postHashtags = targetClip.geminiAnalysis.postHashtags,
+            postTextStatus = targetClip.geminiAnalysis.postTextStatus,
+            postTextErrorMessage = targetClip.geminiAnalysis.postTextErrorMessage
         )
 
         return targetClip.copy(

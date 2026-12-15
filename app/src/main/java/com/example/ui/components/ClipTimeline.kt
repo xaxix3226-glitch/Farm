@@ -44,7 +44,10 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -53,10 +56,12 @@ import com.example.data.repository.ThumbnailRepository
 import com.example.ui.theme.Accent
 import com.example.ui.theme.DividerColor
 import com.example.ui.theme.Ground
+import com.example.ui.theme.OnAccent
 import com.example.ui.theme.Raised
 import com.example.ui.theme.Surface
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import com.example.util.TimeUtil
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -124,8 +129,17 @@ fun ClipTimeline(
     }
     var trackWidthPx by remember { mutableFloatStateOf(0f) }
     var isGestureActive by remember { mutableStateOf(false) }
+    var activeTrimEdge by remember { mutableStateOf<Int?>(null) }
     var localPlayheadMs by remember(sourceUri) {
         mutableLongStateOf(playheadMs.coerceIn(safeDomStart, safeDomEnd))
+    }
+    val textMeasurer = rememberTextMeasurer()
+    val sortedSegments = remember(segments) { segments.sortedBy { it.startMs } }
+    val selectedSegment = remember(sortedSegments, selectedSegmentId) {
+        sortedSegments.find { it.id == selectedSegmentId }
+    }
+    val totalKeptMs = remember(sortedSegments, safeDuration) {
+        ClipTimelineMath.totalKeptDurationMs(sortedSegments, safeDuration)
     }
 
     LaunchedEffect(viewport.zoomScale) {
@@ -202,8 +216,114 @@ fun ClipTimeline(
             .border(1.dp, DividerColor, RoundedCornerShape(16.dp))
             .padding(horizontal = 10.dp, vertical = 8.dp)
             .testTag("clip_timeline"),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
+        verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
+        // Timeline ruler in display time (first kept frame = 0:00)
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(22.dp)
+                .semantics {
+                    contentDescription = "Timeline ruler from 0:00 to ${TimeUtil.formatMs(totalKeptMs)}"
+                }
+                .testTag("clip_timeline_ruler")
+        ) {
+            val w = size.width
+            val h = size.height
+            val spanMs = viewport.visibleSpanMs
+            val centerPlayhead = localPlayheadMs
+            val trackStartX = ClipTimelineMath.centeredMsToScreenX(safeDomStart, centerPlayhead, spanMs, w)
+            val trackEndX = ClipTimelineMath.centeredMsToScreenX(safeDomEnd, centerPlayhead, spanMs, w)
+            val visibleLeftX = trackStartX.coerceIn(0f, w)
+            val visibleRightX = trackEndX.coerceIn(visibleLeftX, w)
+
+            if (visibleRightX > visibleLeftX) {
+                val baseY = h - 1.dp.toPx()
+                drawLine(
+                    color = DividerColor,
+                    start = Offset(visibleLeftX, baseY),
+                    end = Offset(visibleRightX, baseY),
+                    strokeWidth = 1.dp.toPx()
+                )
+
+                val visLeftSrc = ClipTimelineMath.centeredScreenXToMs(
+                    xPx = visibleLeftX,
+                    playheadMs = centerPlayhead,
+                    visibleSpanMs = spanMs,
+                    trackWidthPx = w,
+                    totalDurationMs = safeDuration,
+                    domainStartMs = safeDomStart,
+                    domainEndMs = safeDomEnd
+                )
+                val visRightSrc = ClipTimelineMath.centeredScreenXToMs(
+                    xPx = visibleRightX,
+                    playheadMs = centerPlayhead,
+                    visibleSpanMs = spanMs,
+                    trackWidthPx = w,
+                    totalDurationMs = safeDuration,
+                    domainStartMs = safeDomStart,
+                    domainEndMs = safeDomEnd
+                )
+                val (majorStep, ticks) = ClipTimelineMath.computeDisplayRulerTicks(
+                    segments = sortedSegments,
+                    visibleStartSourceMs = visLeftSrc,
+                    visibleEndSourceMs = visRightSrc,
+                    visibleSpanMs = spanMs,
+                    fallbackTotalDurationMs = safeDuration
+                )
+
+                val rulerTextStyle = TextStyle(
+                    color = TextSecondary,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                val minorTickH = 4.dp.toPx()
+                val majorTickH = 7.dp.toPx()
+                val minLabelGapPx = 8.dp.toPx()
+                var lastLabelRightX = Float.NEGATIVE_INFINITY
+
+                for (tick in ticks) {
+                    val x = ClipTimelineMath.centeredMsToScreenX(tick.sourceMs, centerPlayhead, spanMs, w)
+                    if (x < visibleLeftX - 1f || x > visibleRightX + 1f) continue
+                    val tickH = if (tick.isMajor) majorTickH else minorTickH
+                    drawLine(
+                        color = if (tick.isMajor) TextSecondary.copy(alpha = 0.85f) else TextSecondary.copy(alpha = 0.4f),
+                        start = Offset(x, baseY - tickH),
+                        end = Offset(x, baseY),
+                        strokeWidth = 1.dp.toPx()
+                    )
+                    if (tick.isMajor) {
+                        val label = if (majorStep < 1_000L) {
+                            TimeUtil.formatMsWithTenths(tick.displayMs)
+                        } else {
+                            TimeUtil.formatMs(tick.displayMs)
+                        }
+                        val measured = textMeasurer.measure(label, style = rulerTextStyle)
+                        val labelW = measured.size.width.toFloat()
+                        val rawX = x - labelW / 2f
+                        val labelX = rawX.coerceIn(0f, (w - labelW).coerceAtLeast(0f))
+                        if (labelX >= lastLabelRightX + minLabelGapPx) {
+                            drawText(
+                                textLayoutResult = measured,
+                                topLeft = Offset(
+                                    labelX,
+                                    (baseY - majorTickH - measured.size.height - 1.dp.toPx()).coerceAtLeast(0f)
+                                )
+                            )
+                            lastLabelRightX = labelX + labelW
+                        }
+                    }
+                }
+            }
+
+            drawLine(
+                color = TextPrimary,
+                start = Offset(w * 0.5f, 0f),
+                end = Offset(w * 0.5f, h),
+                strokeWidth = 2.dp.toPx()
+            )
+        }
+
         Canvas(
             modifier = Modifier
                 .fillMaxWidth()
@@ -260,57 +380,61 @@ fun ClipTimeline(
                                 ) {
                                     latestOnScrubEnd(localPlayheadMs)
                                 }
-                                mode = TimelineGestureMode.PINCH
-                                isGestureActive = true
-                                val zoomFactor = event.calculateZoom()
-                                if (abs(zoomFactor - 1f) > 0.002f) {
-                                    viewport = ClipTimelineMath.applyPinchZoom(
-                                        viewport = viewport,
-                                        zoomFactor = zoomFactor,
-                                        playheadMs = localPlayheadMs,
-                                        totalDurationMs = safeDuration,
-                                        sourceFps = sourceFps,
-                                        domainStartMs = safeDomStart,
-                                        domainEndMs = safeDomEnd
-                                    )
-                                    pressed.forEach { it.consume() }
-                                }
-                                continue
-                            }
-
-                            if (mode == TimelineGestureMode.PINCH) {
-                                pressed.forEach { it.consume() }
-                                continue
-                            }
-
-                            val change = pressed.first()
-                            if (mode == TimelineGestureMode.PENDING) {
-                                val movedDist = hypot(
-                                    change.position.x - down.position.x,
-                                    change.position.y - down.position.y
-                                )
-                                if (movedDist <= touchSlop) {
-                                    lastTimeMs = change.uptimeMillis
+                                    mode = TimelineGestureMode.PINCH
+                                    isGestureActive = true
+                                    activeTrimEdge = null
+                                    val zoomFactor = event.calculateZoom()
+                                    if (abs(zoomFactor - 1f) > 0.002f) {
+                                        viewport = ClipTimelineMath.applyPinchZoom(
+                                            viewport = viewport,
+                                            zoomFactor = zoomFactor,
+                                            playheadMs = localPlayheadMs,
+                                            totalDurationMs = safeDuration,
+                                            sourceFps = sourceFps,
+                                            domainStartMs = safeDomStart,
+                                            domainEndMs = safeDomEnd
+                                        )
+                                        pressed.forEach { it.consume() }
+                                    }
                                     continue
                                 }
-                                isGestureActive = true
-                                mode = when (hitEdge) {
-                                    -1 -> {
-                                        latestOnTrimStart()
-                                        TimelineGestureMode.TRIM_START
-                                    }
-                                    1 -> {
-                                        latestOnTrimStart()
-                                        TimelineGestureMode.TRIM_END
-                                    }
-                                    else -> {
-                                        latestOnScrubStart()
-                                        TimelineGestureMode.SCRUB
-                                    }
+
+                                if (mode == TimelineGestureMode.PINCH) {
+                                    pressed.forEach { it.consume() }
+                                    continue
                                 }
-                                lastX = down.position.x
-                                lastTimeMs = down.uptimeMillis
-                            }
+
+                                val change = pressed.first()
+                                if (mode == TimelineGestureMode.PENDING) {
+                                    val movedDist = hypot(
+                                        change.position.x - down.position.x,
+                                        change.position.y - down.position.y
+                                    )
+                                    if (movedDist <= touchSlop) {
+                                        lastTimeMs = change.uptimeMillis
+                                        continue
+                                    }
+                                    isGestureActive = true
+                                    mode = when (hitEdge) {
+                                        -1 -> {
+                                            activeTrimEdge = -1
+                                            latestOnTrimStart()
+                                            TimelineGestureMode.TRIM_START
+                                        }
+                                        1 -> {
+                                            activeTrimEdge = 1
+                                            latestOnTrimStart()
+                                            TimelineGestureMode.TRIM_END
+                                        }
+                                        else -> {
+                                            activeTrimEdge = null
+                                            latestOnScrubStart()
+                                            TimelineGestureMode.SCRUB
+                                        }
+                                    }
+                                    lastX = down.position.x
+                                    lastTimeMs = down.uptimeMillis
+                                }
 
                             val stepDx = change.position.x - lastX
                             val dtMs = (change.uptimeMillis - lastTimeMs).coerceAtLeast(1L)
@@ -400,9 +524,11 @@ fun ClipTimeline(
                             TimelineGestureMode.TRIM_END,
                             TimelineGestureMode.SCRUB -> {
                                 latestOnScrubEnd(localPlayheadMs)
+                                activeTrimEdge = null
                                 isGestureActive = false
                             }
                             TimelineGestureMode.PINCH -> {
+                                activeTrimEdge = null
                                 isGestureActive = false
                             }
                         }
@@ -648,6 +774,139 @@ fun ClipTimeline(
                 end = Offset(playheadX, totalH),
                 strokeWidth = 2.dp.toPx()
             )
+        }
+
+        // Drag-handle time readouts in display time (aligned beneath the selected segment's handles)
+        val startHandleLabel = selectedSegment?.let { seg ->
+            val dispMs = ClipTimelineMath.sourceToDisplayMs(seg.startMs, sortedSegments)
+            if (activeTrimEdge == -1 || viewport.zoomScale >= 4f) {
+                TimeUtil.formatMsWithTenths(dispMs)
+            } else {
+                TimeUtil.formatMs(dispMs)
+            }
+        }
+        val endHandleLabel = selectedSegment?.let { seg ->
+            val dispMs = ClipTimelineMath.sourceToDisplayMs(seg.endMs, sortedSegments)
+            if (activeTrimEdge == 1 || viewport.zoomScale >= 4f) {
+                TimeUtil.formatMsWithTenths(dispMs)
+            } else {
+                TimeUtil.formatMs(dispMs)
+            }
+        }
+        if (selectedSegment != null && startHandleLabel != null && endHandleLabel != null) {
+            Canvas(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(20.dp)
+                    .semantics {
+                        contentDescription = "Clip handles $startHandleLabel to $endHandleLabel"
+                    }
+                    .testTag("clip_timeline_handle_readouts")
+            ) {
+                val w = size.width
+                val h = size.height
+                val spanMs = viewport.visibleSpanMs
+                val sx = ClipTimelineMath.centeredMsToScreenX(selectedSegment.startMs, localPlayheadMs, spanMs, w)
+                val ex = ClipTimelineMath.centeredMsToScreenX(selectedSegment.endMs, localPlayheadMs, spanMs, w)
+
+                val padX = 6.dp.toPx()
+                val padY = 1.5.dp.toPx()
+                val tickH = 3.dp.toPx()
+                val minGapPx = 4.dp.toPx()
+                val startActive = activeTrimEdge == -1
+                val endActive = activeTrimEdge == 1
+
+                val startMeasured = textMeasurer.measure(
+                    startHandleLabel,
+                    style = TextStyle(
+                        color = if (startActive) OnAccent else TextPrimary,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                )
+                val endMeasured = textMeasurer.measure(
+                    endHandleLabel,
+                    style = TextStyle(
+                        color = if (endActive) OnAccent else TextPrimary,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                )
+
+                val startPillW = startMeasured.size.width + padX * 2f
+                val endPillW = endMeasured.size.width + padX * 2f
+                val pillTop = tickH
+                val pillH = (h - pillTop).coerceAtLeast(10f)
+                val startVisible = sx in -20f..(w + 20f)
+                val endVisible = ex in -20f..(w + 20f)
+
+                val startX = (sx - startPillW * 0.5f).coerceIn(0f, (w - startPillW).coerceAtLeast(0f))
+                val endX = (ex - endPillW * 0.5f).coerceIn(0f, (w - endPillW).coerceAtLeast(0f))
+
+                val overlap = startVisible && endVisible && (startX + startPillW + minGapPx > endX)
+                val drawStart = startVisible && (!overlap || activeTrimEdge != 1)
+                val drawEnd = endVisible && (!overlap || activeTrimEdge == 1)
+
+                if (drawStart) {
+                    val anchorX = sx.coerceIn(0f, w)
+                    drawLine(
+                        color = Accent,
+                        start = Offset(anchorX, 0f),
+                        end = Offset(anchorX, pillTop),
+                        strokeWidth = 1.5.dp.toPx()
+                    )
+                    drawRoundRect(
+                        color = if (startActive) Accent else Raised,
+                        topLeft = Offset(startX, pillTop),
+                        size = Size(startPillW, pillH),
+                        cornerRadius = CornerRadius(5.dp.toPx(), 5.dp.toPx())
+                    )
+                    drawRoundRect(
+                        color = if (startActive) Accent else Accent.copy(alpha = 0.6f),
+                        topLeft = Offset(startX, pillTop),
+                        size = Size(startPillW, pillH),
+                        cornerRadius = CornerRadius(5.dp.toPx(), 5.dp.toPx()),
+                        style = Stroke(width = 1.dp.toPx())
+                    )
+                    drawText(
+                        textLayoutResult = startMeasured,
+                        topLeft = Offset(
+                            startX + padX,
+                            (pillTop + (pillH - startMeasured.size.height) * 0.5f).coerceAtLeast(pillTop + padY * 0.25f)
+                        )
+                    )
+                }
+
+                if (drawEnd) {
+                    val anchorX = ex.coerceIn(0f, w)
+                    drawLine(
+                        color = Accent,
+                        start = Offset(anchorX, 0f),
+                        end = Offset(anchorX, pillTop),
+                        strokeWidth = 1.5.dp.toPx()
+                    )
+                    drawRoundRect(
+                        color = if (endActive) Accent else Raised,
+                        topLeft = Offset(endX, pillTop),
+                        size = Size(endPillW, pillH),
+                        cornerRadius = CornerRadius(5.dp.toPx(), 5.dp.toPx())
+                    )
+                    drawRoundRect(
+                        color = if (endActive) Accent else Accent.copy(alpha = 0.6f),
+                        topLeft = Offset(endX, pillTop),
+                        size = Size(endPillW, pillH),
+                        cornerRadius = CornerRadius(5.dp.toPx(), 5.dp.toPx()),
+                        style = Stroke(width = 1.dp.toPx())
+                    )
+                    drawText(
+                        textLayoutResult = endMeasured,
+                        topLeft = Offset(
+                            endX + padX,
+                            (pillTop + (pillH - endMeasured.size.height) * 0.5f).coerceAtLeast(pillTop + padY * 0.25f)
+                        )
+                    )
+                }
+            }
         }
 
         // Minimal helper row beneath timeline

@@ -455,13 +455,13 @@ class ReliabilityAndSettingsQuickTest {
             .getJSONObject(0)
             .getString("text")
 
-        assertTrue(promptText.contains("Use only facts, names and outcomes stated in the transcript"))
-        assertTrue(promptText.contains("different in style"))
-        assertTrue(promptText.contains("curiosity question"))
-        assertTrue(promptText.contains("bold statement"))
-        assertTrue(promptText.contains("stakes or number hook"))
-        assertTrue(promptText.contains("No emojis"))
-        assertTrue(promptText.contains("you won't believe"))
+        assertTrue(promptText.contains(GeminiClipAnalyzer.HOOK_INSTRUCTION))
+        assertTrue(promptText.contains("bold claim"))
+        assertTrue(promptText.contains("contrarian take"))
+        assertTrue(promptText.contains("curiosity gap"))
+        assertTrue(promptText.contains("high stakes or consequence"))
+        assertTrue(promptText.contains("direct question"))
+        assertTrue(promptText.contains("list of 5 objects with the fields style and text"))
 
         val filtered = GeminiClipAnalyzer.parseAndValidateAnalysisJson(
             rawText = """

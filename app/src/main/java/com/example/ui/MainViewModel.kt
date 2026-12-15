@@ -50,6 +50,8 @@ import com.example.domain.caption.GeminiClipAnalysisResult
 import com.example.domain.caption.GeminiClipAnalyzer
 import com.example.domain.caption.GeminiModelTestResult
 import com.example.domain.caption.HookTitleSuggester
+import com.example.domain.caption.PostTextOutcome
+import com.example.domain.caption.PostTextResult
 import com.example.domain.caption.TranscriptSuggestionRemapper
 import com.example.domain.job.JobDependencyMap
 import com.example.domain.model.AspectRatio
@@ -57,6 +59,8 @@ import com.example.domain.model.AudioSettings
 import com.example.domain.model.Background
 import com.example.domain.model.BackgroundMode
 import com.example.domain.model.BoxOverride
+import com.example.domain.model.CaptionBehaviorSettings
+import com.example.domain.model.CaptionGroupMode
 import com.example.domain.model.CaptionSettings
 import com.example.domain.model.CaptionStyleOverrides
 import com.example.domain.model.CaptionTemplate
@@ -67,6 +71,7 @@ import com.example.domain.model.GeminiAnalysisStatus
 import com.example.domain.model.GeminiClipAnalysis
 import com.example.domain.model.HighlightTransitionMode
 import com.example.domain.model.HookTitle
+import com.example.domain.model.PauseCutEdit
 import com.example.domain.model.ShadowOverride
 import com.example.domain.model.DisplayMode
 import com.example.domain.model.Job
@@ -82,10 +87,14 @@ import com.example.domain.model.Word
 import com.example.domain.model.WordStyle
 import com.example.domain.model.TranscriptionMode
 import com.example.domain.model.wizardSteps
+import com.example.domain.transcription.AudioRmsAnalysis
 import com.example.domain.transcription.ClipAudioRange
 import com.example.domain.transcription.CloudTranscriptionProvider
 import com.example.domain.transcription.CustomWordCorrector
+import com.example.domain.transcription.DetectedPause
 import com.example.domain.transcription.MicAudioRecorder
+import com.example.domain.transcription.PauseDetector
+import com.example.domain.transcription.PauseSensitivity
 import com.example.domain.transcription.ProfanityFilter
 import com.example.domain.transcription.SentenceSnapper
 import com.example.domain.transcription.TranscriptionDiagnostics
@@ -284,6 +293,38 @@ class MainViewModel internal constructor(
         val geminiAnalysis: GeminiClipAnalysis = GeminiClipAnalysis()
     )
 
+    data class PauseReviewItem(
+        val pause: DetectedPause,
+        val isRestored: Boolean = false
+    )
+
+    sealed interface TightenPausesUiState {
+        data object Hidden : TightenPausesUiState
+        data class Analyzing(
+            val clipId: String,
+            val progress: Float
+        ) : TightenPausesUiState
+        data class Ready(
+            val clipId: String,
+            val sensitivity: PauseSensitivity,
+            val waveformBars: List<Float>,
+            val clipDurationMs: Long,
+            val items: List<PauseReviewItem>,
+            val previewingPauseId: String? = null
+        ) : TightenPausesUiState
+        data class Error(
+            val clipId: String,
+            val message: String
+        ) : TightenPausesUiState
+    }
+
+    private data class PauseCutUndoSnapshot(
+        val words: List<Word>,
+        val pauseCuts: List<PauseCutEdit>,
+        val hasManualEdits: Boolean,
+        val geminiAnalysis: GeminiClipAnalysis
+    )
+
     private val _pendingTranscriptionRequest = MutableStateFlow<PendingTranscriptionRequest?>(null)
     val pendingTranscriptionRequest: StateFlow<PendingTranscriptionRequest?> = _pendingTranscriptionRequest.asStateFlow()
 
@@ -308,12 +349,20 @@ class MainViewModel internal constructor(
     private val _applyAllConfirmCount = MutableStateFlow<Int?>(null)
     val applyAllConfirmCount: StateFlow<Int?> = _applyAllConfirmCount.asStateFlow()
 
+    private val _tightenPausesState = MutableStateFlow<TightenPausesUiState>(TightenPausesUiState.Hidden)
+    val tightenPausesState: StateFlow<TightenPausesUiState> = _tightenPausesState.asStateFlow()
+
     private val transcriptUndoByClip = HashMap<String, ArrayDeque<TranscriptEditSnapshot>>()
     private val transcriptRedoByClip = HashMap<String, ArrayDeque<TranscriptEditSnapshot>>()
+    private val pauseCutUndoByClip = HashMap<String, ArrayDeque<PauseCutUndoSnapshot>>()
     private val _canUndoTranscript = MutableStateFlow(false)
     val canUndoTranscript: StateFlow<Boolean> = _canUndoTranscript.asStateFlow()
     private val _canRedoTranscript = MutableStateFlow(false)
     val canRedoTranscript: StateFlow<Boolean> = _canRedoTranscript.asStateFlow()
+    private val _canUndoPauseCuts = MutableStateFlow(false)
+    val canUndoPauseCuts: StateFlow<Boolean> = _canUndoPauseCuts.asStateFlow()
+    private val _lastAppliedPauseCutCount = MutableStateFlow(0)
+    val lastAppliedPauseCutCount: StateFlow<Int> = _lastAppliedPauseCutCount.asStateFlow()
 
     private val transcriptionJobsByProject = HashMap<String, CoroutineJob>()
     private val transcriptionGenerationByProject = HashMap<String, Long>()
@@ -590,6 +639,13 @@ class MainViewModel internal constructor(
     private val geminiAnalysisJobsByClip = HashMap<String, CoroutineJob>()
     private val geminiAnalysisGenerationByClip = HashMap<String, Long>()
     private val geminiQuotaWaitJobsByClip = HashMap<String, CoroutineJob>()
+    private val postTextJobsByClip = HashMap<String, CoroutineJob>()
+    private val postTextGenerationByClip = HashMap<String, Long>()
+    private val postTextQuotaWaitJobsByClip = HashMap<String, CoroutineJob>()
+    private var pauseAnalysisJob: CoroutineJob? = null
+    private val cachedPauseAudioAnalysisByClip = HashMap<String, Pair<String, AudioRmsAnalysis>>()
+    private val restoredPauseStartsByClip = HashMap<String, MutableSet<Long>>()
+    private val offeredTightenPausesKeys = HashSet<String>()
 
     private val _isFontCheckOpen = MutableStateFlow(false)
     val isFontCheckOpen: StateFlow<Boolean> = _isFontCheckOpen.asStateFlow()
@@ -653,6 +709,19 @@ class MainViewModel internal constructor(
         viewModelScope.launch {
             jobRepository.recentProjects.collect {
                 _unfinishedJob.value = jobRepository.mostRecentUnfinishedJob()
+            }
+        }
+
+        viewModelScope.launch {
+            clipPlayer.isPlaying.collect { playing ->
+                if (!playing) {
+                    val readyState = _tightenPausesState.value as? TightenPausesUiState.Ready
+                    if (readyState != null && readyState.previewingPauseId != null) {
+                        clipPlayer.restorePreviousBoundsIfTemporary()
+                        syncPlayerPauseSkipsForActiveClip()
+                        _tightenPausesState.value = readyState.copy(previewingPauseId = null)
+                    }
+                }
             }
         }
 
@@ -818,6 +887,7 @@ class MainViewModel internal constructor(
     fun startNewVideoFromHome() {
         detachForegroundTranscriptionForProjectSwitch()
         clearAllTranscriptUndoRedo()
+        clearAllPauseState()
         clipRangeDirtyInClipStep = false
         _isEditingBatchClip.value = false
         _isColorHoldToCompare.value = false
@@ -851,6 +921,7 @@ class MainViewModel internal constructor(
         val resumed = jobRepository.resumeProject(projectId) ?: return
         detachForegroundTranscriptionForProjectSwitch()
         clearAllTranscriptUndoRedo()
+        clearAllPauseState()
         clipRangeDirtyInClipStep = false
         _isEditingBatchClip.value = false
         _isColorHoldToCompare.value = false
@@ -1334,7 +1405,9 @@ class MainViewModel internal constructor(
     fun clearGeminiApiKey() {
         val wasTestRunning = geminiKeyTestJob?.isActive == true
         val runningClipIds = (geminiAnalysisJobsByClip.filterValues { it.isActive }.keys +
-            geminiQuotaWaitJobsByClip.filterValues { it.isActive }.keys).distinct()
+            geminiQuotaWaitJobsByClip.filterValues { it.isActive }.keys +
+            postTextJobsByClip.filterValues { it.isActive }.keys +
+            postTextQuotaWaitJobsByClip.filterValues { it.isActive }.keys).distinct()
         val anyRunning = wasTestRunning || runningClipIds.isNotEmpty()
 
         geminiTestGenerationId++
@@ -1346,6 +1419,9 @@ class MainViewModel internal constructor(
             geminiAnalysisGenerationByClip[clipId] = (geminiAnalysisGenerationByClip[clipId] ?: 0L) + 1L
             geminiAnalysisJobsByClip.remove(clipId)?.cancel()
             geminiQuotaWaitJobsByClip.remove(clipId)?.cancel()
+            postTextGenerationByClip[clipId] = (postTextGenerationByClip[clipId] ?: 0L) + 1L
+            postTextJobsByClip.remove(clipId)?.cancel()
+            postTextQuotaWaitJobsByClip.remove(clipId)?.cancel()
             if (!activeJobId.isNullOrBlank()) {
                 GeminiAnalysisWorker.cancelWork(getApplication(), activeJobId, clipId)
             }
@@ -1840,7 +1916,8 @@ class MainViewModel internal constructor(
             sourceFrameRate = video.frameRate,
             sourceBitrateBps = video.bitrateBps,
             sourceRotationDeg = video.rotationDeg,
-            defaultTranscriptionMode = _defaultTranscriptionMode.value
+            defaultTranscriptionMode = _defaultTranscriptionMode.value,
+            defaultWhisperModelId = whisperModelManager.selectedModelId.value
         )
         clipPlayer.setSource(video.uri)
         initClipTimelineFromJob(job, resetHistory = true)
@@ -1894,12 +1971,18 @@ class MainViewModel internal constructor(
             releaseClipTimelineResources()
         }
 
+        if (prevStep == WizardStep.CAPTIONS && step != WizardStep.CAPTIONS && _tightenPausesState.value !is TightenPausesUiState.Hidden) {
+            skipTightenPauses()
+        }
+
         // Configure playback bounds based on step — all steps after Cut work strictly on the selected clip range
         when (step) {
             WizardStep.IMPORT -> {
+                clipPlayer.setPauseCutSkips(emptyList())
                 clipPlayer.pause()
             }
             WizardStep.CUT -> {
+                clipPlayer.setPauseCutSkips(emptyList())
                 val job = currentJob.value
                 if (job != null) {
                     initClipTimelineFromJob(job, resetHistory = false)
@@ -1918,6 +2001,9 @@ class MainViewModel internal constructor(
                 val activeClip = job?.clips?.find { it.id == job.activeClipId } ?: job?.clips?.firstOrNull()
                 if (activeClip != null) {
                     clipPlayer.setClipBounds(activeClip.startMs, activeClip.endMs, loop = true)
+                    clipPlayer.setPauseCutSkips(
+                        activeClip.pauseCuts.map { cut -> (activeClip.startMs + cut.startMs)..(activeClip.startMs + cut.endMs) }
+                    )
                     clipPlayer.seekTo(activeClip.startMs)
                     if (step == WizardStep.HOOK &&
                         activeClip.words.any { !it.outsideClip } &&
@@ -1963,14 +2049,25 @@ class MainViewModel internal constructor(
     fun setActiveClip(clipId: String) {
         val job = currentJob.value ?: return
         val clip = job.clips.find { it.id == clipId } ?: return
+        if (_tightenPausesState.value !is TightenPausesUiState.Hidden) {
+            skipTightenPauses()
+        }
         jobRepository.updateJob(job.copy(activeClipId = clipId))
         refreshTranscriptUndoRedoFlags(clipId)
+        refreshPauseUndoFlags(clip)
         val loopClip = _currentStep.value != WizardStep.IMPORT && _currentStep.value != WizardStep.CUT
         clipPlayer.setClipBounds(
             clip.startMs,
             clip.endMs,
             loop = loopClip
         )
+        if (loopClip) {
+            clipPlayer.setPauseCutSkips(
+                clip.pauseCuts.map { cut -> (clip.startMs + cut.startMs)..(clip.startMs + cut.endMs) }
+            )
+        } else {
+            clipPlayer.setPauseCutSkips(emptyList())
+        }
         clipPlayer.seekTo(clip.startMs)
         val effAudio = clip.audioOverride ?: job.settings.audioSettings
         clipPlayer.setAudioPreview(effAudio.volumePct, effAudio.muted)
@@ -2315,109 +2412,110 @@ class MainViewModel internal constructor(
     }
 
     fun setCaptionTemplate(templateId: String) {
-        val job = currentJob.value ?: return
-        val newTemplate = BuiltInTemplates.getById(templateId)
-        val canonicalId = newTemplate.id
-        val variantPair = job.settings.captionSettings.templateVariants[canonicalId]
-        val activeVariant = variantPair?.activeVariant ?: "A"
-        val activeClip = job.clips.find { it.id == job.activeClipId } ?: job.clips.firstOrNull()
-        val applyAll = job.studioApplyToAllClips || activeClip == null
-        var anyMotionRemoved = false
+        try {
+            val job = currentJob.value ?: return
+            val newTemplate = BuiltInTemplates.getById(templateId)
+            val canonicalId = newTemplate.id
+            val variantPair = job.settings.captionSettings.templateVariants[canonicalId]
+            val activeVariant = variantPair?.activeVariant ?: "A"
+            val activeClip = job.clips.find { it.id == job.activeClipId } ?: job.clips.firstOrNull()
+            val applyAll = job.studioApplyToAllClips || activeClip == null
 
-        fun preserveOverridesForNewTemplate(
-            o: CaptionStyleOverrides,
-            clipTemplateId: String?
-        ): CaptionStyleOverrides {
-            // Rule 20: If a Style (Aa tile) was active, tapping a Template resets the 5 Style-owned props.
-            val afterStyleReset = if (!o.stylePresetId.isNullOrBlank()) {
-                o.copy(
-                    stylePresetId = null,
-                    textColor = null,
-                    textGradientTop = null,
-                    textGradientBottom = null,
-                    outlineColor = null,
-                    outlineWidth = null,
-                    outlineOpacity = null,
-                    outlineOnly = null,
-                    shadow = null,
-                    glowEnabled = null,
-                    glowColor = null,
-                    glowStrength = null,
-                    glowLinkedToText = null,
-                    box = null,
-                    bubbleId = null
-                )
-            } else o
+            fun preserveOverridesForNewTemplate(
+                o: CaptionStyleOverrides,
+                clipTemplateId: String?
+            ): CaptionStyleOverrides {
+                // Rule 20: If a Style (Aa tile) was active, tapping a Template resets the 5 Style-owned look props.
+                val afterStyleReset = if (!o.stylePresetId.isNullOrBlank()) {
+                    o.copy(
+                        stylePresetId = null,
+                        textColor = null,
+                        textGradientTop = null,
+                        textGradientBottom = null,
+                        outlineColor = null,
+                        outlineWidth = null,
+                        outlineOpacity = null,
+                        outlineOnly = null,
+                        shadow = null,
+                        glowEnabled = null,
+                        glowColor = null,
+                        glowStrength = null,
+                        glowLinkedToText = null,
+                        box = null,
+                        bubbleId = null
+                    )
+                } else o
 
-            val motionAllowed = CaptionCustomizationPresets.isMotionEffectAllowed(newTemplate, afterStyleReset.motionEffectId)
-            if (!motionAllowed && afterStyleReset.motionEffectId != null) {
-                anyMotionRemoved = true
-            }
-
-            // Rule 19 + Check #62: Preserve Secondary/highlight properties across 1-colour templates so a round-trip restores them.
-            // Curve -> 0 (null) if disallowed; motion effect cleared if disallowed; template animation overrides reset.
-            return afterStyleReset.copy(
-                templateId = clipTemplateId,
-                curveAmount = if (CaptionCustomizationPresets.isCurveAllowed(newTemplate)) afterStyleReset.curveAmount else null,
-                motionEffectId = if (motionAllowed) afterStyleReset.motionEffectId else null,
-                entryAnimation = null,
-                exitAnimation = null,
-                wordReveal = null,
-                wordEntry = null,
-                animationSpeed = null
-            )
-        }
-
-        val updatedJob = if (applyAll) {
-            val updatedSettingsOverrides = preserveOverridesForNewTemplate(job.settings.captionStyleOverrides, null)
-            val updatedJobOverrides = job.captionStyleOverrides?.let { preserveOverridesForNewTemplate(it, null) }
-            val updatedSettings = job.settings.copy(
-                captionSettings = job.settings.captionSettings.copy(
-                    templateId = canonicalId,
-                    activeVariantId = activeVariant
-                ),
-                captionStyleOverrides = updatedSettingsOverrides
-            )
-            val updatedClips = job.clips.map { clip ->
-                clip.copy(
-                    captionStyleOverrides = clip.captionStyleOverrides?.let { preserveOverridesForNewTemplate(it, null) },
-                    renderedSettingsHash = null
+                // Preserve all behavior fields (grouping, timing, position, line breaks, motion & animations) across template switches.
+                return afterStyleReset.copy(
+                    templateId = clipTemplateId,
+                    curveAmount = if (CaptionCustomizationPresets.isCurveAllowed(newTemplate)) afterStyleReset.curveAmount else null
                 )
             }
-            job.copy(
-                settings = updatedSettings,
-                captionStyleOverrides = updatedJobOverrides,
-                clips = updatedClips
-            )
-        } else {
-            val targetClip = activeClip!!
-            val updatedClips = job.clips.map { clip ->
-                if (clip.id == targetClip.id) {
-                    val base = clip.captionStyleOverrides ?: job.captionStyleOverrides ?: job.settings.captionStyleOverrides
+
+            val updatedJob = if (applyAll) {
+                val updatedSettingsOverrides = preserveOverridesForNewTemplate(job.settings.captionStyleOverrides, null)
+                val updatedJobOverrides = job.captionStyleOverrides?.let { preserveOverridesForNewTemplate(it, null) }
+                val updatedSettings = job.settings.copy(
+                    captionSettings = job.settings.captionSettings.copy(
+                        templateId = canonicalId,
+                        activeVariantId = activeVariant
+                    ),
+                    captionStyleOverrides = updatedSettingsOverrides
+                )
+                val updatedClips = job.clips.map { clip ->
                     clip.copy(
-                        captionStyleOverrides = preserveOverridesForNewTemplate(base, canonicalId),
+                        captionStyleOverrides = clip.captionStyleOverrides?.let { preserveOverridesForNewTemplate(it, null) },
                         renderedSettingsHash = null
                     )
-                } else {
-                    clip
                 }
+                job.copy(
+                    settings = updatedSettings,
+                    captionStyleOverrides = updatedJobOverrides,
+                    clips = updatedClips
+                )
+            } else {
+                val targetClip = activeClip!!
+                val updatedClips = job.clips.map { clip ->
+                    if (clip.id == targetClip.id) {
+                        val base = clip.captionStyleOverrides ?: job.captionStyleOverrides ?: job.settings.captionStyleOverrides
+                        clip.copy(
+                            captionStyleOverrides = preserveOverridesForNewTemplate(base, canonicalId),
+                            renderedSettingsHash = null
+                        )
+                    } else {
+                        clip
+                    }
+                }
+                job.copy(clips = updatedClips)
             }
-            job.copy(clips = updatedClips)
+
+            jobRepository.updateJob(updatedJob)
+
+            val resolvedActiveClip = updatedJob.clips.find { it.id == updatedJob.activeClipId } ?: updatedJob.clips.firstOrNull()
+            val effectiveAfter = resolvedActiveClip?.captionStyleOverrides ?: updatedJob.captionStyleOverrides ?: updatedJob.settings.captionStyleOverrides
+            val hasCustom = effectiveAfter.copy(templateId = null) != CaptionStyleOverrides() ||
+                (applyAll && (
+                    updatedJob.settings.captionSettings.fontIdOverride != null ||
+                        kotlin.math.abs(updatedJob.settings.captionSettings.sizeScale - 1.0f) > 0.01f
+                    ))
+            _captionCustomNotice.value = if (hasCustom) "Customisations kept · Reset" else null
+        } catch (t: Throwable) {
+            _captionCustomNotice.value = "Failed to switch template: ${t.localizedMessage ?: t.javaClass.simpleName}"
         }
+    }
 
-        jobRepository.updateJob(updatedJob)
-
-        val resolvedActiveClip = updatedJob.clips.find { it.id == updatedJob.activeClipId } ?: updatedJob.clips.firstOrNull()
-        val effectiveAfter = resolvedActiveClip?.captionStyleOverrides ?: updatedJob.captionStyleOverrides ?: updatedJob.settings.captionStyleOverrides
-        val hasCustom = effectiveAfter.copy(templateId = null) != CaptionStyleOverrides() ||
-            (applyAll && (
-                updatedJob.settings.captionSettings.fontIdOverride != null ||
-                    kotlin.math.abs(updatedJob.settings.captionSettings.sizeScale - 1.0f) > 0.01f
-                ))
-        _captionCustomNotice.value = when {
-            anyMotionRemoved -> "Effect removed for this style"
-            hasCustom -> "Customisations kept · Reset"
-            else -> null
+    fun setBuildUpFadeEmphasisColor(isGreen: Boolean) {
+        val color = if (isGreen) BuiltInTemplates.BUILD_UP_FADE_GREEN_COLOR else BuiltInTemplates.BUILD_UP_FADE_RED_COLOR
+        try {
+            updateStudioOverrides { o ->
+                o.copy(
+                    highlightColor = color,
+                    emphasisColor = color
+                )
+            }
+        } catch (t: Throwable) {
+            _captionCustomNotice.value = "Failed to update emphasis color: ${t.localizedMessage ?: t.javaClass.simpleName}"
         }
     }
 
@@ -2493,7 +2591,6 @@ class MainViewModel internal constructor(
             textCase = null,
             letterSpacing = null,
             wordSpacing = null,
-            lineSpacing = null,
             textColor = null,
             textOpacity = null,
             highlightColor = null,
@@ -2507,12 +2604,7 @@ class MainViewModel internal constructor(
             edgeSoftness = null,
             glowEnabled = null,
             glowColor = null,
-            glowStrength = null,
-            entryAnimation = null,
-            exitAnimation = null,
-            wordReveal = null,
-            wordEntry = null,
-            animationSpeed = null
+            glowStrength = null
         )
     }
 
@@ -2523,7 +2615,6 @@ class MainViewModel internal constructor(
             textCase = o.textCase,
             letterSpacing = o.letterSpacing,
             wordSpacing = o.wordSpacing,
-            lineSpacing = o.lineSpacing,
             textColor = o.textColor,
             textOpacity = o.textOpacity,
             highlightColor = o.highlightColor,
@@ -2537,12 +2628,7 @@ class MainViewModel internal constructor(
             edgeSoftness = o.edgeSoftness,
             glowEnabled = o.glowEnabled,
             glowColor = o.glowColor,
-            glowStrength = o.glowStrength,
-            entryAnimation = o.entryAnimation,
-            exitAnimation = o.exitAnimation,
-            wordReveal = o.wordReveal,
-            wordEntry = o.wordEntry,
-            animationSpeed = o.animationSpeed
+            glowStrength = o.glowStrength
         )
     }
 
@@ -2556,7 +2642,6 @@ class MainViewModel internal constructor(
             textCase = variant.textCase ?: base.textCase,
             letterSpacing = variant.letterSpacing ?: base.letterSpacing,
             wordSpacing = variant.wordSpacing ?: base.wordSpacing,
-            lineSpacing = variant.lineSpacing ?: base.lineSpacing,
             textColor = variant.textColor ?: base.textColor,
             textOpacity = variant.textOpacity ?: base.textOpacity,
             highlightColor = variant.highlightColor ?: base.highlightColor,
@@ -2570,17 +2655,22 @@ class MainViewModel internal constructor(
             edgeSoftness = variant.edgeSoftness ?: base.edgeSoftness,
             glowEnabled = variant.glowEnabled ?: base.glowEnabled,
             glowColor = variant.glowColor ?: base.glowColor,
-            glowStrength = variant.glowStrength ?: base.glowStrength,
-            entryAnimation = variant.entryAnimation ?: base.entryAnimation,
-            exitAnimation = variant.exitAnimation ?: base.exitAnimation,
-            wordReveal = variant.wordReveal ?: base.wordReveal,
-            wordEntry = variant.wordEntry ?: base.wordEntry,
-            animationSpeed = variant.animationSpeed ?: base.animationSpeed
+            glowStrength = variant.glowStrength ?: base.glowStrength
         )
     }
 
     fun setDisplayModeOverride(override: DisplayMode?) {
-        updateCaptionSettings { it.copy(displayModeOverride = override) }
+        updateCaptionSettings {
+            val nextGroupMode = when (override) {
+                DisplayMode.ONE_WORD -> CaptionGroupMode.SINGLE_WORD
+                null -> it.behavior.groupMode
+                else -> CaptionGroupMode.FEW_WORDS
+            }
+            it.copy(
+                displayModeOverride = override,
+                behavior = it.behavior.copy(groupMode = nextGroupMode)
+            )
+        }
     }
 
     fun setCaptionSizeScale(scale: Float) {
@@ -2618,8 +2708,78 @@ class MainViewModel internal constructor(
         updateStudioOverrides { it.copy(letterSpacing = spacingEm.coerceIn(-0.05f, 0.30f)) }
     }
 
+    private fun updateStudioBehaviorAndOverrides(
+        behaviorTransform: (CaptionBehaviorSettings) -> CaptionBehaviorSettings,
+        overridesTransform: ((CaptionStyleOverrides) -> CaptionStyleOverrides)? = null
+    ) {
+        val job = currentJob.value ?: return
+        val activeClip = job.clips.find { it.id == job.activeClipId } ?: job.clips.firstOrNull()
+        val applyAll = job.studioApplyToAllClips || activeClip == null
+        val currentOverrides = activeClip?.captionStyleOverrides
+            ?: job.captionStyleOverrides
+            ?: job.settings.captionStyleOverrides
+        val newOverrides = overridesTransform?.invoke(currentOverrides)
+        val updatedJob = if (applyAll) {
+            val newBehavior = behaviorTransform(job.settings.captionSettings.behavior)
+            val updatedTop = if (newOverrides != null) {
+                applyOverrideDelta(
+                    job.captionStyleOverrides ?: job.settings.captionStyleOverrides,
+                    currentOverrides,
+                    newOverrides
+                )
+            } else {
+                job.captionStyleOverrides
+            }
+            val updatedSettingsOv = if (newOverrides != null) {
+                applyOverrideDelta(
+                    job.settings.captionStyleOverrides,
+                    currentOverrides,
+                    newOverrides
+                )
+            } else {
+                job.settings.captionStyleOverrides
+            }
+            val updatedClips = job.clips.map { clip ->
+                val patchedOv = if (newOverrides != null) {
+                    clip.captionStyleOverrides?.let { applyOverrideDelta(it, currentOverrides, newOverrides) }
+                } else {
+                    clip.captionStyleOverrides
+                }
+                val patchedBehavior = clip.captionBehavior?.let(behaviorTransform)
+                clip.copy(captionStyleOverrides = patchedOv, captionBehavior = patchedBehavior)
+            }
+            job.copy(
+                captionStyleOverrides = updatedTop,
+                settings = job.settings.copy(
+                    captionSettings = job.settings.captionSettings.copy(behavior = newBehavior),
+                    captionStyleOverrides = updatedSettingsOv
+                ),
+                clips = updatedClips
+            )
+        } else {
+            val targetClip = activeClip!!
+            val updatedClips = job.clips.map { clip ->
+                if (clip.id == targetClip.id) {
+                    val nextBehavior = behaviorTransform(clip.captionBehavior ?: job.settings.captionSettings.behavior)
+                    clip.copy(
+                        captionBehavior = nextBehavior,
+                        captionStyleOverrides = newOverrides ?: clip.captionStyleOverrides
+                    )
+                } else {
+                    clip
+                }
+            }
+            job.copy(clips = updatedClips)
+        }
+        jobRepository.updateJob(updatedJob)
+    }
+
     fun setCaptionLineSpacing(spacing: Float) {
-        updateStudioOverrides { it.copy(lineSpacing = spacing.coerceIn(1.0f, 2.0f)) }
+        val clamped = spacing.coerceIn(1.0f, 2.0f)
+        updateStudioBehaviorAndOverrides(
+            behaviorTransform = { it.copy(lineSpacing = clamped) },
+            overridesTransform = { it.copy(lineSpacing = clamped) }
+        )
     }
 
     fun setCaptionTextCase(textCase: String) {
@@ -2713,7 +2873,10 @@ class MainViewModel internal constructor(
     }
 
     fun setHighlightTransition(mode: HighlightTransitionMode) {
-        updateStudioOverrides { it.copy(highlightTransition = mode) }
+        updateStudioBehaviorAndOverrides(
+            behaviorTransform = { it.copy(highlightTransition = mode) },
+            overridesTransform = { it.copy(highlightTransition = mode) }
+        )
     }
 
     fun updatePrimaryColor(colorArgb: Long) {
@@ -2976,13 +3139,6 @@ class MainViewModel internal constructor(
     }
 
     fun selectLookEffect(lookEffectId: String?) {
-        val job = currentJob.value ?: return
-        val activeClip = job.clips.find { it.id == job.activeClipId } ?: job.clips.firstOrNull()
-        val effective = activeClip?.captionStyleOverrides ?: job.captionStyleOverrides ?: job.settings.captionStyleOverrides
-        if (lookEffectId != null && CaptionCustomizationPresets.isLookMotionConflict(lookEffectId, effective.motionEffectId)) {
-            _captionCustomNotice.value = "Not available together"
-            return
-        }
         val cleanId = lookEffectId?.takeIf { it.isNotBlank() && it != "none" }
         updateStudioOverrides { o ->
             // Look Rule 4 & 5: Look replaces stroke, glow, shadow only (keeps Style textColor & background).
@@ -3008,24 +3164,19 @@ class MainViewModel internal constructor(
     }
 
     fun setMotionEffect(motionEffectId: String?) {
-        val job = currentJob.value ?: return
-        val activeClip = job.clips.find { it.id == job.activeClipId } ?: job.clips.firstOrNull()
-        val template = resolvedTemplate(job, activeClip)
-        val effective = activeClip?.captionStyleOverrides ?: job.captionStyleOverrides ?: job.settings.captionStyleOverrides
         val cleanMotion = motionEffectId?.takeIf { it.isNotBlank() && it != "none" }
-        if (cleanMotion != null && !CaptionCustomizationPresets.isMotionEffectAllowed(template, cleanMotion)) {
-            _captionCustomNotice.value = "Not available for this style"
-            return
-        }
-        if (cleanMotion != null && CaptionCustomizationPresets.isLookMotionConflict(effective.lookEffectId, cleanMotion)) {
-            _captionCustomNotice.value = "Not available together"
-            return
-        }
-        updateStudioOverrides { it.copy(motionEffectId = cleanMotion) }
+        updateStudioBehaviorAndOverrides(
+            behaviorTransform = { it.copy(motionEffectId = cleanMotion) },
+            overridesTransform = { it.copy(motionEffectId = cleanMotion) }
+        )
     }
 
     fun setMotionIntensity(intensity: Float) {
-        updateStudioOverrides { it.copy(motionIntensity = intensity.coerceIn(0f, 100f)) }
+        val clamped = intensity.coerceIn(0f, 100f)
+        updateStudioBehaviorAndOverrides(
+            behaviorTransform = { it.copy(motionIntensity = clamped) },
+            overridesTransform = { it.copy(motionIntensity = clamped) }
+        )
     }
 
     fun selectBubblePreset(bubbleId: String) {
@@ -3074,22 +3225,28 @@ class MainViewModel internal constructor(
                 )
             }
         }
-        updateStudioOverrides { it.copy(positionX = clampedX, positionY = clampedY) }
+        updateStudioBehaviorAndOverrides(
+            behaviorTransform = { it.copy(positionX = clampedX, positionY = clampedY) },
+            overridesTransform = { it.copy(positionX = clampedX, positionY = clampedY) }
+        )
     }
 
     fun resetCaptionPosition() {
         val job = currentJob.value
-        val template = job?.let { resolvedTemplate(it) }
-        val defaultY = template?.defaultPositionY ?: CaptionSafeZones.DEFAULT_SAFE_CAPTION_Y
+        val defaultX = CaptionSafeZones.DEFAULT_SAFE_CAPTION_X
+        val defaultY = CaptionSafeZones.DEFAULT_SAFE_CAPTION_Y
         if (job?.studioApplyToAllClips == true) {
             updateCaptionSettings {
                 it.copy(
-                    positionX = CaptionSafeZones.DEFAULT_SAFE_CAPTION_X,
+                    positionX = defaultX,
                     positionY = defaultY
                 )
             }
         }
-        updateStudioOverrides { it.copy(positionX = null, positionY = null) }
+        updateStudioBehaviorAndOverrides(
+            behaviorTransform = { it.copy(positionX = defaultX, positionY = defaultY) },
+            overridesTransform = { it.copy(positionX = null, positionY = null) }
+        )
     }
 
     fun setSafeZonesEnabled(enabled: Boolean) {
@@ -3108,7 +3265,8 @@ class MainViewModel internal constructor(
             job.settings.copy(
                 captionSettings = job.settings.captionSettings.copy(
                     removePunctuation = enabled,
-                    showPunctuation = !enabled
+                    showPunctuation = !enabled,
+                    behavior = job.settings.captionSettings.behavior.copy(removePunctuation = enabled)
                 ),
                 captionStyleOverrides = job.settings.captionStyleOverrides.copy(
                     removePunctuation = null,
@@ -3125,6 +3283,7 @@ class MainViewModel internal constructor(
                         removePunctuation = null,
                         showPunctuation = null
                     ),
+                    captionBehavior = clip.captionBehavior?.copy(removePunctuation = enabled),
                     renderedSettingsHash = null
                 )
             }
@@ -3132,11 +3291,13 @@ class MainViewModel internal constructor(
             job.clips.map { clip ->
                 if (clip.id == activeClip?.id) {
                     val baseOverrides = clip.captionStyleOverrides ?: job.captionStyleOverrides ?: job.settings.captionStyleOverrides
+                    val baseBehavior = clip.captionBehavior ?: job.settings.captionSettings.behavior
                     clip.copy(
                         captionStyleOverrides = baseOverrides.copy(
                             removePunctuation = enabled,
                             showPunctuation = !enabled
                         ),
+                        captionBehavior = baseBehavior.copy(removePunctuation = enabled),
                         renderedSettingsHash = null
                     )
                 } else {
@@ -3199,7 +3360,13 @@ class MainViewModel internal constructor(
     }
 
     fun setCaptionSyncMs(syncMs: Long) {
-        updateCaptionSettings { it.copy(syncMs = syncMs.coerceIn(-300L, 300L)) }
+        val clamped = syncMs.coerceIn(-300L, 300L)
+        updateCaptionSettings {
+            it.copy(
+                syncMs = clamped,
+                behavior = it.behavior.copy(syncMs = clamped)
+            )
+        }
     }
 
     fun resetCaptionSync() {
@@ -3270,8 +3437,16 @@ class MainViewModel internal constructor(
 
     fun setWordsPerCaption(count: Int) {
         val clamped = count.coerceIn(1, 6)
+        val nextGroupMode = if (clamped == 1) CaptionGroupMode.SINGLE_WORD else CaptionGroupMode.FEW_WORDS
         val job = currentJob.value ?: return
-        val newCaptionSettings = job.settings.captionSettings.copy(wordsPerCaption = clamped)
+        val newCaptionSettings = job.settings.captionSettings.copy(
+            wordsPerCaption = clamped,
+            behavior = job.settings.captionSettings.behavior.copy(
+                wordsPerCaption = clamped,
+                maxWords = clamped,
+                groupMode = nextGroupMode
+            )
+        )
         val newOverrides = job.settings.captionStyleOverrides.copy(maxWordsPerGroup = null)
         val updatedJob = job.copy(
             settings = job.settings.copy(
@@ -3282,6 +3457,11 @@ class MainViewModel internal constructor(
             clips = job.clips.map { clip ->
                 clip.copy(
                     captionStyleOverrides = clip.captionStyleOverrides?.copy(maxWordsPerGroup = null),
+                    captionBehavior = clip.captionBehavior?.copy(
+                        wordsPerCaption = clamped,
+                        maxWords = clamped,
+                        groupMode = nextGroupMode
+                    ),
                     renderedSettingsHash = null
                 )
             }
@@ -3821,6 +4001,10 @@ class MainViewModel internal constructor(
                         } else {
                             "Captions ready: ${success.wordCount} words"
                         }
+                        val targetOfferClipId = newestJob.activeClipId.ifBlank { newestJob.clips.firstOrNull()?.id }
+                        if (targetOfferClipId != null) {
+                            maybeOfferTightenPausesAfterCaptions(targetJobId, targetOfferClipId)
+                        }
                     }
                 }
             } catch (ce: CancellationException) {
@@ -4014,6 +4198,7 @@ class MainViewModel internal constructor(
                                 "Captions ready: ${success.wordCount} words"
                             }
                             refreshClipTranscriptionStatuses()
+                            maybeOfferTightenPausesAfterCaptions(targetJobId, targetClip.id)
                         }
                     } else {
                         failedClipsByProject.getOrPut(targetJobId) { HashSet() }.add(targetClip.id)
@@ -4280,7 +4465,8 @@ class MainViewModel internal constructor(
                     hasManualTranscriptEdits = false,
                     detectedLanguageCode = result.detectedLanguageCode,
                     detectedLanguageConfidence = result.languageConfidence,
-                    geminiAnalysis = GeminiClipAnalysis()
+                    geminiAnalysis = GeminiClipAnalysis(),
+                    pauseCuts = emptyList()
                 )
             } ?: return false
 
@@ -4493,8 +4679,29 @@ class MainViewModel internal constructor(
                 val errMsg = terminal.outputData.getString(OnDeviceTranscriptionWorker.KEY_ERROR_MESSAGE)
                     ?.takeIf { it.isNotBlank() }
                     ?: "On-device transcription failed"
+                val failedModelId = terminal.outputData.getString(OnDeviceTranscriptionWorker.KEY_FAILED_MODEL_ID)
+                    ?.takeIf { it.isNotBlank() }
+                val fallbackModelId = terminal.outputData.getString(OnDeviceTranscriptionWorker.KEY_FALLBACK_MODEL_ID)
+                    ?.takeIf { it.isNotBlank() }
+                if (failedModelId != null) {
+                    whisperModelManager.recordModelError(failedModelId, errMsg, canRetry = true)
+                }
+                if (fallbackModelId != null) {
+                    val resolvedFallback = whisperModelManager.findModel(fallbackModelId).id
+                    whisperModelManager.selectModel(resolvedFallback, persist = true)
+                    val targetJob = jobRepository.findJobById(jobId)
+                    if (targetJob != null && targetJob.settings.captionSettings.quality != resolvedFallback) {
+                        jobRepository.updateJobAndPersistImmediately(
+                            targetJob.copy(
+                                settings = targetJob.settings.copy(
+                                    captionSettings = targetJob.settings.captionSettings.copy(quality = resolvedFallback)
+                                )
+                            )
+                        )
+                    }
+                }
                 if (currentJob.value?.id == jobId) {
-                    _transcriptionStatusMessage.value = "Transcription error: $errMsg"
+                    _transcriptionStatusMessage.value = errMsg
                     _clipTranscriptionState.value = ClipTranscriptionState.Error(
                         message = errMsg,
                         attemptedMode = TranscriptionMode.ON_DEVICE_WHISPER,
@@ -4595,6 +4802,7 @@ class MainViewModel internal constructor(
                                         "Captions ready: ${success.wordCount} words"
                                     }
                                     refreshClipTranscriptionStatuses()
+                                    maybeOfferTightenPausesAfterCaptions(targetJobId, targetClip.id)
                                 }
                             } else {
                                 failedClipsByProject.getOrPut(targetJobId) { HashSet() }.add(targetClip.id)
@@ -4684,6 +4892,9 @@ class MainViewModel internal constructor(
                     }
                     refreshClipTranscriptionStatuses(syncedJob)
                     seenTerminalOnDeviceWorkIds.add(latestTerminal.id)
+                    if (needsJobUpdate) {
+                        maybeOfferTightenPausesAfterCaptions(targetJobId, targetClip.id)
+                    }
                 }
             } else if (latestTerminal.state == WorkInfo.State.FAILED &&
                 !seenTerminalOnDeviceWorkIds.contains(latestTerminal.id) &&
@@ -4695,7 +4906,27 @@ class MainViewModel internal constructor(
                 val errMsg = latestTerminal.outputData.getString(OnDeviceTranscriptionWorker.KEY_ERROR_MESSAGE)
                     ?.takeIf { it.isNotBlank() }
                     ?: "On-device transcription failed"
-                _transcriptionStatusMessage.value = "Transcription error: $errMsg"
+                val failedModelId = latestTerminal.outputData.getString(OnDeviceTranscriptionWorker.KEY_FAILED_MODEL_ID)
+                    ?.takeIf { it.isNotBlank() }
+                val fallbackModelId = latestTerminal.outputData.getString(OnDeviceTranscriptionWorker.KEY_FALLBACK_MODEL_ID)
+                    ?.takeIf { it.isNotBlank() }
+                if (failedModelId != null) {
+                    whisperModelManager.recordModelError(failedModelId, errMsg, canRetry = true)
+                }
+                if (fallbackModelId != null) {
+                    val resolvedFallback = whisperModelManager.findModel(fallbackModelId).id
+                    whisperModelManager.selectModel(resolvedFallback, persist = true)
+                    if (current.settings.captionSettings.quality != resolvedFallback) {
+                        jobRepository.updateJobAndPersistImmediately(
+                            current.copy(
+                                settings = current.settings.copy(
+                                    captionSettings = current.settings.captionSettings.copy(quality = resolvedFallback)
+                                )
+                            )
+                        )
+                    }
+                }
+                _transcriptionStatusMessage.value = errMsg
                 _clipTranscriptionState.value = ClipTranscriptionState.Error(
                     message = errMsg,
                     attemptedMode = TranscriptionMode.ON_DEVICE_WHISPER,
@@ -4956,7 +5187,12 @@ class MainViewModel internal constructor(
                     status = status,
                     errorMessage = errorMessage,
                     analyzedTranscriptHash = expectedTranscriptHash,
-                    retryAfterEpochMs = retryAfterEpochMs
+                    retryAfterEpochMs = retryAfterEpochMs,
+                    postTitle = latestExisting.postTitle,
+                    postDescription = latestExisting.postDescription,
+                    postHashtags = latestExisting.postHashtags,
+                    postTextStatus = latestExisting.postTextStatus,
+                    postTextErrorMessage = latestExisting.postTextErrorMessage
                 )
             }
         }
@@ -5030,7 +5266,7 @@ class MainViewModel internal constructor(
                 if (remainingQuotaWaitMs > 0L) {
                     delay(remainingQuotaWaitMs)
                 }
-                when (val outcome = geminiClipAnalyzer.analyzeClipTranscript(snapshotWords, languageHint, apiKey, userInstruction)) {
+                when (val outcome = geminiClipAnalyzer.analyzeClipTranscript(snapshotWords, languageHint, apiKey, userInstruction, hooksOnly = hooksOnly)) {
                     is GeminiAnalysisOutcome.MissingKey -> {
                         if (geminiGenId == geminiAnalysisGenerationByClip[clipId]) {
                             updateClipGeminiAnalysis(
@@ -5478,23 +5714,24 @@ class MainViewModel internal constructor(
 
     // MODEL DOWNLOAD & SELECTION
     fun downloadWhisperModel(modelId: String) {
+        val resolvedId = whisperModelManager.findModel(modelId).id
         val allowMobileData = currentAllowMobileData()
         if (whisperModelManager.activeDownloadIds.value.isNotEmpty()) {
             viewModelScope.launch {
-                whisperModelManager.downloadModel(modelId, allowMobileData = allowMobileData)
+                whisperModelManager.downloadModel(resolvedId, allowMobileData = allowMobileData)
             }
             return
         }
-        selectWhisperModel(modelId)
         viewModelScope.launch {
-            whisperModelManager.downloadModel(modelId, allowMobileData = allowMobileData)
-            if (whisperModelManager.isModelDownloaded(modelId)) {
-                val job = currentJob.value
-                if (job != null && job.settings.captionSettings.quality == modelId) {
-                    autoGenerateCaptionsIfNeeded(forceRestart = true)
-                }
+            whisperModelManager.downloadModel(resolvedId, allowMobileData = allowMobileData)
+            if (whisperModelManager.isModelDownloaded(resolvedId)) {
+                selectWhisperModel(resolvedId)
             }
         }
+    }
+
+    fun cancelWhisperModelDownload(modelId: String) {
+        whisperModelManager.cancelDownload(modelId)
     }
 
     fun deleteWhisperModel(modelId: String) {
@@ -5502,18 +5739,19 @@ class MainViewModel internal constructor(
     }
 
     fun selectWhisperModel(modelId: String) {
+        val resolvedId = whisperModelManager.findModel(modelId).id
         val job = currentJob.value
         val prevQuality = job?.settings?.captionSettings?.quality
-        val changed = prevQuality != null && prevQuality != modelId
+        val changed = prevQuality != null && prevQuality != resolvedId
         if (changed) {
             cancelActiveTranscription(clearError = true)
         }
-        whisperModelManager.selectModel(modelId)
+        whisperModelManager.selectModel(resolvedId, persist = true)
         if (job != null && changed) {
-            updateCaptionSettings { it.copy(quality = modelId) }
+            updateCaptionSettings { it.copy(quality = resolvedId) }
         }
         val latest = currentJob.value
-        if (latest != null && whisperModelManager.isModelDownloaded(modelId)) {
+        if (latest != null && whisperModelManager.isModelDownloaded(resolvedId)) {
             autoGenerateCaptionsIfNeeded(forceRestart = changed)
         }
     }
@@ -5701,65 +5939,105 @@ class MainViewModel internal constructor(
         throttlePreview: Boolean = false,
         transform: (ColorAdjustments) -> ColorAdjustments
     ) {
-        val job = currentJob.value ?: return
-        val targetClipId = _selectedLayoutClipId.value
-            ?.takeIf { id -> job.clips.any { it.id == id } }
-            ?: job.activeClipId.ifBlank { job.clips.firstOrNull()?.id.orEmpty() }
-        val activeClip = job.clips.find { it.id == targetClipId } ?: job.clips.firstOrNull()
-        val currentColor = if (job.layoutApplyToAllClips) {
-            job.settings.colorAdjustments
-        } else {
-            activeClip?.colorOverride ?: job.settings.colorAdjustments
-        }
-        val rawNext = transform(currentColor)
-        val nextColor = rawNext.copy(
-            brightness = rawNext.brightness.coerceIn(-1f, 1f),
-            contrast = rawNext.contrast.coerceIn(-1f, 1f),
-            saturation = rawNext.saturation.coerceIn(-1f, 1f),
-            warmth = rawNext.warmth.coerceIn(-1f, 1f)
-        )
-
-        val updated = if (job.layoutApplyToAllClips || targetClipId.isBlank()) {
-            job.copy(
-                settings = job.settings.copy(colorAdjustments = nextColor),
-                clips = job.clips.map { if (it.colorOverride != null) it.copy(colorOverride = null) else it }
+        try {
+            val job = currentJob.value ?: return
+            val targetClipId = _selectedLayoutClipId.value
+                ?.takeIf { id -> job.clips.any { it.id == id } }
+                ?: job.activeClipId.ifBlank { job.clips.firstOrNull()?.id.orEmpty() }
+            val activeClip = job.clips.find { it.id == targetClipId } ?: job.clips.firstOrNull()
+            val currentColor = if (job.layoutApplyToAllClips) {
+                job.settings.colorAdjustments
+            } else {
+                activeClip?.colorOverride ?: job.settings.colorAdjustments
+            }
+            val rawNext = transform(currentColor)
+            val nextColor = rawNext.copy(
+                brightness = safeColorUnit(rawNext.brightness),
+                contrast = safeColorUnit(rawNext.contrast),
+                saturation = safeColorUnit(rawNext.saturation),
+                warmth = safeColorUnit(rawNext.warmth),
+                tint = safeColorUnit(rawNext.tint)
             )
-        } else {
-            val updatedClips = job.clips.map { clip ->
-                if (clip.id == targetClipId) clip.copy(colorOverride = nextColor) else clip
+
+            val updated = if (job.layoutApplyToAllClips || targetClipId.isBlank()) {
+                job.copy(
+                    settings = job.settings.copy(colorAdjustments = nextColor),
+                    clips = job.clips.map { if (it.colorOverride != null) it.copy(colorOverride = null) else it }
+                )
+            } else {
+                val updatedClips = job.clips.map { clip ->
+                    if (clip.id == targetClipId) clip.copy(colorOverride = nextColor) else clip
+                }
+                job.copy(clips = updatedClips)
             }
-            job.copy(clips = updatedClips)
-        }
-        jobRepository.updateJob(updated)
-        if (_isColorHoldToCompare.value) return
-        if (!throttlePreview) {
-            colorPreviewThrottleJob?.cancel()
-            lastColorPreviewUpdateMs = SystemClock.elapsedRealtime()
-            applyCurrentLayoutEffect()
-            return
-        }
-        val nowMs = SystemClock.elapsedRealtime()
-        val elapsed = nowMs - lastColorPreviewUpdateMs
-        if (lastColorPreviewUpdateMs == 0L || elapsed >= COLOR_PREVIEW_THROTTLE_MS) {
-            colorPreviewThrottleJob?.cancel()
-            lastColorPreviewUpdateMs = nowMs
-            applyCurrentLayoutEffect()
-        } else {
-            colorPreviewThrottleJob?.cancel()
-            val remaining = COLOR_PREVIEW_THROTTLE_MS - elapsed
-            colorPreviewThrottleJob = viewModelScope.launch {
-                delay(remaining)
+            jobRepository.updateJob(updated)
+            if (_isColorHoldToCompare.value) return
+            if (!throttlePreview) {
+                colorPreviewThrottleJob?.cancel()
                 lastColorPreviewUpdateMs = SystemClock.elapsedRealtime()
-                applyCurrentLayoutEffect()
+                applyActiveColorPreviewOnly(nextColor)
+                return
             }
+            val nowMs = SystemClock.elapsedRealtime()
+            val elapsed = nowMs - lastColorPreviewUpdateMs
+            if (lastColorPreviewUpdateMs == 0L || elapsed >= COLOR_PREVIEW_THROTTLE_MS) {
+                colorPreviewThrottleJob?.cancel()
+                lastColorPreviewUpdateMs = nowMs
+                applyActiveColorPreviewOnly(nextColor)
+            } else {
+                colorPreviewThrottleJob?.cancel()
+                val remaining = COLOR_PREVIEW_THROTTLE_MS - elapsed
+                colorPreviewThrottleJob = viewModelScope.launch {
+                    delay(remaining)
+                    lastColorPreviewUpdateMs = SystemClock.elapsedRealtime()
+                    val latestJob = currentJob.value ?: return@launch
+                    val latestClipId = _selectedLayoutClipId.value
+                        ?.takeIf { id -> latestJob.clips.any { it.id == id } }
+                        ?: latestJob.activeClipId.ifBlank { latestJob.clips.firstOrNull()?.id.orEmpty() }
+                    val latestClip = latestJob.clips.find { it.id == latestClipId } ?: latestJob.clips.firstOrNull()
+                    val latestColor = if (latestJob.layoutApplyToAllClips) {
+                        latestJob.settings.colorAdjustments
+                    } else {
+                        latestClip?.colorOverride ?: latestJob.settings.colorAdjustments
+                    }
+                    if (!_isColorHoldToCompare.value) {
+                        applyActiveColorPreviewOnly(latestColor)
+                    }
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Throwable) {
+            val msg = "Color update failed: ${e.localizedMessage ?: e.javaClass.simpleName}"
+            AppErrorReporter.report("MainViewModel.updateColor", e, msg, AppErrorSeverity.WARNING, showBanner = true)
+            _layoutFallbackMessage.value = msg
         }
     }
 
+    private fun safeColorUnit(value: Float): Float =
+        if (value.isFinite()) value.coerceIn(-1f, 1f) else 0f
+
     fun flushColorAdjustmentsPreview() {
-        colorPreviewThrottleJob?.cancel()
-        lastColorPreviewUpdateMs = SystemClock.elapsedRealtime()
-        if (!_isColorHoldToCompare.value) {
-            applyCurrentLayoutEffect()
+        try {
+            colorPreviewThrottleJob?.cancel()
+            lastColorPreviewUpdateMs = SystemClock.elapsedRealtime()
+            if (!_isColorHoldToCompare.value) {
+                val job = currentJob.value ?: return
+                val clipId = _selectedLayoutClipId.value ?: job.activeClipId
+                val clip = job.clips.find { it.id == clipId } ?: job.clips.firstOrNull()
+                val colorAdjustments = if (job.layoutApplyToAllClips) {
+                    job.settings.colorAdjustments
+                } else {
+                    clip?.colorOverride ?: job.settings.colorAdjustments
+                }
+                applyActiveColorPreviewOnly(colorAdjustments)
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Throwable) {
+            val msg = "Preview refresh failed: ${e.localizedMessage ?: e.javaClass.simpleName}"
+            AppErrorReporter.report("MainViewModel.flushColor", e, msg, AppErrorSeverity.WARNING, showBanner = true)
+            _layoutFallbackMessage.value = msg
         }
     }
 
@@ -5768,13 +6046,30 @@ class MainViewModel internal constructor(
     }
 
     fun setColorHoldToCompare(comparing: Boolean) {
-        if (_isColorHoldToCompare.value == comparing) return
-        _isColorHoldToCompare.value = comparing
-        if (comparing) {
-            colorPreviewThrottleJob?.cancel()
-            clipPlayer.clearVideoEffects()
-        } else {
-            applyCurrentLayoutEffect()
+        try {
+            if (_isColorHoldToCompare.value == comparing) return
+            _isColorHoldToCompare.value = comparing
+            if (comparing) {
+                colorPreviewThrottleJob?.cancel()
+                clipPlayer.clearVideoEffects()
+                clipPlayer.videoEffectsError.value?.let { _layoutFallbackMessage.value = it }
+            } else {
+                val job = currentJob.value ?: return
+                val clipId = _selectedLayoutClipId.value ?: job.activeClipId
+                val clip = job.clips.find { it.id == clipId } ?: job.clips.firstOrNull()
+                val colorAdjustments = if (job.layoutApplyToAllClips) {
+                    job.settings.colorAdjustments
+                } else {
+                    clip?.colorOverride ?: job.settings.colorAdjustments
+                }
+                applyActiveColorPreviewOnly(colorAdjustments)
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Throwable) {
+            val msg = "Compare failed: ${e.localizedMessage ?: e.javaClass.simpleName}"
+            AppErrorReporter.report("MainViewModel.holdCompare", e, msg, AppErrorSeverity.WARNING, showBanner = true)
+            _layoutFallbackMessage.value = msg
         }
     }
 
@@ -5903,6 +6198,18 @@ class MainViewModel internal constructor(
 
     fun clearLayoutFallbackMessage() {
         _layoutFallbackMessage.value = null
+        clipPlayer.clearVideoEffectsError()
+    }
+
+    private fun applyActiveColorPreviewOnly(colorAdjustments: ColorAdjustments) {
+        val colorEffects = ColorEffectFactory.buildVideoEffects(colorAdjustments)
+        clipPlayer.setVideoEffects(colorEffects)
+        val effectErr = clipPlayer.videoEffectsError.value
+        if (effectErr != null) {
+            _layoutFallbackMessage.value = effectErr
+        } else {
+            _layoutFallbackMessage.value = null
+        }
     }
 
     fun applyCurrentLayoutEffect() {
@@ -5912,14 +6219,14 @@ class MainViewModel internal constructor(
         try {
             if (_isColorHoldToCompare.value) {
                 clipPlayer.clearVideoEffects()
+                clipPlayer.videoEffectsError.value?.let { _layoutFallbackMessage.value = it }
             } else {
                 val colorAdjustments = if (job.layoutApplyToAllClips) {
                     job.settings.colorAdjustments
                 } else {
                     clip?.colorOverride ?: job.settings.colorAdjustments
                 }
-                val colorEffects = ColorEffectFactory.buildVideoEffects(colorAdjustments)
-                clipPlayer.setVideoEffects(colorEffects)
+                applyActiveColorPreviewOnly(colorAdjustments)
             }
             val audioSettings = clip?.audioOverride ?: job.settings.audioSettings
             clipPlayer.setAudioPreview(audioSettings.volumePct, audioSettings.muted)
@@ -5927,7 +6234,7 @@ class MainViewModel internal constructor(
             throw ce
         } catch (e: Throwable) {
             val msg = "Preview setup failed: ${e.localizedMessage ?: e.javaClass.simpleName}"
-            AppErrorReporter.report("MainViewModel", e, msg, AppErrorSeverity.WARNING)
+            AppErrorReporter.report("MainViewModel", e, msg, AppErrorSeverity.WARNING, showBanner = true)
             _layoutFallbackMessage.value = msg
         }
     }
@@ -5980,22 +6287,31 @@ class MainViewModel internal constructor(
         val effective = activeClip?.captionStyleOverrides ?: job.captionStyleOverrides ?: job.settings.captionStyleOverrides
         val resolvedEffTemplateId = BuiltInTemplates.getById(effective.templateId ?: job.settings.captionSettings.templateId).id
         val normalizedEffective = effective.copy(templateId = null)
+        val resolvedBehavior = activeClip?.captionBehavior ?: job.settings.captionSettings.behavior
         val updated = if (enabled) {
             job.copy(
                 studioApplyToAllClips = true,
                 captionStyleOverrides = normalizedEffective,
                 settings = job.settings.copy(
-                    captionSettings = job.settings.captionSettings.copy(templateId = resolvedEffTemplateId),
+                    captionSettings = job.settings.captionSettings.copy(
+                        templateId = resolvedEffTemplateId,
+                        behavior = resolvedBehavior
+                    ),
                     captionStyleOverrides = normalizedEffective
                 ),
-                clips = job.clips.map { it.copy(captionStyleOverrides = null) }
+                clips = job.clips.map { it.copy(captionStyleOverrides = null, captionBehavior = null) }
             )
         } else {
             val targetId = activeClip?.id
             job.copy(
                 studioApplyToAllClips = false,
                 clips = job.clips.map { clip ->
-                    if (clip.id == targetId) clip.copy(captionStyleOverrides = clip.captionStyleOverrides ?: effective) else clip
+                    if (clip.id == targetId) {
+                        clip.copy(
+                            captionStyleOverrides = clip.captionStyleOverrides ?: effective,
+                            captionBehavior = clip.captionBehavior ?: job.settings.captionSettings.behavior
+                        )
+                    } else clip
                 }
             )
         }
@@ -6178,7 +6494,29 @@ class MainViewModel internal constructor(
         val activeClip = job.clips.find { it.id == job.activeClipId } ?: job.clips.firstOrNull()
         val template = resolvedTemplate(job, activeClip)
         val activeVariant = job.settings.captionSettings.activeVariantId
-        val defaultVariantOverrides = BuiltInTemplates.variantDefaults(template, activeVariant)
+        val defaultLookOverrides = BuiltInTemplates.variantLookDefaults(template, activeVariant)
+        fun preserveBehaviorOverrides(lookBase: CaptionStyleOverrides, source: CaptionStyleOverrides?): CaptionStyleOverrides {
+            if (source == null) return lookBase
+            return lookBase.copy(
+                highlightTransition = source.highlightTransition,
+                motionEffectId = source.motionEffectId,
+                motionIntensity = source.motionIntensity,
+                entryAnimation = source.entryAnimation,
+                exitAnimation = source.exitAnimation,
+                wordReveal = source.wordReveal,
+                wordEntry = source.wordEntry,
+                animationSpeed = source.animationSpeed,
+                maxWordsPerGroup = source.maxWordsPerGroup,
+                positionX = source.positionX,
+                positionY = source.positionY,
+                syncMs = source.syncMs,
+                lineSpacing = source.lineSpacing,
+                showPunctuation = source.showPunctuation,
+                removePunctuation = source.removePunctuation,
+                templateMotionEnabled = source.templateMotionEnabled,
+                templateMotionStrength = source.templateMotionStrength
+            )
+        }
         _captionCustomNotice.value = null
         val updatedJob = if (job.studioApplyToAllClips || activeClip == null) {
             val resetPair = (job.settings.captionSettings.templateVariants[template.id] ?: TemplateVariantPair(
@@ -6189,25 +6527,35 @@ class MainViewModel internal constructor(
                 if (activeVariant.equals("B", ignoreCase = true)) pair.copy(variantB = template.variantB)
                 else pair.copy(variantA = template.variantA)
             }
+            val preservedTop = preserveBehaviorOverrides(
+                defaultLookOverrides,
+                job.captionStyleOverrides ?: job.settings.captionStyleOverrides
+            )
+            val preservedSettingsOv = preserveBehaviorOverrides(
+                defaultLookOverrides,
+                job.settings.captionStyleOverrides
+            )
             job.copy(
-                captionStyleOverrides = defaultVariantOverrides,
+                captionStyleOverrides = preservedTop,
                 settings = job.settings.copy(
                     captionSettings = job.settings.captionSettings.copy(
                         fontIdOverride = null,
                         sizeScale = 1.0f,
-                        positionX = CaptionSafeZones.DEFAULT_SAFE_CAPTION_X,
-                        positionY = template.defaultPositionY ?: CaptionSafeZones.DEFAULT_SAFE_CAPTION_Y,
                         templateVariants = job.settings.captionSettings.templateVariants + (template.id to resetPair)
                     ),
-                    captionStyleOverrides = defaultVariantOverrides
+                    captionStyleOverrides = preservedSettingsOv
                 ),
                 clips = job.clips.map { it.copy(captionStyleOverrides = null) }
             )
         } else {
             val keptTemplateId = activeClip.captionStyleOverrides?.templateId
+            val preservedClipOv = preserveBehaviorOverrides(
+                defaultLookOverrides.copy(templateId = keptTemplateId),
+                activeClip.captionStyleOverrides
+            )
             val updatedClips = job.clips.map {
                 if (it.id == activeClip.id) {
-                    it.copy(captionStyleOverrides = defaultVariantOverrides.copy(templateId = keptTemplateId))
+                    it.copy(captionStyleOverrides = preservedClipOv)
                 } else it
             }
             job.copy(clips = updatedClips)
@@ -6448,6 +6796,446 @@ class MainViewModel internal constructor(
             hooksOnly = true,
             userInstruction = userInstruction
         )
+    }
+
+    fun generatePostTextForClip(clipId: String? = null) {
+        val job = currentJob.value ?: return
+        val targetClip = (clipId?.let { id -> job.clips.find { it.id == id } })
+            ?: job.clips.find { it.id == job.activeClipId }
+            ?: job.clips.firstOrNull()
+            ?: return
+        val targetClipId = targetClip.id
+        val visibleWords = targetClip.words.filter { !it.outsideClip && it.text.isNotBlank() }
+        if (visibleWords.isEmpty()) return
+        if (postTextJobsByClip[targetClipId]?.isActive == true) return
+
+        fun updatePostTextAnalysis(transform: (GeminiClipAnalysis) -> GeminiClipAnalysis) {
+            val latestJob = currentJob.value ?: return
+            if (latestJob.id != job.id) return
+            val updatedClips = latestJob.clips.map { c ->
+                if (c.id == targetClipId) {
+                    c.copy(geminiAnalysis = transform(c.geminiAnalysis))
+                } else c
+            }
+            jobRepository.updateJobAndPersistImmediately(latestJob.copy(clips = updatedClips))
+        }
+
+        val apiKey = secureApiKeyStore.getGeminiApiKey().trim()
+        if (apiKey.isEmpty()) {
+            postTextQuotaWaitJobsByClip.remove(targetClipId)?.cancel()
+            updatePostTextAnalysis {
+                it.copy(
+                    postTextStatus = GeminiAnalysisStatus.MISSING_KEY,
+                    postTextErrorMessage = "Add your Gemini API key in Settings"
+                )
+            }
+            return
+        }
+
+        if (!networkMonitor.isOnline()) {
+            postTextQuotaWaitJobsByClip.remove(targetClipId)?.cancel()
+            updatePostTextAnalysis {
+                it.copy(
+                    postTextStatus = GeminiAnalysisStatus.ERROR,
+                    postTextErrorMessage = "No internet"
+                )
+            }
+            return
+        }
+
+        postTextQuotaWaitJobsByClip.remove(targetClipId)?.cancel()
+        val genId = (postTextGenerationByClip[targetClipId] ?: 0L) + 1L
+        postTextGenerationByClip[targetClipId] = genId
+
+        updatePostTextAnalysis {
+            it.copy(
+                postTextStatus = GeminiAnalysisStatus.ANALYZING,
+                postTextErrorMessage = null
+            )
+        }
+
+        val snapshotWords = targetClip.words
+        postTextJobsByClip[targetClipId] = viewModelScope.launch {
+            try {
+                when (val outcome = geminiClipAnalyzer.generatePostText(snapshotWords, apiKey)) {
+                    is PostTextOutcome.MissingKey -> {
+                        if (genId == postTextGenerationByClip[targetClipId]) {
+                            updatePostTextAnalysis {
+                                it.copy(
+                                    postTextStatus = GeminiAnalysisStatus.MISSING_KEY,
+                                    postTextErrorMessage = outcome.message
+                                )
+                            }
+                        }
+                    }
+                    is PostTextOutcome.Error -> {
+                        val safeMsg = ApiKeyErrorFormatter.redactApiKeys(outcome.message, apiKey)
+                        if (outcome.isInvalidKey || safeMsg.startsWith("Invalid key")) {
+                            secureApiKeyStore.setGeminiTestResult(false, safeMsg)
+                        }
+                        val finalErrMsg = if (outcome.isOffline) "No internet" else safeMsg
+                        if (genId == postTextGenerationByClip[targetClipId]) {
+                            updatePostTextAnalysis {
+                                it.copy(
+                                    postTextStatus = GeminiAnalysisStatus.ERROR,
+                                    postTextErrorMessage = finalErrMsg
+                                )
+                            }
+                        }
+                    }
+                    is PostTextOutcome.Success -> {
+                        if (genId == postTextGenerationByClip[targetClipId]) {
+                            updatePostTextAnalysis {
+                                it.copy(
+                                    postTitle = outcome.result.title,
+                                    postDescription = outcome.result.description,
+                                    postHashtags = outcome.result.hashtags,
+                                    postTextStatus = GeminiAnalysisStatus.READY,
+                                    postTextErrorMessage = null
+                                )
+                            }
+                        }
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                if (genId == postTextGenerationByClip[targetClipId]) {
+                    val safeMsg = ApiKeyErrorFormatter.redactApiKeys(
+                        e.localizedMessage?.takeIf { it.isNotBlank() } ?: "Post text generation failed.",
+                        apiKey
+                    )
+                    updatePostTextAnalysis {
+                        it.copy(
+                            postTextStatus = GeminiAnalysisStatus.ERROR,
+                            postTextErrorMessage = if (!networkMonitor.isOnline()) "No internet" else safeMsg
+                        )
+                    }
+                }
+            } finally {
+                if (genId == postTextGenerationByClip[targetClipId]) {
+                    postTextJobsByClip.remove(targetClipId)
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // TIGHTEN PAUSES (OPTIONAL AUDIO PAUSE DETECTION, PREVIEW, APPLY & UNDO)
+    // -------------------------------------------------------------------------
+
+    private fun clearAllPauseState() {
+        pauseAnalysisJob?.cancel()
+        pauseAnalysisJob = null
+        _tightenPausesState.value = TightenPausesUiState.Hidden
+        pauseCutUndoByClip.clear()
+        cachedPauseAudioAnalysisByClip.clear()
+        restoredPauseStartsByClip.clear()
+        offeredTightenPausesKeys.clear()
+        _canUndoPauseCuts.value = false
+        _lastAppliedPauseCutCount.value = 0
+    }
+
+    private fun refreshPauseUndoFlags(clip: Clip? = null) {
+        val targetClip = clip ?: currentJob.value?.let { job ->
+            job.clips.find { it.id == job.activeClipId } ?: job.clips.firstOrNull()
+        }
+        val canUndo = targetClip != null && !pauseCutUndoByClip[targetClip.id].isNullOrEmpty()
+        _canUndoPauseCuts.value = canUndo
+        _lastAppliedPauseCutCount.value = targetClip?.pauseCuts?.size ?: 0
+    }
+
+    private fun syncPlayerPauseSkipsForActiveClip() {
+        val job = currentJob.value ?: return
+        val activeClip = job.clips.find { it.id == job.activeClipId } ?: job.clips.firstOrNull() ?: return
+        if (_currentStep.value == WizardStep.CUT || _currentStep.value == WizardStep.IMPORT) {
+            clipPlayer.setPauseCutSkips(emptyList())
+        } else {
+            clipPlayer.setPauseCutSkips(
+                activeClip.pauseCuts.map { c -> (activeClip.startMs + c.startMs)..(activeClip.startMs + c.endMs) }
+            )
+        }
+    }
+
+    private fun maybeOfferTightenPausesAfterCaptions(jobId: String, clipId: String) {
+        if (_currentStep.value != WizardStep.CAPTIONS) return
+        val job = currentJob.value ?: return
+        if (job.id != jobId) return
+        if (job.isBatch && !_isEditingBatchClip.value) return
+        val clip = job.clips.find { it.id == clipId } ?: return
+        if (clip.words.none { !it.outsideClip }) return
+        if (clip.pauseCuts.isNotEmpty()) return
+        val offerKey = "${job.id}|${clip.id}|${clip.transcriptHash ?: clip.words.size}"
+        if (!offeredTightenPausesKeys.add(offerKey)) return
+        openTightenPausesForClip(clip.id)
+    }
+
+    fun openTightenPausesForClip(clipId: String? = null) {
+        val job = currentJob.value ?: return
+        val targetClip = (clipId?.let { id -> job.clips.find { it.id == id } })
+            ?: job.clips.find { it.id == job.activeClipId }
+            ?: job.clips.firstOrNull()
+            ?: return
+
+        pauseAnalysisJob?.cancel()
+        restoredPauseStartsByClip[targetClip.id] = mutableSetOf()
+        val cacheKey = "${job.sourceUri}|${targetClip.startMs}|${targetClip.endMs}"
+        val cached = cachedPauseAudioAnalysisByClip[targetClip.id]
+            ?.takeIf { it.first == cacheKey }
+            ?.second
+
+        if (cached != null) {
+            emitReadyTightenPausesState(targetClip, cached, PauseSensitivity.BALANCED)
+            return
+        }
+
+        _tightenPausesState.value = TightenPausesUiState.Analyzing(
+            clipId = targetClip.id,
+            progress = 0f
+        )
+        pauseAnalysisJob = viewModelScope.launch {
+            try {
+                val analysis = PauseDetector.analyzeClipAudio(
+                    context = getApplication(),
+                    sourceUriString = job.sourceUri,
+                    clipStartMs = targetClip.startMs,
+                    clipEndMs = targetClip.endMs,
+                    onProgress = { prog ->
+                        val cur = _tightenPausesState.value
+                        if (cur is TightenPausesUiState.Analyzing && cur.clipId == targetClip.id) {
+                            _tightenPausesState.value = cur.copy(progress = prog)
+                        }
+                    }
+                )
+                cachedPauseAudioAnalysisByClip[targetClip.id] = cacheKey to analysis
+                val latestClip = currentJob.value?.clips?.find { it.id == targetClip.id } ?: targetClip
+                emitReadyTightenPausesState(latestClip, analysis, PauseSensitivity.BALANCED)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val msg = e.localizedMessage?.takeIf { it.isNotBlank() }
+                    ?: "Could not analyze pauses in this clip."
+                _tightenPausesState.value = TightenPausesUiState.Error(
+                    clipId = targetClip.id,
+                    message = msg
+                )
+            }
+        }
+    }
+
+    private fun emitReadyTightenPausesState(
+        clip: Clip,
+        analysis: AudioRmsAnalysis,
+        sensitivity: PauseSensitivity
+    ) {
+        val restoredSet = restoredPauseStartsByClip[clip.id] ?: emptySet()
+        val detected = PauseDetector.detectPauses(
+            analysis = analysis,
+            words = clip.words,
+            minPauseMs = sensitivity.minPauseMs
+        )
+        val items = detected.map { pause ->
+            val wasRestored = restoredSet.any { prevStart ->
+                kotlin.math.abs(prevStart - pause.cutStartMs) <= 250L
+            }
+            PauseReviewItem(pause = pause, isRestored = wasRestored)
+        }
+        _tightenPausesState.value = TightenPausesUiState.Ready(
+            clipId = clip.id,
+            sensitivity = sensitivity,
+            waveformBars = analysis.waveformBars,
+            clipDurationMs = analysis.clipDurationMs,
+            items = items,
+            previewingPauseId = null
+        )
+    }
+
+    fun setTightenPausesSensitivity(sensitivity: PauseSensitivity) {
+        val ready = _tightenPausesState.value as? TightenPausesUiState.Ready ?: return
+        val job = currentJob.value ?: return
+        val clip = job.clips.find { it.id == ready.clipId } ?: return
+        val analysis = cachedPauseAudioAnalysisByClip[clip.id]?.second ?: return
+        if (ready.previewingPauseId != null) {
+            clipPlayer.pause()
+            clipPlayer.restorePreviousBoundsIfTemporary()
+            syncPlayerPauseSkipsForActiveClip()
+        }
+        emitReadyTightenPausesState(clip, analysis, sensitivity)
+    }
+
+    fun togglePauseCutRestored(pauseId: String) {
+        val ready = _tightenPausesState.value as? TightenPausesUiState.Ready ?: return
+        val restoredSet = restoredPauseStartsByClip.getOrPut(ready.clipId) { mutableSetOf() }
+        val updatedItems = ready.items.map { item ->
+            if (item.pause.id == pauseId) {
+                val nextRestored = !item.isRestored
+                if (nextRestored) {
+                    restoredSet.add(item.pause.cutStartMs)
+                } else {
+                    restoredSet.removeAll { kotlin.math.abs(it - item.pause.cutStartMs) <= 250L }
+                }
+                item.copy(isRestored = nextRestored)
+            } else {
+                item
+            }
+        }
+        _tightenPausesState.value = ready.copy(items = updatedItems)
+    }
+
+    fun togglePreviewPauseCut(pauseId: String? = null) {
+        val ready = _tightenPausesState.value as? TightenPausesUiState.Ready ?: return
+        if (ready.items.isEmpty()) return
+        val targetItem = if (pauseId != null) {
+            ready.items.find { it.pause.id == pauseId }
+        } else {
+            ready.items.firstOrNull { !it.isRestored } ?: ready.items.firstOrNull()
+        } ?: return
+
+        if (ready.previewingPauseId == targetItem.pause.id && clipPlayer.isPlaying.value) {
+            clipPlayer.pause()
+            clipPlayer.restorePreviousBoundsIfTemporary()
+            syncPlayerPauseSkipsForActiveClip()
+            _tightenPausesState.value = ready.copy(previewingPauseId = null)
+            return
+        }
+
+        val job = currentJob.value ?: return
+        val clip = job.clips.find { it.id == ready.clipId } ?: return
+        val clipDurMs = (clip.endMs - clip.startMs).coerceAtLeast(100L)
+        val previewStart = clip.startMs + (targetItem.pause.cutStartMs - 2_000L).coerceAtLeast(0L)
+        val previewEnd = clip.startMs + (targetItem.pause.cutEndMs + 2_000L).coerceAtMost(clipDurMs)
+        val skipRange = if (!targetItem.isRestored) {
+            (clip.startMs + targetItem.pause.cutStartMs)..(clip.startMs + targetItem.pause.cutEndMs)
+        } else {
+            null
+        }
+        _tightenPausesState.value = ready.copy(previewingPauseId = targetItem.pause.id)
+        clipPlayer.playTemporaryWindow(
+            startMs = previewStart,
+            endMs = previewEnd,
+            skipRange = skipRange
+        )
+    }
+
+    fun retryTightenPauses() {
+        val err = _tightenPausesState.value as? TightenPausesUiState.Error ?: return
+        cachedPauseAudioAnalysisByClip.remove(err.clipId)
+        openTightenPausesForClip(err.clipId)
+    }
+
+    fun skipTightenPauses() {
+        pauseAnalysisJob?.cancel()
+        pauseAnalysisJob = null
+        clipPlayer.pause()
+        clipPlayer.restorePreviousBoundsIfTemporary()
+        syncPlayerPauseSkipsForActiveClip()
+        _tightenPausesState.value = TightenPausesUiState.Hidden
+    }
+
+    fun applyTightenPausesCuts() {
+        val ready = _tightenPausesState.value as? TightenPausesUiState.Ready ?: return
+        val job = currentJob.value ?: return
+        val targetClip = job.clips.find { it.id == ready.clipId } ?: return
+
+        clipPlayer.pause()
+        clipPlayer.restorePreviousBoundsIfTemporary()
+
+        val selectedCuts = PauseDetector.normalizeCuts(
+            ready.items
+                .filter { !it.isRestored }
+                .map { item ->
+                    PauseCutEdit(
+                        id = item.pause.id,
+                        startMs = item.pause.cutStartMs,
+                        endMs = item.pause.cutEndMs
+                    )
+                }
+        )
+
+        if (selectedCuts.isEmpty()) {
+            _tightenPausesState.value = TightenPausesUiState.Hidden
+            syncPlayerPauseSkipsForActiveClip()
+            return
+        }
+
+        val undoStack = pauseCutUndoByClip.getOrPut(targetClip.id) { ArrayDeque() }
+        if (undoStack.size >= 20) undoStack.removeFirst()
+        undoStack.addLast(
+            PauseCutUndoSnapshot(
+                words = targetClip.words,
+                pauseCuts = targetClip.pauseCuts,
+                hasManualEdits = targetClip.hasManualTranscriptEdits,
+                geminiAnalysis = targetClip.geminiAnalysis
+            )
+        )
+
+        val shiftedWords = PauseDetector.shiftWordsForPauseCuts(targetClip.words, selectedCuts)
+        val remappedAnalysis = TranscriptSuggestionRemapper.remap(
+            oldAllWords = targetClip.words,
+            newAllWords = shiftedWords,
+            oldAnalysis = targetClip.geminiAnalysis
+        )
+
+        val updatedClips = job.clips.map { c ->
+            if (c.id == targetClip.id) {
+                c.copy(
+                    words = shiftedWords,
+                    pauseCuts = selectedCuts,
+                    geminiAnalysis = remappedAnalysis,
+                    renderedSettingsHash = null
+                )
+            } else {
+                c
+            }
+        }
+        val updatedJob = job.copy(clips = updatedClips)
+        jobRepository.updateJobAndPersistImmediately(updatedJob)
+        val updatedClip = updatedClips.find { it.id == targetClip.id }
+        refreshPauseUndoFlags(updatedClip)
+        clipPlayer.setPauseCutSkips(
+            selectedCuts.map { cut -> (targetClip.startMs + cut.startMs)..(targetClip.startMs + cut.endMs) }
+        )
+        clipPlayer.seekTo(targetClip.startMs)
+        _tightenPausesState.value = TightenPausesUiState.Hidden
+        if (_clipTranscriptionState.value !is ClipTranscriptionState.Running) {
+            _clipTranscriptionState.value = buildSuccessStateForJob(updatedJob)
+        }
+        _paritySavedMessage.value = "${selectedCuts.size} pause cut${if (selectedCuts.size == 1) "" else "s"} applied"
+    }
+
+    fun undoPauseCuts(clipId: String? = null) {
+        val job = currentJob.value ?: return
+        val targetId = clipId ?: job.activeClipId.ifBlank { job.clips.firstOrNull()?.id } ?: return
+        val undoStack = pauseCutUndoByClip[targetId] ?: return
+        if (undoStack.isEmpty()) return
+        val snapshot = undoStack.removeLast()
+
+        val updatedClips = job.clips.map { c ->
+            if (c.id == targetId) {
+                c.copy(
+                    words = snapshot.words,
+                    pauseCuts = snapshot.pauseCuts,
+                    hasManualTranscriptEdits = snapshot.hasManualEdits,
+                    geminiAnalysis = snapshot.geminiAnalysis,
+                    renderedSettingsHash = null
+                )
+            } else {
+                c
+            }
+        }
+        val updatedJob = job.copy(clips = updatedClips)
+        jobRepository.updateJobAndPersistImmediately(updatedJob)
+        val restoredClip = updatedClips.find { it.id == targetId }
+        refreshPauseUndoFlags(restoredClip)
+        if (restoredClip != null) {
+            clipPlayer.setPauseCutSkips(
+                restoredClip.pauseCuts.map { cut -> (restoredClip.startMs + cut.startMs)..(restoredClip.startMs + cut.endMs) }
+            )
+        }
+        if (_clipTranscriptionState.value !is ClipTranscriptionState.Running) {
+            _clipTranscriptionState.value = buildSuccessStateForJob(updatedJob)
+        }
+        _paritySavedMessage.value = "Pause cuts undone"
     }
 
     fun suggestHookTitleForClip(clipId: String) {
@@ -6767,7 +7555,10 @@ class MainViewModel internal constructor(
                 activeClipId = newClip.id,
                 clips = listOf(newClip),
                 settings = JobSettings(
-                    captionSettings = CaptionSettings(mode = _defaultTranscriptionMode.value)
+                    captionSettings = CaptionSettings(
+                        mode = _defaultTranscriptionMode.value,
+                        quality = whisperModelManager.selectedModelId.value
+                    )
                 )
             )
             jobRepository.updateJobAndPersistImmediately(newJob)
@@ -6866,7 +7657,10 @@ class MainViewModel internal constructor(
                 activeClipId = firstClip.id,
                 clips = batchClips,
                 settings = JobSettings(
-                    captionSettings = CaptionSettings(mode = _defaultTranscriptionMode.value)
+                    captionSettings = CaptionSettings(
+                        mode = _defaultTranscriptionMode.value,
+                        quality = whisperModelManager.selectedModelId.value
+                    )
                 )
             )
             jobRepository.updateJobAndPersistImmediately(newJob)

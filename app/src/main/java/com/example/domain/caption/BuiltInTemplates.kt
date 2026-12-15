@@ -22,6 +22,135 @@ import com.example.util.FontRepository
  */
 object BuiltInTemplates {
 
+    const val BUILD_UP_FADE_ID = "build_up_fade"
+    const val BUILD_UP_FADE_RED_COLOR = 0xFFFF3B30L
+    const val BUILD_UP_FADE_GREEN_COLOR = 0xFF22C55EL
+
+    val PLAIN_PHRASE = CaptionTemplate(
+        id = "plain_phrase",
+        name = "Plain Phrase",
+        fontRef = FontRef.INTER_BOLD,
+        fontSize = 0.046f,
+        allCaps = true,
+        textColor = 0xFFFFFFFF,
+        highlightColor = 0xFFFFFFFF,
+        outlineColor = 0xFF000000,
+        outlineWidth = 0.005f,
+        shadow = true,
+        shadowSoft = true,
+        shadowBlurRatio = 0.005f,
+        shadowDyRatio = 0.003f,
+        shadowOpacity = 0.80f,
+        box = null,
+        activeWord = ActiveWordMode.NONE,
+        groupEntry = GroupEntryAnimation.NONE,
+        entryMs = 0L,
+        exitAnimation = ExitAnimation.NONE,
+        exitMs = 0L,
+        maxWords = 6,
+        maxLines = 2,
+        groupMode = CaptionGroupMode.PHRASE,
+        wordReveal = WordRevealMode.ALL_AT_ONCE,
+        wordEntry = WordEntryAnimation.NONE,
+        activePopScale = 1.0f,
+        activeOvershootScale = 1.0f,
+        wobbleDeg = 0f,
+        defaultPositionY = 0.32f,
+        variantA = CaptionStyleOverrides(
+            textColor = 0xFFFFFFFF,
+            outlineColor = 0xFF000000
+        ),
+        variantB = CaptionStyleOverrides(
+            textColor = 0xFFFFFFFF,
+            outlineColor = 0xFF16181D
+        )
+    )
+
+    val PHRASE_HIGHLIGHT = CaptionTemplate(
+        id = "phrase_highlight",
+        name = "Phrase Highlight",
+        fontRef = FontRef.INTER_BOLD,
+        fontSize = 0.046f,
+        allCaps = true,
+        textColor = 0xFFFFFFFF,
+        highlightColor = 0xFFFFD400,
+        outlineColor = 0xFF000000,
+        outlineWidth = 0.005f,
+        shadow = true,
+        shadowSoft = true,
+        shadowBlurRatio = 0.005f,
+        shadowDyRatio = 0.003f,
+        shadowOpacity = 0.80f,
+        box = null,
+        activeWord = ActiveWordMode.COLOR,
+        groupEntry = GroupEntryAnimation.NONE,
+        entryMs = 0L,
+        exitAnimation = ExitAnimation.NONE,
+        exitMs = 0L,
+        maxWords = 6,
+        maxLines = 2,
+        groupMode = CaptionGroupMode.PHRASE,
+        wordReveal = WordRevealMode.ALL_AT_ONCE,
+        wordEntry = WordEntryAnimation.NONE,
+        activePopScale = 1.0f,
+        activeOvershootScale = 1.0f,
+        wobbleDeg = 0f,
+        defaultPositionY = 0.32f,
+        variantA = CaptionStyleOverrides(
+            textColor = 0xFFFFFFFF,
+            highlightColor = 0xFFFFD400,
+            outlineColor = 0xFF000000
+        ),
+        variantB = CaptionStyleOverrides(
+            textColor = 0xFFFFFFFF,
+            highlightColor = 0xFFFFE14A,
+            outlineColor = 0xFF000000
+        )
+    )
+
+    val PHRASE_BOX = CaptionTemplate(
+        id = "phrase_box",
+        name = "Phrase Box",
+        fontRef = FontRef.INTER_BOLD,
+        fontSize = 0.046f,
+        allCaps = true,
+        textColor = 0xFFFFFFFF,
+        highlightColor = 0xFFFFFFFF,
+        outlineColor = 0x00000000,
+        outlineWidth = 0f,
+        shadow = false,
+        box = CaptionBox(
+            color = 0xFF000000,
+            cornerRadius = 0.012f,
+            paddingHorizontal = 0.024f,
+            paddingVertical = 0.010f,
+            mode = BackgroundMode.ROUNDED_BOX,
+            opacity = 1.0f
+        ),
+        activeWord = ActiveWordMode.NONE,
+        groupEntry = GroupEntryAnimation.NONE,
+        entryMs = 0L,
+        exitAnimation = ExitAnimation.NONE,
+        exitMs = 0L,
+        maxWords = 6,
+        maxLines = 2,
+        groupMode = CaptionGroupMode.PHRASE,
+        wordReveal = WordRevealMode.ALL_AT_ONCE,
+        wordEntry = WordEntryAnimation.NONE,
+        activePopScale = 1.0f,
+        activeOvershootScale = 1.0f,
+        wobbleDeg = 0f,
+        defaultPositionY = 0.32f,
+        variantA = CaptionStyleOverrides(
+            textColor = 0xFFFFFFFF,
+            box = BoxOverride(enabled = true, color = 0xFF000000, opacity = 1.0f, mode = BackgroundMode.ROUNDED_BOX)
+        ),
+        variantB = CaptionStyleOverrides(
+            textColor = 0xFFFFFFFF,
+            box = BoxOverride(enabled = true, color = 0xFF16181D, opacity = 0.95f, mode = BackgroundMode.ROUNDED_BOX)
+        )
+    )
+
     val CREATOR_CLEAN = CaptionTemplate(
         id = "creator_clean",
         name = "Creator Clean",
@@ -1412,6 +1541,61 @@ object BuiltInTemplates {
         )
     )
 
+    val BUILD_UP_FADE = CaptionTemplate(
+        id = BUILD_UP_FADE_ID,
+        name = "Build-up fade",
+        fontRef = FontRef.MONTSERRAT_EXTRABOLD,
+        fontSize = 0.056f,
+        sizeUsesFrameWidth = true,
+        allCaps = true,
+        textColor = 0xFFFFFFFF,
+        highlightColor = BUILD_UP_FADE_RED_COLOR,
+        outlineColor = 0xFF000000,
+        outlineWidth = 0.011f,
+        outlineRatioOfFontSize = 0.15f,
+        shadow = true,
+        shadowSoft = true,
+        shadowBlurRatio = 0.006f,
+        shadowDxRatio = 0f,
+        shadowDyRatio = 0.004f,
+        shadowOpacity = 0.70f,
+        box = null,
+        activeWord = ActiveWordMode.COLOR,
+        groupEntry = GroupEntryAnimation.NONE,
+        entryMs = 0L,
+        exitAnimation = ExitAnimation.FADE,
+        exitMs = 100L,
+        minWords = 1,
+        maxWords = 4,
+        maxLines = 1,
+        maxWidthFraction = 0.88f,
+        pauseSplitMs = 350L,
+        allowOneWordPhrase = true,
+        groupMode = CaptionGroupMode.FEW_WORDS,
+        wordReveal = WordRevealMode.WORD_BY_WORD,
+        wordEntry = WordEntryAnimation.FADE,
+        wordFadeInDurMs = 100L,
+        entryStartScale = 0.90f,
+        groupLeadInMs = 0L,
+        exitHoldMs = 300L,
+        exitFadeMs = 100L,
+        instantExitNextPhrase = true,
+        defaultPositionY = 0.72f,
+        samplePhrase = "MY NAME IS NORVIDASS",
+        variantA = CaptionStyleOverrides(
+            textColor = 0xFFFFFFFF,
+            highlightColor = BUILD_UP_FADE_RED_COLOR,
+            emphasisColor = BUILD_UP_FADE_RED_COLOR,
+            outlineColor = 0xFF000000
+        ),
+        variantB = CaptionStyleOverrides(
+            textColor = 0xFFFFFFFF,
+            highlightColor = BUILD_UP_FADE_GREEN_COLOR,
+            emphasisColor = BUILD_UP_FADE_GREEN_COLOR,
+            outlineColor = 0xFF000000
+        )
+    )
+
     // Compatibility aliases for existing saved projects & legacy tests
     @Deprecated("Use CALM_SINGLE_WORD", ReplaceWith("CALM_SINGLE_WORD"))
     val SINGLE_WORD_CALM: CaptionTemplate = CALM_SINGLE_WORD
@@ -1444,16 +1628,18 @@ object BuiltInTemplates {
     val EDITORIAL: CaptionTemplate = EDITORIAL_ITALIC
 
     /**
-     * Built-in caption templates in Clip Farm (16 original + 12 exact PDF spec templates = 28).
+     * Built-in caption templates in Clip Farm (16 original + 12 exact PDF spec templates + Build-up fade = 29).
      */
     val TEMPLATES: List<CaptionTemplate> = listOf(
+        PLAIN_PHRASE,
+        PHRASE_HIGHLIGHT,
+        PHRASE_BOX,
         CREATOR_CLEAN,
         BOLD_OUTLINE,
         BOXED_HIGHLIGHT,
         KARAOKE,
         POP_SCALE,
         NEON_GLOW,
-        GRADIENT_FILL,
         MINIMAL_LOWERCASE,
         IMPACT_CAPS,
         STACKED_KEY_WORD,
@@ -1466,20 +1652,22 @@ object BuiltInTemplates {
         YELLOW_WORD_HIGHLIGHT,
         ROUNDED_POP_WORD,
         CYAN_HEAVY_CAPS,
-        GREEN_BOX_HIGHLIGHT,
         NEON_YELLOW_WORD,
-        TYPEWRITER_YELLOW_CURSOR,
         CHROME_GLOW_REVEAL,
         RED_GLITCH_SPOTLIGHT,
         BLUR_IN_HEAVY_WORD,
         HANDWRITTEN_UNDERLINE,
         BOUNCY_BLACK_WORD,
-        NAVY_ON_WHITE_HALO
+        NAVY_ON_WHITE_HALO,
+        BUILD_UP_FADE
     )
 
     val ALL_TEMPLATES: List<CaptionTemplate> = TEMPLATES
 
     private val LEGACY_ID_ALIASES = mapOf(
+        "gradient_fill" to BOLD_OUTLINE,
+        "green_box_highlight" to BOXED_HIGHLIGHT,
+        "typewriter_yellow_cursor" to TYPEWRITER,
         "classic_subtitle" to CREATOR_CLEAN,
         "mystery_reveal" to CREATOR_CLEAN,
         "headline_pro" to CREATOR_CLEAN,
@@ -1508,6 +1696,29 @@ object BuiltInTemplates {
 
     fun variantDefaults(template: CaptionTemplate, variantId: String): CaptionStyleOverrides {
         return if (variantId.equals("B", ignoreCase = true)) template.variantB else template.variantA
+    }
+
+    fun variantLookDefaults(template: CaptionTemplate, variantId: String): CaptionStyleOverrides {
+        val raw = variantDefaults(template, variantId)
+        return raw.copy(
+            entryAnimation = null,
+            exitAnimation = null,
+            wordReveal = null,
+            wordEntry = null,
+            animationSpeed = null,
+            highlightTransition = null,
+            motionEffectId = null,
+            motionIntensity = null,
+            maxWordsPerGroup = null,
+            positionX = null,
+            positionY = null,
+            syncMs = null,
+            lineSpacing = null,
+            showPunctuation = null,
+            removePunctuation = null,
+            templateMotionEnabled = null,
+            templateMotionStrength = null
+        )
     }
 
     /**

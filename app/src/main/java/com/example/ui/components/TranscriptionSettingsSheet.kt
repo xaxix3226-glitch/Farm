@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -35,6 +36,7 @@ import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.SignalCellularAlt
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -52,6 +54,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -94,6 +97,7 @@ fun TranscriptionSettingsSheet(
     onDownloadModel: (String) -> Unit,
     onDeleteModel: (String) -> Unit,
     onSelectModel: (String) -> Unit,
+    onCancelDownload: (String) -> Unit = { modelManager.cancelDownload(it) },
     onDismiss: () -> Unit,
     sheetState: SheetState,
     promptNotice: String? = null,
@@ -115,9 +119,13 @@ fun TranscriptionSettingsSheet(
     val downloadStates by modelManager.downloadStates.collectAsState()
     val activeDownloadIds by modelManager.activeDownloadIds.collectAsState()
     val downloadedModelIds by modelManager.downloadedModelIds.collectAsState()
-    val isSelectedDownloaded = downloadedModelIds.contains(selectedModelId)
+    val selectedModel = modelManager.findModel(selectedModelId)
+    val isSelectedDownloaded = downloadedModelIds.contains(selectedModel.id)
     val isAnyDownloadRunning = activeDownloadIds.isNotEmpty() ||
         downloadStates.values.any { it is ModelDownloadState.Downloading || it is ModelDownloadState.Verifying }
+
+    var showModelPickerSheet by remember { mutableStateOf(false) }
+    var lastTouchedModelId by remember { mutableStateOf<String?>(null) }
 
     var micPermissionError by remember { mutableStateOf<String?>(null) }
     val micPermissionLauncher = rememberLauncherForActivityResult(
@@ -521,33 +529,218 @@ fun TranscriptionSettingsSheet(
             Spacer(modifier = Modifier.height(10.dp))
 
             Text(
-                text = "On-Device Whisper Models (Download via Mobile Data or Wi-Fi)",
+                text = "On-Device Whisper Model",
                 fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = TextSecondary
             )
             Spacer(modifier = Modifier.height(6.dp))
 
-            // Model choice cards
-            modelManager.availableModels.forEach { model ->
-                val isSelected = model.id == selectedModelId
-                val isDownloaded = downloadedModelIds.contains(model.id)
-                val modelSizeBytes = modelManager.getModelSizeBytes(model.id)
-                val activeStateForCard = downloadStates[model.id] ?: ModelDownloadState.Idle
-
-                ModelSelectionCard(
-                    model = model,
-                    isSelected = isSelected,
-                    isDownloaded = isDownloaded,
-                    modelSizeBytes = modelSizeBytes,
-                    downloadState = activeStateForCard,
-                    isAnyDownloadRunning = isAnyDownloadRunning,
-                    onSelect = { onSelectModel(model.id) },
-                    onDownload = { onDownloadModel(model.id) },
-                    onDelete = { onDeleteModel(model.id) }
-                )
-                Spacer(modifier = Modifier.height(8.dp))
+            // Compact Selected Model Card
+            val selectedDiskBytes = if (isSelectedDownloaded) modelManager.getModelSizeBytes(selectedModel.id) else 0L
+            val selectedDisplaySize = modelManager.formatModelSizeMb(
+                if (selectedDiskBytes > 0L) selectedDiskBytes else selectedModel.estimatedSizeBytes
+            )
+            val activeDownloadEntry = downloadStates.entries.firstOrNull { (_, state) ->
+                state is ModelDownloadState.Downloading || state is ModelDownloadState.Verifying
+            } ?: activeDownloadIds.firstOrNull()?.let { id ->
+                id to (downloadStates[id] ?: ModelDownloadState.Downloading(0f, 0L, modelManager.findModel(id).estimatedSizeBytes))
+            }?.let { pair ->
+                object : Map.Entry<String, ModelDownloadState> {
+                    override val key: String = pair.first
+                    override val value: ModelDownloadState = pair.second
+                }
             }
+            val prioritizedErrorId = lastTouchedModelId?.takeIf { downloadStates[it] is ModelDownloadState.Error }
+                ?: selectedModel.id.takeIf { downloadStates[it] is ModelDownloadState.Error }
+                ?: downloadStates.entries.firstOrNull { it.value is ModelDownloadState.Error }?.key
+            val prioritizedErrorState = prioritizedErrorId?.let { downloadStates[it] as? ModelDownloadState.Error }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Raised)
+                    .border(1.dp, DividerColor, RoundedCornerShape(12.dp))
+                    .padding(12.dp)
+                    .testTag("selected_whisper_model_card"),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = selectedModel.displayName,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = TextPrimary,
+                                modifier = Modifier.testTag("selected_whisper_model_name")
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (isSelectedDownloaded) selectedDisplaySize else "~$selectedDisplaySize",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = TextSecondary,
+                                modifier = Modifier.testTag("selected_whisper_model_size")
+                            )
+                            if (isSelectedDownloaded) {
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Icon(
+                                    imageVector = Icons.Default.CheckCircle,
+                                    contentDescription = "Downloaded",
+                                    tint = Accent,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = if (isSelectedDownloaded) {
+                                "${selectedModel.speedNote} • Downloaded"
+                            } else {
+                                "${selectedModel.speedNote} • Not downloaded"
+                            },
+                            fontSize = 11.sp,
+                            color = TextSecondary
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = { showModelPickerSheet = true },
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("change_whisper_model_button")
+                    ) {
+                        Text(
+                            text = "Change",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Accent
+                        )
+                    }
+                }
+
+                if (activeDownloadEntry != null) {
+                    val downloadingModel = modelManager.findModel(activeDownloadEntry.key)
+                    val dlState = activeDownloadEntry.value
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            when (dlState) {
+                                is ModelDownloadState.Downloading -> {
+                                    LinearProgressIndicator(
+                                        progress = { dlState.progressFraction },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(6.dp)
+                                            .clip(RoundedCornerShape(3.dp)),
+                                        color = Accent,
+                                        trackColor = Surface
+                                    )
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    val dlMb = dlState.bytesDownloaded / (1024 * 1024)
+                                    val totMb = if (dlState.totalBytes > 0L) dlState.totalBytes / (1024 * 1024) else downloadingModel.estimatedSizeBytes / (1024 * 1024)
+                                    Text(
+                                        text = "Downloading ${downloadingModel.displayName}: ${(dlState.progressFraction * 100).toInt()}% ($dlMb / $totMb MB)",
+                                        fontSize = 11.sp,
+                                        color = Accent
+                                    )
+                                }
+                                is ModelDownloadState.Verifying -> {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        CircularProgressIndicator(color = Accent, modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Verifying ${downloadingModel.displayName}...", fontSize = 11.sp, color = Accent)
+                                    }
+                                }
+                                else -> Unit
+                            }
+                        }
+
+                        OutlinedButton(
+                            onClick = { onCancelDownload(downloadingModel.id) },
+                            shape = RoundedCornerShape(8.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag("selected_card_cancel_download_button")
+                        ) {
+                            Text("Cancel", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                        }
+                    }
+                } else if (prioritizedErrorId != null && prioritizedErrorState != null) {
+                    val failedModel = modelManager.findModel(prioritizedErrorId)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Surface)
+                            .border(1.dp, ErrorRed.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Default.Error, contentDescription = null, tint = ErrorRed, modifier = Modifier.size(16.dp))
+                        Text(
+                            text = "${failedModel.displayName}: ${prioritizedErrorState.message}",
+                            fontSize = 11.sp,
+                            color = ErrorRed,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (prioritizedErrorState.canRetry) {
+                            OutlinedButton(
+                                onClick = {
+                                    lastTouchedModelId = failedModel.id
+                                    if (modelManager.isModelDownloaded(failedModel.id)) {
+                                        modelManager.clearModelError(failedModel.id)
+                                        onSelectModel(failedModel.id)
+                                    } else {
+                                        onDownloadModel(failedModel.id)
+                                    }
+                                },
+                                enabled = !isAnyDownloadRunning,
+                                shape = RoundedCornerShape(8.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .testTag("selected_card_retry_button")
+                            ) {
+                                Text("Retry", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Accent)
+                            }
+                        }
+                    }
+                } else if (!isSelectedDownloaded && onContinuePendingAction == null) {
+                    Button(
+                        onClick = {
+                            lastTouchedModelId = selectedModel.id
+                            onDownloadModel(selectedModel.id)
+                        },
+                        enabled = !isAnyDownloadRunning,
+                        shape = RoundedCornerShape(8.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = OnAccent),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("selected_card_download_button")
+                    ) {
+                        Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Download ${selectedModel.displayName} (~$selectedDisplaySize)", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
 
             if (transcriptionMode == TranscriptionMode.ONLINE_CLOUD && !hasTranscriptionKey) {
                 Column(
@@ -680,9 +873,8 @@ fun TranscriptionSettingsSheet(
                         }
                     }
                 } else {
-                    val selectedDisplayName = modelManager.availableModels
-                        .find { it.id == selectedModelId }?.displayName ?: selectedModelId
-                    val selectedModelState = downloadStates[selectedModelId] ?: ModelDownloadState.Idle
+                    val selectedDisplayName = selectedModel.displayName
+                    val selectedModelState = downloadStates[selectedModel.id] ?: ModelDownloadState.Idle
                     val isDownloadingSelected = selectedModelState is ModelDownloadState.Downloading ||
                         selectedModelState is ModelDownloadState.Verifying
                     Column(
@@ -711,7 +903,10 @@ fun TranscriptionSettingsSheet(
                         ) {
                             if (!isDownloadingSelected) {
                                 Button(
-                                    onClick = { onDownloadModel(selectedModelId) },
+                                    onClick = {
+                                        lastTouchedModelId = selectedModel.id
+                                        onDownloadModel(selectedModel.id)
+                                    },
                                     enabled = !isAnyDownloadRunning,
                                     shape = RoundedCornerShape(10.dp),
                                     colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = OnAccent),
@@ -760,18 +955,138 @@ fun TranscriptionSettingsSheet(
             }
         }
     }
+
+    if (showModelPickerSheet) {
+        val pickerSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        WhisperModelPickerBottomSheet(
+            modelManager = modelManager,
+            selectedModelId = selectedModel.id,
+            downloadedModelIds = downloadedModelIds,
+            downloadStates = downloadStates,
+            isAnyDownloadRunning = isAnyDownloadRunning,
+            sheetState = pickerSheetState,
+            onSelectDownloadedModel = { modelId ->
+                lastTouchedModelId = modelId
+                modelManager.clearModelError(modelId)
+                onSelectModel(modelId)
+                showModelPickerSheet = false
+            },
+            onDownloadModel = { modelId ->
+                lastTouchedModelId = modelId
+                onDownloadModel(modelId)
+            },
+            onCancelDownload = { modelId ->
+                onCancelDownload(modelId)
+            },
+            onDeleteModel = { modelId ->
+                onDeleteModel(modelId)
+            },
+            onDismiss = { showModelPickerSheet = false }
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun WhisperModelPickerBottomSheet(
+    modelManager: WhisperModelManager,
+    selectedModelId: String,
+    downloadedModelIds: Set<String>,
+    downloadStates: Map<String, ModelDownloadState>,
+    isAnyDownloadRunning: Boolean,
+    sheetState: SheetState,
+    onSelectDownloadedModel: (String) -> Unit,
+    onDownloadModel: (String) -> Unit,
+    onCancelDownload: (String) -> Unit,
+    onDeleteModel: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = Surface,
+        dragHandle = null
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 12.dp)
+                .testTag("whisper_model_picker_sheet")
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "Choose Whisper Model",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TextPrimary
+                )
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("whisper_model_picker_close_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Close model chooser",
+                        tint = TextSecondary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            modelManager.availableModels.forEach { model ->
+                val isSelected = model.id == selectedModelId
+                val isDownloaded = downloadedModelIds.contains(model.id)
+                val modelSizeBytes = modelManager.getModelSizeBytes(model.id)
+                val sizeLabel = modelManager.formatModelSizeMb(
+                    if (isDownloaded && modelSizeBytes > 0L) modelSizeBytes else model.estimatedSizeBytes
+                )
+                val activeState = downloadStates[model.id] ?: ModelDownloadState.Idle
+
+                ModelSelectionCard(
+                    model = model,
+                    sizeLabel = sizeLabel,
+                    isSelected = isSelected,
+                    isDownloaded = isDownloaded,
+                    downloadState = activeState,
+                    isAnyDownloadRunning = isAnyDownloadRunning,
+                    onSelect = {
+                        if (isDownloaded) {
+                            onSelectDownloadedModel(model.id)
+                        } else if (!isAnyDownloadRunning) {
+                            onDownloadModel(model.id)
+                        }
+                    },
+                    onDownload = { onDownloadModel(model.id) },
+                    onCancelDownload = { onCancelDownload(model.id) },
+                    onDelete = { onDeleteModel(model.id) }
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+            }
+        }
+    }
 }
 
 @Composable
 fun ModelSelectionCard(
     model: WhisperModelInfo,
+    sizeLabel: String = "${(model.estimatedSizeBytes / (1024 * 1024)).coerceAtLeast(1)} MB",
     isSelected: Boolean,
     isDownloaded: Boolean,
-    modelSizeBytes: Long,
     downloadState: ModelDownloadState,
     isAnyDownloadRunning: Boolean = false,
     onSelect: () -> Unit,
     onDownload: () -> Unit,
+    onCancelDownload: () -> Unit = {},
     onDelete: () -> Unit
 ) {
     Box(
@@ -788,77 +1103,156 @@ fun ModelSelectionCard(
             .padding(12.dp)
             .testTag("model_card_${model.id}")
     ) {
-        Column {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     Text(
                         text = model.displayName,
-                        fontSize = 13.sp,
+                        fontSize = 14.sp,
                         fontWeight = FontWeight.Bold,
                         color = if (isSelected) Accent else TextPrimary
                     )
                     if (isDownloaded) {
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Icon(Icons.Default.CheckCircle, contentDescription = "Downloaded", tint = Accent, modifier = Modifier.size(14.dp))
-                    }
-                }
-
-                if (isDownloaded) {
-                    Text(
-                        text = "Downloaded • ${(modelSizeBytes / (1024 * 1024)).coerceAtLeast(1)} MB",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = Accent
-                    )
-                } else {
-                    Text(
-                        text = "Not downloaded • ~${(model.estimatedSizeBytes / (1024 * 1024))} MB",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = TextSecondary
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(4.dp))
-
-            Text(
-                text = model.speedNote,
-                fontSize = 11.sp,
-                color = TextSecondary
-            )
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            when (downloadState) {
-                is ModelDownloadState.Downloading -> {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        LinearProgressIndicator(
-                            progress = { downloadState.progressFraction },
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .height(6.dp)
-                                .clip(RoundedCornerShape(3.dp)),
-                            color = Accent,
-                            trackColor = Surface
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(Accent.copy(alpha = 0.14f))
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                .testTag("model_downloaded_badge_${model.id}")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.CheckCircle,
+                                contentDescription = "Downloaded",
+                                tint = Accent,
+                                modifier = Modifier.size(12.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "Downloaded",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Accent
+                            )
+                        }
+                    }
+                    if (isSelected) {
                         Text(
-                            text = "Downloading: ${(downloadState.progressFraction * 100).toInt()}% (${(downloadState.bytesDownloaded / (1024 * 1024))} MB)",
-                            fontSize = 11.sp,
+                            text = "Active",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
                             color = Accent
                         )
                     }
                 }
+
+                Text(
+                    text = if (isDownloaded) sizeLabel else "~$sizeLabel",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (isDownloaded) Accent else TextSecondary
+                )
+            }
+
+            Text(
+                text = model.speedNote,
+                fontSize = 12.sp,
+                color = TextSecondary
+            )
+
+            if (!model.warningNote.isNullOrBlank()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Amber.copy(alpha = 0.12f))
+                        .border(1.dp, Amber.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                        .testTag("model_warning_${model.id}"),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Warning,
+                        contentDescription = null,
+                        tint = Amber,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = model.warningNote,
+                        fontSize = 11.sp,
+                        color = Amber,
+                        lineHeight = 14.sp
+                    )
+                }
+            }
+
+            when (downloadState) {
+                is ModelDownloadState.Downloading -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            LinearProgressIndicator(
+                                progress = { downloadState.progressFraction },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(3.dp)),
+                                color = Accent,
+                                trackColor = Surface
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            val dlMb = downloadState.bytesDownloaded / (1024 * 1024)
+                            val totMb = if (downloadState.totalBytes > 0L) downloadState.totalBytes / (1024 * 1024) else model.estimatedSizeBytes / (1024 * 1024)
+                            Text(
+                                text = "Downloading: ${(downloadState.progressFraction * 100).toInt()}% ($dlMb / $totMb MB)",
+                                fontSize = 11.sp,
+                                color = Accent
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onCancelDownload,
+                            shape = RoundedCornerShape(8.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag("cancel_download_model_${model.id}")
+                        ) {
+                            Text("Cancel", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                        }
+                    }
+                }
                 is ModelDownloadState.Verifying -> {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        CircularProgressIndicator(color = Accent, modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Verifying model integrity...", fontSize = 11.sp, color = Accent)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(color = Accent, modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Verifying model integrity...", fontSize = 11.sp, color = Accent)
+                        }
+                        OutlinedButton(
+                            onClick = onCancelDownload,
+                            shape = RoundedCornerShape(8.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag("cancel_download_model_${model.id}")
+                        ) {
+                            Text("Cancel", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                        }
                     }
                 }
                 is ModelDownloadState.Error -> {
@@ -878,12 +1272,18 @@ fun ModelSelectionCard(
                         if (downloadState.canRetry) {
                             Spacer(modifier = Modifier.width(8.dp))
                             OutlinedButton(
-                                onClick = onDownload,
+                                onClick = {
+                                    if (isDownloaded) {
+                                        onSelect()
+                                    } else {
+                                        onDownload()
+                                    }
+                                },
                                 enabled = !isAnyDownloadRunning,
                                 shape = RoundedCornerShape(8.dp),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                                 modifier = Modifier
-                                    .minimumInteractiveComponentSize()
+                                    .defaultMinSize(minHeight = 48.dp)
                                     .testTag("retry_download_model_${model.id}")
                             ) {
                                 Text(
@@ -909,7 +1309,7 @@ fun ModelSelectionCard(
                                 colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = OnAccent),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                                 modifier = Modifier
-                                    .minimumInteractiveComponentSize()
+                                    .defaultMinSize(minHeight = 48.dp)
                                     .testTag("download_model_${model.id}")
                             ) {
                                 Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(14.dp))
@@ -922,7 +1322,7 @@ fun ModelSelectionCard(
                                 shape = RoundedCornerShape(8.dp),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                                 modifier = Modifier
-                                    .minimumInteractiveComponentSize()
+                                    .defaultMinSize(minHeight = 48.dp)
                                     .testTag("delete_model_${model.id}")
                             ) {
                                 Icon(Icons.Default.Delete, contentDescription = null, tint = ErrorRed, modifier = Modifier.size(14.dp))

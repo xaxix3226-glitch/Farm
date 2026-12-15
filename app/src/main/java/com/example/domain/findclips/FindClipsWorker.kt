@@ -548,8 +548,44 @@ class FindClipsWorker(
                 )
             }
 
-            val ctxPtr = WhisperNative.initContext(modelFile.absolutePath)
+            var loadOom: OutOfMemoryError? = null
+            val ctxPtr = try {
+                WhisperNative.initContext(modelFile.absolutePath)
+            } catch (oom: OutOfMemoryError) {
+                loadOom = oom
+                0L
+            }
             if (ctxPtr == 0L) {
+                val resolvedModelId = modelManager.findModel(whisperModelId).id
+                val isMedium = resolvedModelId == WhisperModelManager.MODEL_ID_MEDIUM
+                val availRamBytes = modelManager.getAvailableRamBytes()
+                val isMemoryFailure = loadOom != null || (
+                    isMedium && (
+                        modelManager.isLowMemoryDevice() ||
+                            availRamBytes in 1L until WhisperProvider.MEDIUM_MIN_AVAILABLE_RAM_BYTES ||
+                            WhisperProvider.hasValidGgmlHeader(modelFile)
+                        )
+                    )
+                if (isMemoryFailure) {
+                    val causeDetail = loadOom?.localizedMessage?.takeIf { it.isNotBlank() }
+                        ?: "insufficient free memory"
+                    val msg = if (isMedium) {
+                        "Not enough memory to load Medium model ($causeDetail). Switched back to Small."
+                    } else {
+                        "Not enough memory to load speech model ($causeDetail)."
+                    }
+                    modelManager.recordModelError(resolvedModelId, msg, canRetry = true)
+                    if (isMedium) {
+                        modelManager.selectModel(WhisperModelManager.MODEL_ID_SMALL, persist = true)
+                        throw com.example.domain.WhisperModelMemoryException(
+                            modelId = resolvedModelId,
+                            fallbackModelId = WhisperModelManager.MODEL_ID_SMALL,
+                            message = msg,
+                            cause = loadOom
+                        )
+                    }
+                    throw IllegalStateException(msg, loadOom)
+                }
                 modelFile.delete()
                 modelManager.markModelCorruptedAndRemoved(whisperModelId)
                 throw IllegalStateException("Speech model file was corrupted and removed. Please download it again.")

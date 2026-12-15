@@ -129,6 +129,7 @@ fun TemplatesTabStripContent(
     onDismissNotice: () -> Unit,
     onTranscribeNow: () -> Unit,
     onAddManualWords: () -> Unit,
+    onSelectBuildUpEmphasisColor: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -415,6 +416,46 @@ fun TemplatesTabStripContent(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
+                                } else if (tpl.id == BuiltInTemplates.BUILD_UP_FADE_ID) {
+                                    val isGreenGrad = CaptionCustomizationPresets.isBuildUpFadeGreen(
+                                        if (isSelected) (activeOverrides.emphasisColor ?: activeOverrides.highlightColor) else tpl.highlightColor
+                                    )
+                                    val gradColors = if (isGreenGrad) {
+                                        listOf(Color(0xFF4ADE80), Color(0xFF0A5C28))
+                                    } else {
+                                        listOf(Color(0xFFFF5252), Color(0xFF8E0000))
+                                    }
+                                    val sampleTokens = tpl.samplePhrase.split(" ").filter { it.isNotBlank() }.take(4)
+                                    val countToShow = ((animStep % 5) + 1).coerceAtMost(sampleTokens.size)
+                                    val shownTokens = sampleTokens.take(countToShow)
+                                    val longestIdx = shownTokens.indices.maxByOrNull { shownTokens[it].length } ?: 0
+                                    val annotated = buildAnnotatedString {
+                                        shownTokens.forEachIndexed { sIdx, sTok ->
+                                            if (sIdx > 0) append(" ")
+                                            val isLongest = sIdx == longestIdx
+                                            val spanStyle = if (isLongest) {
+                                                SpanStyle(
+                                                    brush = androidx.compose.ui.graphics.Brush.verticalGradient(gradColors),
+                                                    fontWeight = FontWeight.Black
+                                                )
+                                            } else {
+                                                SpanStyle(
+                                                    color = Color.White,
+                                                    fontWeight = FontWeight.Black
+                                                )
+                                            }
+                                            withStyle(spanStyle) {
+                                                append(sTok.uppercase())
+                                            }
+                                        }
+                                    }
+                                    Text(
+                                        text = annotated,
+                                        fontFamily = FontFamily(typeface),
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 } else {
                                     val annotated = buildAnnotatedString {
                                         formattedTokens.take(2).forEachIndexed { idx, tok ->
@@ -453,6 +494,130 @@ fun TemplatesTabStripContent(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
+                        }
+                    }
+                }
+
+                if (activeTemplate.id == BuiltInTemplates.BUILD_UP_FADE_ID) {
+                    val isGreen = remember(activeOverrides.emphasisColor, activeOverrides.highlightColor) {
+                        CaptionCustomizationPresets.isBuildUpFadeGreen(
+                            activeOverrides.emphasisColor ?: activeOverrides.highlightColor
+                        )
+                    }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Raised)
+                            .border(1.dp, DividerColor, RoundedCornerShape(12.dp))
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "EMPHASIS COLOR",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = TextSecondary,
+                                letterSpacing = 0.8.sp
+                            )
+                            Text(
+                                text = if (isGreen) "Green gradient" else "Red gradient (Default)",
+                                fontSize = 11.sp,
+                                color = if (isGreen) Color(0xFF4ADE80) else Color(0xFFFF5252),
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            val redSelected = !isGreen
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (redSelected) Ground else com.example.ui.theme.Surface,
+                                border = BorderStroke(
+                                    if (redSelected) 2.dp else 1.dp,
+                                    if (redSelected) Color(0xFFFF4D4D) else DividerColor
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { onSelectBuildUpEmphasisColor(false) }
+                                    .testTag("buildup_emphasis_red")
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(horizontal = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(20.dp)
+                                            .clip(RoundedCornerShape(5.dp))
+                                            .background(
+                                                androidx.compose.ui.graphics.Brush.verticalGradient(
+                                                    listOf(Color(0xFFFF5252), Color(0xFF8E0000))
+                                                )
+                                            )
+                                    )
+                                    Text(
+                                        text = "Red",
+                                        fontSize = 13.sp,
+                                        fontWeight = if (redSelected) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (redSelected) TextPrimary else TextSecondary
+                                    )
+                                }
+                            }
+
+                            val greenSelected = isGreen
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (greenSelected) Ground else com.example.ui.theme.Surface,
+                                border = BorderStroke(
+                                    if (greenSelected) 2.dp else 1.dp,
+                                    if (greenSelected) Color(0xFF4ADE80) else DividerColor
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { onSelectBuildUpEmphasisColor(true) }
+                                    .testTag("buildup_emphasis_green")
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(horizontal = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(20.dp)
+                                            .clip(RoundedCornerShape(5.dp))
+                                            .background(
+                                                androidx.compose.ui.graphics.Brush.verticalGradient(
+                                                    listOf(Color(0xFF4ADE80), Color(0xFF0A5C28))
+                                                )
+                                            )
+                                    )
+                                    Text(
+                                        text = "Green",
+                                        fontSize = 13.sp,
+                                        fontWeight = if (greenSelected) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (greenSelected) TextPrimary else TextSecondary
+                                    )
+                                }
+                            }
                         }
                     }
                 }

@@ -413,3 +413,143 @@ object ClipTimelineMath {
         return chosenStep to buckets.distinct()
     }
 }
+
+data class TimelineRulerTick(
+    val sourceMs: Long,
+    val displayMs: Long,
+    val isMajor: Boolean
+)
+
+/**
+ * Total kept duration across all active [segments].
+ */
+fun ClipTimelineMath.totalKeptDurationMs(
+    segments: List<TimelineSegment>,
+    fallbackTotalDurationMs: Long = 0L
+): Long {
+    if (segments.isEmpty()) return fallbackTotalDurationMs.coerceAtLeast(0L)
+    return segments.sumOf { it.durationMs }.coerceAtLeast(0L)
+}
+
+/**
+ * Converts an internal source timestamp [sourceMs] to CapCut-style display time:
+ * - Single kept segment: `sourceMs - seg.startMs` (clamped to `0..seg.durationMs`).
+ * - Multiple kept segments: total kept duration strictly before [sourceMs].
+ */
+fun ClipTimelineMath.sourceToDisplayMs(
+    sourceMs: Long,
+    segments: List<TimelineSegment>
+): Long {
+    if (segments.isEmpty()) return sourceMs.coerceAtLeast(0L)
+    val sorted = if (segments.size <= 1) segments else segments.sortedBy { it.startMs }
+    var accumulatedMs = 0L
+    for (seg in sorted) {
+        if (sourceMs <= seg.startMs) {
+            return accumulatedMs
+        }
+        if (sourceMs < seg.endMs) {
+            return accumulatedMs + (sourceMs - seg.startMs)
+        }
+        accumulatedMs += seg.durationMs
+    }
+    return accumulatedMs
+}
+
+private val RULER_MAJOR_STEPS_MS = longArrayOf(
+    200L, 500L, 1_000L, 2_000L, 5_000L, 10_000L, 15_000L,
+    30_000L, 60_000L, 120_000L, 300_000L, 600_000L, 1_800_000L, 3_600_000L
+)
+
+fun ClipTimelineMath.chooseRulerStepMs(
+    visibleSpanMs: Long,
+    maxMajorTicks: Int = 6
+): Pair<Long, Long> {
+    val safeSpan = visibleSpanMs.coerceAtLeast(200L)
+    val safeMax = maxMajorTicks.coerceAtLeast(2)
+    val major = RULER_MAJOR_STEPS_MS.firstOrNull { candidate ->
+        safeSpan.toDouble() / candidate.toDouble() <= safeMax.toDouble()
+    } ?: RULER_MAJOR_STEPS_MS.last()
+
+    val minor = when (major) {
+        200L -> 100L
+        500L -> 100L
+        1_000L -> 500L
+        2_000L -> 1_000L
+        5_000L -> 1_000L
+        10_000L -> 2_000L
+        15_000L -> 5_000L
+        30_000L -> 10_000L
+        60_000L -> 15_000L
+        120_000L -> 30_000L
+        300_000L -> 60_000L
+        600_000L -> 120_000L
+        else -> (major / 2L).coerceAtLeast(100L)
+    }
+    return major to minor
+}
+
+/**
+ * Builds ruler ticks in display time mapped onto each kept segment's source coordinates.
+ * Deleted gaps are skipped so the ruler counts continuously across kept parts starting at 0:00.
+ */
+fun ClipTimelineMath.computeDisplayRulerTicks(
+    segments: List<TimelineSegment>,
+    visibleStartSourceMs: Long,
+    visibleEndSourceMs: Long,
+    visibleSpanMs: Long,
+    fallbackTotalDurationMs: Long
+): Pair<Long, List<TimelineRulerTick>> {
+    val safeTotal = fallbackTotalDurationMs.coerceAtLeast(MIN_SEGMENT_MS)
+    val effectiveSegments = if (segments.isEmpty()) {
+        listOf(TimelineSegment("fallback", 0L, safeTotal))
+    } else {
+        segments.sortedBy { it.startMs }
+    }
+    val (majorStep, minorStep) = chooseRulerStepMs(visibleSpanMs)
+    val ticks = mutableListOf<TimelineRulerTick>()
+    var segDisplayStart = 0L
+
+    for (idx in effectiveSegments.indices) {
+        val seg = effectiveSegments[idx]
+        val segDisplayEnd = segDisplayStart + seg.durationMs
+        if (seg.endMs >= visibleStartSourceMs && seg.startMs <= visibleEndSourceMs && seg.durationMs > 0L) {
+            val clampedStartSrc = maxOf(visibleStartSourceMs, seg.startMs)
+            val clampedEndSrc = minOf(visibleEndSourceMs, seg.endMs)
+            val visDispStart = segDisplayStart + (clampedStartSrc - seg.startMs)
+            val visDispEnd = segDisplayStart + (clampedEndSrc - seg.startMs)
+
+            var d = (visDispStart / minorStep) * minorStep
+            if (d < segDisplayStart) d += minorStep
+            while (d <= visDispEnd) {
+                if (d in segDisplayStart..segDisplayEnd) {
+                    val srcMs = seg.startMs + (d - segDisplayStart)
+                    ticks.add(
+                        TimelineRulerTick(
+                            sourceMs = srcMs,
+                            displayMs = d,
+                            isMajor = (d % majorStep == 0L)
+                        )
+                    )
+                }
+                d += minorStep
+            }
+
+            if (idx == effectiveSegments.lastIndex &&
+                visDispEnd == segDisplayEnd &&
+                segDisplayEnd % majorStep != 0L
+            ) {
+                ticks.add(
+                    TimelineRulerTick(
+                        sourceMs = seg.endMs,
+                        displayMs = segDisplayEnd,
+                        isMajor = true
+                    )
+                )
+            }
+        }
+        segDisplayStart = segDisplayEnd
+    }
+
+    return majorStep to ticks
+}
+

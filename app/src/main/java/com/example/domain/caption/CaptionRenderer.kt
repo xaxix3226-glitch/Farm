@@ -18,18 +18,24 @@ import android.util.LruCache
 import androidx.core.graphics.ColorUtils
 import com.example.domain.model.ActiveWordMode
 import com.example.domain.model.BackgroundMode
+import com.example.domain.model.CaptionBehaviorSettings
 import com.example.domain.model.CaptionGroupMode
 import com.example.domain.model.CaptionSettings
 import com.example.domain.model.CaptionStyleOverrides
 import com.example.domain.model.CaptionTemplate
+import com.example.domain.model.ExitAnimation
+import com.example.domain.model.GroupEntryAnimation
 import com.example.domain.model.HookPositionPreset
 import com.example.domain.model.HookTitle
 import com.example.domain.model.ManualBreaks
 import com.example.domain.model.TextCard
 import com.example.domain.model.TextCardStyle
 import com.example.domain.model.Word
+import com.example.domain.model.WordEntryAnimation
 import com.example.domain.transcription.ProfanityFilter
 import com.example.domain.transcription.TranscriptionLanguages
+import com.example.util.AppErrorReporter
+import com.example.util.AppErrorSeverity
 import com.example.util.FontRepository
 import java.text.BreakIterator
 import java.util.Locale
@@ -128,12 +134,10 @@ object CaptionRenderer {
     }
 
     private var lastWordsHash: Int = 0
-    private var lastTemplateId: String? = null
+    private var lastBehaviorHash: Int = 0
     private var lastManualBreaksHash: Int = 0
-    private var lastSyncMs: Long = 0L
-    private var lastMaxWords: Int = 0
     private var lastIs916: Boolean = false
-    private var lastRemovePunct: Boolean = true
+    private var lastIsBuildUpFade: Boolean = false
     private var cachedGroups: List<CaptionGroup> = emptyList()
 
     private val layoutCache = LruCache<Int, ComputedCaptionLayout>(24)
@@ -251,7 +255,10 @@ object CaptionRenderer {
         val curveAmount: Float = 0f,
         val haloColor: Long = 0xFFFFFFFFL,
         val autoContrastApplied: Boolean = false,
-        val isRtl: Boolean = false
+        val isRtl: Boolean = false,
+        val isBuildUpFade: Boolean = false,
+        val buildUpFadeGradTop: Long? = null,
+        val buildUpFadeGradBot: Long? = null
     )
 
     fun computeOverlapFraction(a: RectF?, b: RectF?): Float {
@@ -279,7 +286,8 @@ object CaptionRenderer {
     fun clearCache() {
         cachedGroups = emptyList()
         lastWordsHash = 0
-        lastTemplateId = null
+        lastBehaviorHash = 0
+        lastIsBuildUpFade = false
         layoutCache.evictAll()
         emojiRunsCache.evictAll()
     }
@@ -586,11 +594,64 @@ object CaptionRenderer {
         return sum
     }
 
+    fun applyTemplateMotion(
+        template: CaptionTemplate,
+        settings: CaptionSettings,
+        overrides: CaptionStyleOverrides? = null
+    ): CaptionTemplate {
+        val enabled = overrides?.templateMotionEnabled ?: settings.templateMotionEnabled ?: true
+        val strengthRaw = overrides?.templateMotionStrength ?: settings.templateMotionStrength ?: 100f
+        val strength = (strengthRaw.coerceIn(0f, 100f)) / 100f
+
+        if (!enabled || strength <= 0f) {
+            return template.copy(
+                wordEntry = WordEntryAnimation.NONE,
+                groupEntry = GroupEntryAnimation.NONE,
+                entryMs = 0L,
+                activePopScale = 1.0f,
+                activeOvershootScale = 1.0f,
+                wobbleDeg = 0f,
+                wobbleMs = 0L,
+                wordSlideUpPx = 0f,
+                entryStartScale = 1.0f,
+                entryBounce = false
+            )
+        }
+
+        if (strength >= 1.0f) {
+            return template
+        }
+
+        return template.copy(
+            activePopScale = 1.0f + (template.activePopScale - 1.0f) * strength,
+            activeOvershootScale = 1.0f + (template.activeOvershootScale - 1.0f) * strength,
+            entryStartScale = 1.0f + (template.entryStartScale - 1.0f) * strength,
+            wordSlideUpPx = template.wordSlideUpPx * strength,
+            wobbleDeg = template.wobbleDeg * strength
+        )
+    }
+
+    private fun applyBehaviorMotion(behavior: CaptionBehaviorSettings): CaptionBehaviorSettings {
+        val strength = (behavior.templateMotionStrength.coerceIn(0f, 100f)) / 100f
+        return if (!behavior.templateMotionEnabled || strength <= 0f) {
+            behavior.copy(
+                groupEntry = GroupEntryAnimation.NONE,
+                wordEntry = WordEntryAnimation.NONE,
+                entryMs = 0L,
+                exitAnimation = ExitAnimation.NONE,
+                exitMs = 0L
+            )
+        } else {
+            behavior
+        }
+    }
+
     internal fun computeLineMetrics(
         lineWords: List<RenderWord>,
         wordSpacingEm: Float,
         template: CaptionTemplate? = null,
-        resolvedActiveWordMode: ActiveWordMode = ActiveWordMode.COLOR
+        resolvedActiveWordMode: ActiveWordMode = ActiveWordMode.COLOR,
+        wordSpacingPercent: Int? = null
     ): Triple<Float, Float, Float> {
         if (lineWords.isEmpty()) return Triple(0f, 0f, 0f)
         val maxWord = lineWords.maxBy { it.fontSizePx }
@@ -626,14 +687,25 @@ object CaptionRenderer {
         }
 
         val minGap = maxOf(measuredSpace, 0.28f * maxLineFontSize) + animExtraGap
-        val clampedWordSpacing = wordSpacingEm.coerceIn(-0.10f, 0.60f)
-        val gap = if (clampedWordSpacing >= 0f) {
-            minGap + clampedWordSpacing * maxLineFontSize
+        val gap = if (wordSpacingPercent != null) {
+            val pct = wordSpacingPercent.coerceIn(-100, 100)
+            if (pct < 0) {
+                // At 0: minGap; at -100: 0 (adjacent words touch exactly); linear scale between -100 and 0
+                minGap * (1f + pct / 100f)
+            } else {
+                // From 0 to +100: add up to 0.6 em on top of the normal gap
+                minGap + (pct / 100f) * (0.60f * maxLineFontSize)
+            }
         } else {
-            maxOf(
-                measuredSpace * 0.5f + animExtraGap,
+            val clampedWordSpacing = wordSpacingEm.coerceIn(-0.10f, 0.60f)
+            if (clampedWordSpacing >= 0f) {
                 minGap + clampedWordSpacing * maxLineFontSize
-            )
+            } else {
+                maxOf(
+                    measuredSpace * 0.5f + animExtraGap,
+                    minGap + clampedWordSpacing * maxLineFontSize
+                )
+            }
         }
         val wordsWidthSum = lineWords.sumOf { it.width.toDouble() }.toFloat()
         val totalWidth = if (lineWords.size <= 1) {
@@ -657,40 +729,32 @@ object CaptionRenderer {
         frameW: Int,
         frameH: Int,
         manualBreaks: ManualBreaks = ManualBreaks(),
-        overrides: CaptionStyleOverrides? = null
+        overrides: CaptionStyleOverrides? = null,
+        clipBehavior: CaptionBehaviorSettings? = null
     ): RectF? {
         if (frameW <= 0 || frameH <= 0 || !settings.enabled) return null
         val visibleWords = words.filter { !it.outsideClip }
         if (visibleWords.isEmpty()) return null
         val is916 = frameH > frameW
-        val effectiveSyncMs = overrides?.syncMs ?: settings.syncMs
-        val effectiveMaxWords = if (template.groupMode == CaptionGroupMode.SINGLE_WORD) {
-            1
-        } else if (template.usesPdfTimingSpec) {
-            (overrides?.maxWordsPerGroup ?: template.maxWords)
-                .coerceIn(template.minWords.coerceIn(1, 5), template.maxWords.coerceIn(1, 5))
-        } else {
-            (overrides?.maxWordsPerGroup ?: settings.wordsPerCaption).coerceIn(2, 4)
-        }
-        val effTemplate = if (effectiveMaxWords != template.maxWords) {
-            template.copy(maxWords = effectiveMaxWords)
-        } else template
-        val removePunct = settings.isRemovePunctuationEnabled(overrides, template.defaultShowPunctuation)
+        val resolvedBehavior = settings.resolveBehavior(overrides = overrides, clipBehavior = clipBehavior)
+        val effBehavior = applyBehaviorMotion(resolvedBehavior)
         val groups = CaptionGrouper.group(
             words = visibleWords,
-            template = effTemplate,
+            template = template,
             manualBreaks = manualBreaks,
-            syncMs = effectiveSyncMs,
+            syncMs = effBehavior.syncMs,
             is916 = is916,
-            wordsPerCaption = effectiveMaxWords,
-            removePunctuation = removePunct
+            wordsPerCaption = effBehavior.wordsPerCaption,
+            removePunctuation = effBehavior.removePunctuation,
+            behavior = effBehavior
         )
         val activeGroup = CaptionGrouper.findActiveGroup(groups, timeMs) ?: groups.firstOrNull() ?: return null
         val timeline = CaptionTimeline.wordStatesAt(
             group = activeGroup,
             template = template,
             overrides = overrides,
-            timeMs = activeGroup.startMs + ((activeGroup.endMs - activeGroup.startMs) / 2L)
+            timeMs = activeGroup.startMs + ((activeGroup.endMs - activeGroup.startMs) / 2L),
+            behavior = effBehavior
         )
         val layout = computeCaptionLayout(
             context = context,
@@ -702,12 +766,13 @@ object CaptionRenderer {
             settings = settings,
             overrides = overrides,
             frameW = frameW,
-            frameH = frameH
+            frameH = frameH,
+            behavior = effBehavior
         ) ?: return null
 
         val maxLineW = layout.lines.maxOfOrNull { it.totalWidth } ?: 0f
-        val posX = overrides?.positionX ?: settings.positionX
-        val posY = overrides?.positionY ?: template.defaultPositionY ?: settings.positionY
+        val posX = effBehavior.positionX
+        val posY = effBehavior.positionY
         val halfW = (maxLineW * 0.5f / frameW.toFloat()).coerceIn(0.05f, 0.48f)
         val bgExtraV = if (layout.bgMode != BackgroundMode.NONE) layout.bgPadVPx else 0f
         val halfH = ((layout.totalBlockHeight * 0.5f + bgExtraV) / frameH.toFloat()).coerceIn(0.025f, 0.48f)
@@ -742,114 +807,129 @@ object CaptionRenderer {
         backgroundLuminance: Float? = null,
         reportMissingFonts: Boolean = true,
         clipDurationMs: Long? = null,
-        lowFpsFallback: Boolean = false
+        lowFpsFallback: Boolean = false,
+        clipBehavior: CaptionBehaviorSettings? = null
     ) {
         if (frameW <= 0 || frameH <= 0) return
 
-        val resolvedEdgeSoftness = (overrides?.edgeSoftness ?: template.defaultEdgeSoftness).coerceIn(0f, 100f)
-        if (resolvedEdgeSoftness > 0.5f && settings.enabled) {
-            val activeCard = textCards.find { it.enabled && timeMs in it.startMs..(it.startMs + it.durationMs) }
-            if (activeCard == null) {
-                val visibleWords = words.filter { !it.outsideClip }
-                val resolvedCaptionPosY = overrides?.positionY ?: template.defaultPositionY ?: settings.positionY
-                val captionNorm = if (visibleWords.isNotEmpty()) {
-                    computeCaptionBoundingBoxNorm(
-                        context = context,
-                        words = words,
-                        template = template,
-                        settings = settings,
-                        timeMs = timeMs,
-                        frameW = frameW,
-                        frameH = frameH,
-                        manualBreaks = manualBreaks,
-                        overrides = overrides
-                    )
-                } else null
-                val captionAvoidPx = captionNorm?.let {
-                    var topNorm = it.top
-                    var botNorm = it.bottom
-                    if (hookTitle != null && HookTitleRenderer.isVisibleAt(hookTitle, timeMs, clipDurationMs) &&
-                        hookTitle.positionPreset == HookPositionPreset.TOP &&
-                        resolvedCaptionPosY < 0.30f
-                    ) {
-                        val shiftedCenter = (HookTitleRenderer.resolveSafePositionY(hookTitle, resolvedCaptionPosY, true) + 0.11f).coerceIn(0.28f, 0.90f)
-                        val halfH = (it.bottom - it.top) * 0.5f
-                        topNorm = (shiftedCenter - halfH).coerceIn(0f, 1f)
-                        botNorm = (shiftedCenter + halfH).coerceIn(0f, 1f)
+        try {
+            val resolvedEdgeSoftness = (overrides?.edgeSoftness ?: template.defaultEdgeSoftness).coerceIn(0f, 100f)
+            if (resolvedEdgeSoftness > 0.5f && settings.enabled) {
+                val activeCard = textCards.find { it.enabled && timeMs in it.startMs..(it.startMs + it.durationMs) }
+                if (activeCard == null) {
+                    val visibleWords = words.filter { !it.outsideClip }
+                    val resolvedBehavior = settings.resolveBehavior(overrides = overrides, clipBehavior = clipBehavior)
+                    val resolvedCaptionPosY = resolvedBehavior.positionY
+                    val captionNorm = if (visibleWords.isNotEmpty()) {
+                        computeCaptionBoundingBoxNorm(
+                            context = context,
+                            words = words,
+                            template = template,
+                            settings = settings,
+                            timeMs = timeMs,
+                            frameW = frameW,
+                            frameH = frameH,
+                            manualBreaks = manualBreaks,
+                            overrides = overrides,
+                            clipBehavior = clipBehavior
+                        )
+                    } else null
+                    val captionAvoidPx = captionNorm?.let {
+                        var topNorm = it.top
+                        var botNorm = it.bottom
+                        if (hookTitle != null && HookTitleRenderer.isVisibleAt(hookTitle, timeMs, clipDurationMs) &&
+                            hookTitle.positionPreset == HookPositionPreset.TOP &&
+                            resolvedCaptionPosY < 0.30f
+                        ) {
+                            val shiftedCenter = (HookTitleRenderer.resolveSafePositionY(hookTitle, resolvedCaptionPosY, true) + 0.11f).coerceIn(0.28f, 0.90f)
+                            val halfH = (it.bottom - it.top) * 0.5f
+                            topNorm = (shiftedCenter - halfH).coerceIn(0f, 1f)
+                            botNorm = (shiftedCenter + halfH).coerceIn(0f, 1f)
+                        }
+                        RectF(it.left * frameW, topNorm * frameH, it.right * frameW, botNorm * frameH)
                     }
-                    RectF(it.left * frameW, topNorm * frameH, it.right * frameW, botNorm * frameH)
-                }
-                val drawnHookBounds = if (hookTitle != null && hookTitle.enabled) {
-                    HookTitleRenderer.drawHookTitleAndGetBounds(
-                        context = context,
-                        canvas = canvas,
-                        hookTitle = hookTitle,
-                        timeMs = timeMs,
-                        frameW = frameW,
-                        frameH = frameH,
-                        captionPosY = resolvedCaptionPosY,
-                        captionsEnabled = visibleWords.isNotEmpty(),
-                        captionAvoidRectPx = captionAvoidPx,
-                        clipDurationMs = clipDurationMs
-                    )
-                } else null
-                if (visibleWords.isNotEmpty()) {
-                    var layer = offscreenLayerLocal.get()
-                    if (layer == null || layer.width != frameW || layer.height != frameH) {
-                        layer?.bitmap?.recycle()
-                        layer = OffscreenBlurLayer(frameW, frameH)
-                        offscreenLayerLocal.set(layer)
+                    val drawnHookBounds = if (hookTitle != null && hookTitle.enabled) {
+                        HookTitleRenderer.drawHookTitleAndGetBounds(
+                            context = context,
+                            canvas = canvas,
+                            hookTitle = hookTitle,
+                            timeMs = timeMs,
+                            frameW = frameW,
+                            frameH = frameH,
+                            captionPosY = resolvedCaptionPosY,
+                            captionsEnabled = visibleWords.isNotEmpty(),
+                            captionAvoidRectPx = captionAvoidPx,
+                            clipDurationMs = clipDurationMs
+                        )
+                    } else null
+                    if (visibleWords.isNotEmpty()) {
+                        var layer = offscreenLayerLocal.get()
+                        if (layer == null || layer.width != frameW || layer.height != frameH) {
+                            layer?.bitmap?.recycle()
+                            layer = OffscreenBlurLayer(frameW, frameH)
+                            offscreenLayerLocal.set(layer)
+                        }
+                        layer.canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+                        drawCaptionsDirect(
+                            context = context,
+                            canvas = layer.canvas,
+                            words = words,
+                            template = template,
+                            settings = settings,
+                            timeMs = timeMs,
+                            frameW = frameW,
+                            frameH = frameH,
+                            selectedWordIndices = selectedWordIndices,
+                            manualBreaks = manualBreaks,
+                            overrides = overrides,
+                            textCards = emptyList(),
+                            hookTitle = hookTitle?.takeIf { false },
+                            backgroundLuminance = backgroundLuminance,
+                            reportMissingFonts = reportMissingFonts,
+                            externalHookAvoidRectPx = drawnHookBounds,
+                            clipDurationMs = clipDurationMs,
+                            lowFpsFallback = lowFpsFallback,
+                            clipBehavior = clipBehavior
+                        )
+                        val refH = frameW * REFERENCE_ASPECT_9_16
+                        val blurRadiusPx = (refH * (resolvedEdgeSoftness / 100f) * 0.0085f).roundToInt().coerceIn(1, 16)
+                        applyBoxGaussianApproxInPlace(layer, blurRadiusPx)
+                        canvas.drawBitmap(layer.bitmap, 0f, 0f, bitmapBlitPaint)
                     }
-                    layer.canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
-                    drawCaptionsDirect(
-                        context = context,
-                        canvas = layer.canvas,
-                        words = words,
-                        template = template,
-                        settings = settings,
-                        timeMs = timeMs,
-                        frameW = frameW,
-                        frameH = frameH,
-                        selectedWordIndices = selectedWordIndices,
-                        manualBreaks = manualBreaks,
-                        overrides = overrides,
-                        textCards = emptyList(),
-                        hookTitle = hookTitle?.takeIf { false },
-                        backgroundLuminance = backgroundLuminance,
-                        reportMissingFonts = reportMissingFonts,
-                        externalHookAvoidRectPx = drawnHookBounds,
-                        clipDurationMs = clipDurationMs,
-                        lowFpsFallback = lowFpsFallback
-                    )
-                    val refH = frameW * REFERENCE_ASPECT_9_16
-                    val blurRadiusPx = (refH * (resolvedEdgeSoftness / 100f) * 0.0085f).roundToInt().coerceIn(1, 16)
-                    applyBoxGaussianApproxInPlace(layer, blurRadiusPx)
-                    canvas.drawBitmap(layer.bitmap, 0f, 0f, bitmapBlitPaint)
+                    return
                 }
-                return
             }
-        }
 
-        drawCaptionsDirect(
-            context = context,
-            canvas = canvas,
-            words = words,
-            template = template,
-            settings = settings,
-            timeMs = timeMs,
-            frameW = frameW,
-            frameH = frameH,
-            selectedWordIndices = selectedWordIndices,
-            manualBreaks = manualBreaks,
-            overrides = overrides,
-            textCards = textCards,
-            hookTitle = hookTitle,
-            backgroundLuminance = backgroundLuminance,
-            reportMissingFonts = reportMissingFonts,
-            externalHookAvoidRectPx = null,
-            clipDurationMs = clipDurationMs,
-            lowFpsFallback = lowFpsFallback
-        )
+            drawCaptionsDirect(
+                context = context,
+                canvas = canvas,
+                words = words,
+                template = template,
+                settings = settings,
+                timeMs = timeMs,
+                frameW = frameW,
+                frameH = frameH,
+                selectedWordIndices = selectedWordIndices,
+                manualBreaks = manualBreaks,
+                overrides = overrides,
+                textCards = textCards,
+                hookTitle = hookTitle,
+                backgroundLuminance = backgroundLuminance,
+                reportMissingFonts = reportMissingFonts,
+                externalHookAvoidRectPx = null,
+                clipDurationMs = clipDurationMs,
+                lowFpsFallback = lowFpsFallback,
+                clipBehavior = clipBehavior
+            )
+        } catch (t: Throwable) {
+            AppErrorReporter.report(
+                source = "CaptionRenderer.drawCaptions",
+                throwable = t,
+                userMessage = "Caption render failed: ${t.localizedMessage ?: t.javaClass.simpleName}",
+                severity = AppErrorSeverity.ERROR,
+                showBanner = true
+            )
+        }
     }
 
     /**
@@ -971,7 +1051,8 @@ object CaptionRenderer {
         reportMissingFonts: Boolean = true,
         externalHookAvoidRectPx: RectF? = null,
         clipDurationMs: Long? = null,
-        lowFpsFallback: Boolean = false
+        lowFpsFallback: Boolean = false,
+        clipBehavior: CaptionBehaviorSettings? = null
     ) {
         if (frameW <= 0 || frameH <= 0) return
 
@@ -982,7 +1063,9 @@ object CaptionRenderer {
             return
         }
 
-        val resolvedCaptionPosY = overrides?.positionY ?: template.defaultPositionY ?: settings.positionY
+        val resolvedBehavior = settings.resolveBehavior(overrides = overrides, clipBehavior = clipBehavior)
+        val effBehavior = applyBehaviorMotion(resolvedBehavior)
+        val resolvedCaptionPosY = effBehavior.positionY
         val visibleWords = words.filter { !it.outsideClip }
 
         if (!settings.enabled || visibleWords.isEmpty()) {
@@ -1004,53 +1087,34 @@ object CaptionRenderer {
         }
 
         val is916 = frameH > frameW
-        val effectiveSyncMs = overrides?.syncMs ?: settings.syncMs
-        val effectiveMaxWords = if (template.groupMode == CaptionGroupMode.SINGLE_WORD) {
-            1
-        } else if (template.usesPdfTimingSpec) {
-            (overrides?.maxWordsPerGroup ?: template.maxWords)
-                .coerceIn(template.minWords.coerceIn(1, 5), template.maxWords.coerceIn(1, 5))
-        } else {
-            (overrides?.maxWordsPerGroup ?: settings.wordsPerCaption).coerceIn(2, 4)
-        }
-        val removePunct = settings.isRemovePunctuationEnabled(overrides, template.defaultShowPunctuation)
-
+        val isBuildUpFade = template.id == BuiltInTemplates.BUILD_UP_FADE_ID
         val wordsHash = visibleWords.hashCode()
         val breaksHash = manualBreaks.hashCode()
-
-        val effTemplate = if (effectiveMaxWords != template.maxWords) {
-            template.copy(maxWords = effectiveMaxWords)
-        } else {
-            template
-        }
-        val cacheTemplateKey = "${effTemplate.id}:${effTemplate.groupMode}:${effTemplate.maxWords}:${effTemplate.maxLines}:${settings.wordsPerCaption}"
+        val behaviorHash = effBehavior.hashCode()
 
         val groups = if (wordsHash == lastWordsHash &&
-            cacheTemplateKey == lastTemplateId &&
+            behaviorHash == lastBehaviorHash &&
             breaksHash == lastManualBreaksHash &&
-            effectiveSyncMs == lastSyncMs &&
-            effectiveMaxWords == lastMaxWords &&
             is916 == lastIs916 &&
-            removePunct == lastRemovePunct
+            isBuildUpFade == lastIsBuildUpFade
         ) {
             cachedGroups
         } else {
             val computed = CaptionGrouper.group(
                 words = visibleWords,
-                template = effTemplate,
+                template = template,
                 manualBreaks = manualBreaks,
-                syncMs = effectiveSyncMs,
+                syncMs = effBehavior.syncMs,
                 is916 = is916,
-                wordsPerCaption = effectiveMaxWords,
-                removePunctuation = removePunct
+                wordsPerCaption = effBehavior.wordsPerCaption,
+                removePunctuation = effBehavior.removePunctuation,
+                behavior = effBehavior
             )
             lastWordsHash = wordsHash
-            lastTemplateId = cacheTemplateKey
+            lastBehaviorHash = behaviorHash
             lastManualBreaksHash = breaksHash
-            lastSyncMs = effectiveSyncMs
-            lastMaxWords = effectiveMaxWords
             lastIs916 = is916
-            lastRemovePunct = removePunct
+            lastIsBuildUpFade = isBuildUpFade
             cachedGroups = computed
             computed
         }
@@ -1088,20 +1152,20 @@ object CaptionRenderer {
             if (explicitOrPicked.isNotEmpty()) {
                 setOf(explicitOrPicked.first())
             } else {
-                // Pick longest non-empty word so Stacked Key Word always showcases 1 heavy key word
                 activeGroup.words.indices.maxByOrNull { activeGroup.words[it].text.length }?.let { setOf(it) } ?: emptySet()
             }
         } else {
             null
         }
 
-        // Pure deterministic timeline evaluation (preview & export share exact same output)
+        // Pure deterministic timeline evaluation driven by CaptionBehaviorSettings
         val timeline = CaptionTimeline.wordStatesAt(
             group = activeGroup,
             template = template,
             overrides = overrides,
             timeMs = timeMs,
-            keyWordIndicesInGroup = keyWordLocalIndices
+            keyWordIndicesInGroup = keyWordLocalIndices,
+            behavior = effBehavior
         )
         if (!timeline.isGroupVisible) {
             if (hookTitle != null && hookTitle.enabled) {
@@ -1137,7 +1201,8 @@ object CaptionRenderer {
             keyWordLocalIndices = keyWordLocalIndices ?: emptySet(),
             keyWordColorForGroup = keyWordColorForGroup,
             reportMissingFonts = reportMissingFonts,
-            backgroundLuminance = backgroundLuminance
+            backgroundLuminance = backgroundLuminance,
+            behavior = effBehavior
         ) ?: return
 
         val refH = frameW * REFERENCE_ASPECT_9_16
@@ -1149,8 +1214,8 @@ object CaptionRenderer {
             ?: if (template.id == "red_glitch_spotlight") (template.glitchColor ?: 0xFFFFFFFFL) else template.highlightColor
         val textAlphaMultiplier = (overrides?.textOpacity ?: 1.0f).coerceIn(0f, 1f)
 
-        // Position: overrides -> template default -> settings, clamped strictly on screen
-        val posX = overrides?.positionX ?: settings.positionX
+        // Position: strictly from resolvedBehavior, clamped on screen
+        val posX = effBehavior.positionX
         var posY = resolvedCaptionPosY
         if (hookTitle != null && HookTitleRenderer.isVisibleAt(hookTitle, timeMs, clipDurationMs) &&
             hookTitle.positionPreset == HookPositionPreset.TOP && posY < 0.30f
@@ -1730,7 +1795,8 @@ object CaptionRenderer {
         frameH: Int,
         manualBreaks: ManualBreaks = ManualBreaks(),
         overrides: CaptionStyleOverrides? = null,
-        hookTitle: HookTitle? = null
+        hookTitle: HookTitle? = null,
+        clipBehavior: CaptionBehaviorSettings? = null
     ): EmojiRenderInspection {
         if (frameW <= 0 || frameH <= 0 || !settings.enabled) {
             return EmojiRenderInspection(emptyList(), emptyList())
@@ -1738,25 +1804,17 @@ object CaptionRenderer {
         val visibleWords = words.filter { !it.outsideClip }
         if (visibleWords.isEmpty()) return EmojiRenderInspection(emptyList(), emptyList())
         val is916 = frameH > frameW
-        val effectiveSyncMs = overrides?.syncMs ?: settings.syncMs
-        val effectiveMaxWords = if (template.groupMode == CaptionGroupMode.SINGLE_WORD) {
-            1
-        } else if (template.usesPdfTimingSpec) {
-            (overrides?.maxWordsPerGroup ?: template.maxWords)
-                .coerceIn(template.minWords.coerceIn(1, 5), template.maxWords.coerceIn(1, 5))
-        } else {
-            (overrides?.maxWordsPerGroup ?: settings.wordsPerCaption).coerceIn(2, 4)
-        }
-        val effTemplate = if (effectiveMaxWords != template.maxWords) template.copy(maxWords = effectiveMaxWords) else template
-        val removePunct = settings.isRemovePunctuationEnabled(overrides, template.defaultShowPunctuation)
+        val resolvedBehavior = settings.resolveBehavior(overrides = overrides, clipBehavior = clipBehavior)
+        val effBehavior = applyBehaviorMotion(resolvedBehavior)
         val groups = CaptionGrouper.group(
             words = visibleWords,
-            template = effTemplate,
+            template = template,
             manualBreaks = manualBreaks,
-            syncMs = effectiveSyncMs,
+            syncMs = effBehavior.syncMs,
             is916 = is916,
-            wordsPerCaption = effectiveMaxWords,
-            removePunctuation = removePunct
+            wordsPerCaption = effBehavior.wordsPerCaption,
+            removePunctuation = effBehavior.removePunctuation,
+            behavior = effBehavior
         )
         val activeGroup = CaptionGrouper.findActiveGroup(groups, timeMs)
             ?: return EmojiRenderInspection(emptyList(), emptyList())
@@ -1777,7 +1835,8 @@ object CaptionRenderer {
             template = template,
             overrides = overrides,
             timeMs = timeMs,
-            keyWordIndicesInGroup = keyWordLocalIndices
+            keyWordIndicesInGroup = keyWordLocalIndices,
+            behavior = effBehavior
         )
         if (!timeline.isGroupVisible) return EmojiRenderInspection(emptyList(), emptyList())
         val layout = computeCaptionLayout(
@@ -1794,12 +1853,13 @@ object CaptionRenderer {
             typographicKeywords = pickedKeywords,
             keyWordLocalIndices = keyWordLocalIndices ?: emptySet(),
             keyWordColorForGroup = keyWordColorForGroup,
-            reportMissingFonts = false
+            reportMissingFonts = false,
+            behavior = effBehavior
         ) ?: return EmojiRenderInspection(emptyList(), emptyList())
 
         val refH = frameW * REFERENCE_ASPECT_9_16
-        val posX = overrides?.positionX ?: settings.positionX
-        var posY = overrides?.positionY ?: template.defaultPositionY ?: settings.positionY
+        val posX = effBehavior.positionX
+        var posY = effBehavior.positionY
         if (hookTitle != null && HookTitleRenderer.isVisibleAt(hookTitle, timeMs, null) &&
             hookTitle.positionPreset == HookPositionPreset.TOP && posY < 0.30f
         ) {
@@ -2482,9 +2542,15 @@ object CaptionRenderer {
         }
 
         var runX = glyphDrawX
+        val useBuildUpFadeGrad = layout.isBuildUpFade && rw.isKeyWord &&
+            layout.buildUpFadeGradTop != null && layout.buildUpFadeGradBot != null
         val activeHighlightGrad = rw.isActive && layout.highlightGradientTop != null && layout.highlightGradientBottom != null
         val usePrimaryGrad = layout.primaryGradientTop != null && layout.primaryGradientBottom != null
         val activeGradientShader = if (ws.motionColorArgb != null) null else when {
+            useBuildUpFadeGrad -> LinearGradient(
+                0f, -rw.height * 0.85f, 0f, rw.height * 0.12f,
+                layout.buildUpFadeGradTop!!.toInt(), layout.buildUpFadeGradBot!!.toInt(), Shader.TileMode.CLAMP
+            )
             activeHighlightGrad -> LinearGradient(
                 0f, -rw.height * 0.85f, 0f, rw.height * 0.12f,
                 layout.highlightGradientTop!!.toInt(), layout.highlightGradientBottom!!.toInt(), Shader.TileMode.CLAMP
@@ -2601,7 +2667,8 @@ object CaptionRenderer {
         keyWordLocalIndices: Set<Int>,
         keyWordColorForGroup: Long,
         reportMissingFonts: Boolean,
-        backgroundLuminance: Float?
+        backgroundLuminance: Float?,
+        behavior: CaptionBehaviorSettings? = null
     ): ComputedCaptionLayout? {
         val resolvedAutoContrast = overrides?.autoContrast ?: settings.autoContrast
         val resolvedTextColor = (overrides?.textColor ?: template.textColor).toInt()
@@ -2618,7 +2685,8 @@ object CaptionRenderer {
             frameH = frameH,
             selectedWordIndices = selectedWordIndices,
             needsContrastBoost = needsContrastBoost,
-            keyWordColorForGroup = keyWordColorForGroup
+            keyWordColorForGroup = keyWordColorForGroup,
+            behavior = behavior
         )
 
         val cached = layoutCache.get(cacheKey)
@@ -2642,7 +2710,8 @@ object CaptionRenderer {
             keyWordLocalIndices = keyWordLocalIndices,
             keyWordColorForGroup = keyWordColorForGroup,
             reportMissingFonts = reportMissingFonts,
-            backgroundLuminance = backgroundLuminance
+            backgroundLuminance = backgroundLuminance,
+            behavior = behavior
         ) ?: return null
 
         layoutCache.put(cacheKey, computed)
@@ -2659,12 +2728,14 @@ object CaptionRenderer {
         frameH: Int,
         selectedWordIndices: Set<Int>,
         needsContrastBoost: Boolean,
-        keyWordColorForGroup: Long
+        keyWordColorForGroup: Long,
+        behavior: CaptionBehaviorSettings? = null
     ): Int {
         var h = activeGroup.words.hashCode()
         h = 31 * h + activeGroup.startMs.hashCode()
         h = 31 * h + template.id.hashCode()
         h = 31 * h + (overrides?.hashCode() ?: 0)
+        h = 31 * h + (behavior?.hashCode() ?: 0)
         h = 31 * h + settings.templateId.hashCode()
         h = 31 * h + settings.activeVariantId.hashCode()
         h = 31 * h + (settings.fontIdOverride?.hashCode() ?: 0)
@@ -2679,8 +2750,14 @@ object CaptionRenderer {
         h = 31 * h + selectedWordIndices.hashCode()
         h = 31 * h + if (needsContrastBoost) 1 else 0
         h = 31 * h + keyWordColorForGroup.hashCode()
+        h = 31 * h + (settings.wordSpacingPercent ?: 0)
+        h = 31 * h + (overrides?.wordSpacingPercent ?: 0)
+        h = 31 * h + (if (settings.templateMotionEnabled == false) 1 else 0)
+        h = 31 * h + (settings.templateMotionStrength?.hashCode() ?: 0)
         h = 31 * h + frameW
         h = 31 * h + frameH
+        h = 31 * h + if (template.id == BuiltInTemplates.BUILD_UP_FADE_ID) 1 else 0
+        h = 31 * h + (overrides?.emphasisColor?.hashCode() ?: 0)
         return h
     }
 
@@ -2694,6 +2771,7 @@ object CaptionRenderer {
                 val freshState = timeline.wordStates.getOrNull(rw.localIndex) ?: rw.timelineState
                 val activeBaseColor = when {
                     freshState.motionColorArgb != null -> freshState.motionColorArgb
+                    cached.isBuildUpFade -> rw.inactiveColor
                     template.typewriterDoneColor != null ->
                         if (freshState.isDoneTyping) rw.inactiveColor else rw.highlightColor
                     template.multiGlowDimColor != null ->
@@ -2725,7 +2803,8 @@ object CaptionRenderer {
         keyWordLocalIndices: Set<Int> = emptySet(),
         keyWordColorForGroup: Long = 0xFFB66CFF,
         reportMissingFonts: Boolean = true,
-        backgroundLuminance: Float? = null
+        backgroundLuminance: Float? = null,
+        behavior: CaptionBehaviorSettings? = null
     ): ComputedCaptionLayout? {
         val stylePreset = CaptionCustomizationPresets.getStylePreset(overrides?.stylePresetId)
         val lookEffect = CaptionCustomizationPresets.getLookEffect(overrides?.lookEffectId)
@@ -2733,7 +2812,15 @@ object CaptionRenderer {
 
         val refH = frameW * REFERENCE_ASPECT_9_16
         val sizeBasisPx = if (template.sizeUsesFrameWidth) frameW.toFloat() else refH
+        val isBuildUpFade = template.id == BuiltInTemplates.BUILD_UP_FADE_ID
         val isStackedKeyWord = template.stackedKeyWord || template.id == "stacked_key_word" || template.id == "typographic"
+        val (buildUpFadeGradTop, buildUpFadeGradBot) = if (isBuildUpFade) {
+            CaptionCustomizationPresets.resolveBuildUpFadeGradient(
+                overrides?.emphasisColor ?: overrides?.highlightColor ?: template.highlightColor
+            )
+        } else {
+            null to null
+        }
 
         val resolvedSizeScale = (overrides?.sizeScale ?: settings.sizeScale).coerceIn(0.5f, 2.0f)
         val unshrunkBaseFontSizePx = sizeBasisPx * template.fontSize * resolvedSizeScale
@@ -2792,8 +2879,10 @@ object CaptionRenderer {
         val highlightGradBot = overrides?.highlightGradientBottom
 
         val letterSpacingEm = (overrides?.letterSpacing ?: template.defaultLetterSpacingEm).coerceIn(-0.05f, 0.30f)
-        val wordSpacingEm = (overrides?.wordSpacing ?: 0f).coerceIn(-0.10f, 0.60f)
-        val removePunctuation = settings.isRemovePunctuationEnabled(overrides, template.defaultShowPunctuation)
+        val resolvedWordSpacingPercent = overrides?.wordSpacingPercent ?: settings.wordSpacingPercent
+        val wordSpacingEm = (overrides?.wordSpacing ?: settings.wordSpacing ?: (resolvedWordSpacingPercent?.let { (it.toFloat() / 100f) * 0.60f } ?: 0f)).coerceIn(-0.10f, 0.60f)
+        val removePunctuation = behavior?.removePunctuation
+            ?: settings.isRemovePunctuationEnabled(overrides, template.defaultShowPunctuation)
         val showPunctuation = !removePunctuation
         val autoContrast = overrides?.autoContrast ?: settings.autoContrast
 
@@ -3006,13 +3095,21 @@ object CaptionRenderer {
             else -> 0xFFFFFFFFL
         }
 
-        val maxLineWidth = frameW * (template.maxWidthFraction ?: MAX_FRAME_WIDTH_FRACTION)
-        val allowSingleWordLine = template.groupMode == CaptionGroupMode.SINGLE_WORD ||
-            (overrides?.maxWordsPerGroup ?: settings.wordsPerCaption) == 1
-        val maxLines = if (allowSingleWordLine) {
+        val maxLineWidth = frameW * (if (isBuildUpFade) (template.maxWidthFraction ?: MAX_FRAME_WIDTH_FRACTION) else (behavior?.maxWidthFraction ?: template.maxWidthFraction ?: MAX_FRAME_WIDTH_FRACTION))
+        val allowSingleWordLine = if (isBuildUpFade) {
+            false
+        } else if (behavior != null) {
+            behavior.groupMode == CaptionGroupMode.SINGLE_WORD || behavior.wordsPerCaption == 1
+        } else {
+            template.groupMode == CaptionGroupMode.SINGLE_WORD ||
+                (overrides?.maxWordsPerGroup ?: settings.wordsPerCaption) == 1
+        }
+        val maxLines = if (isBuildUpFade) {
+            1
+        } else if (allowSingleWordLine) {
             if (activeGroup.words.size > 1) 2 else 1
         } else {
-            template.maxLines.coerceIn(1, 2)
+            (behavior?.maxLines ?: template.maxLines).coerceIn(1, 2)
         }
         val isRtl = TranscriptionLanguages.isRtlLanguage(settings.languageCode) ||
             activeGroup.words.any { TranscriptionLanguages.containsRtlText(it.text) }
@@ -3079,7 +3176,8 @@ object CaptionRenderer {
             } else {
                 rawCensored
             }
-            val stripAllExceptApos = template.usesPdfTimingSpec && template.stripAllPunctuationExceptApostrophes
+            val stripAllExceptApos = behavior?.stripAllPunctuationExceptApostrophes
+                ?: (template.usesPdfTimingSpec && template.stripAllPunctuationExceptApostrophes)
             val punctFormatted = formatPunctuation(censored, showPunctuation, stripQuestionAndExclamation = stripAllExceptApos)
             val effectiveCase = overrides?.textCase ?: if (template.lowercaseOnly) "LOWER" else null
             val text = if (isStackedKeyWord && !isKeyWord && overrides?.textCase == null) {
@@ -3105,17 +3203,24 @@ object CaptionRenderer {
             val resolvedWordFontId = word.style?.fontId ?: baseFontId
             val requestedWeight = overrides?.fontWeight ?: if (word.style?.bold == true) 800 else null
             val wordIsItalic = word.style?.italic ?: resolvedGroupItalic
-            val wordTypeface = if (isStackedKeyWord && overrides?.fontId == null && overrides?.fontWeight == null) {
-                if (isKeyWord) {
+            val (wordTypeface, wordFakeBold) = if (isStackedKeyWord && overrides?.fontId == null && overrides?.fontWeight == null) {
+                val tf = if (isKeyWord) {
                     FontRepository.resolveWithWeight(context, baseFontId, 800, wordIsItalic)
                 } else {
                     FontRepository.resolveWithWeight(context, "inter_medium", 500, false)
                 }
+                tf to false
+            } else if (isBuildUpFade && requestedWeight == null) {
+                val defaultWeight = FontRepository.getDefaultWeight(resolvedWordFontId)
+                if (defaultWeight < 700) {
+                    val (tf, actualWeight) = FontRepository.resolveRealWeightFont(context, resolvedWordFontId, 700, wordIsItalic)
+                    tf to (actualWeight < 700)
+                } else {
+                    FontRepository.resolveWithWeight(context, resolvedWordFontId, null, wordIsItalic) to false
+                }
             } else {
-                FontRepository.resolveWithWeight(context, resolvedWordFontId, requestedWeight, wordIsItalic)
+                FontRepository.resolveWithWeight(context, resolvedWordFontId, requestedWeight, wordIsItalic) to false
             }
-            // Rule 3: Never fake bold
-            val wordFakeBold = false
 
             val baseInactiveInt = if (template.inactiveTextOpacity < 0.99f) {
                 ColorUtils.setAlphaComponent(resolvedTextColor.toInt(), (template.inactiveTextOpacity * 255).toInt().coerceIn(0, 255))
@@ -3140,6 +3245,7 @@ object CaptionRenderer {
             val targetWordColor = when {
                 word.style?.textColor != null -> word.style.textColor.toInt()
                 wordState.motionColorArgb != null -> wordState.motionColorArgb
+                isBuildUpFade -> baseInactiveInt
                 isStackedKeyWord && isKeyWord -> keyWordColorForGroup.toInt()
                 template.typewriterDoneColor != null ->
                     if (wordState.isDoneTyping) baseInactiveInt else highlightInt
@@ -3294,7 +3400,7 @@ object CaptionRenderer {
             allowOverflowWrap: Boolean = false
         ): Pair<List<List<RenderWord>>, Boolean> {
             if (words.size == 1) {
-                val (_, _, w1) = computeLineMetrics(words, wordSpacingEm, template, resolvedActiveWordMode)
+                val (_, _, w1) = computeLineMetrics(words, wordSpacingEm, template, resolvedActiveWordMode, resolvedWordSpacingPercent)
                 return listOf(words) to (w1 <= maxLineWidth)
             }
 
@@ -3308,14 +3414,14 @@ object CaptionRenderer {
                         else -> listOf(words.subList(0, keyIdx), words.subList(keyIdx, words.size))
                     }
                     val allFit = splitLines.all { line ->
-                        val (_, _, lw) = computeLineMetrics(line, wordSpacingEm, template, resolvedActiveWordMode)
+                        val (_, _, lw) = computeLineMetrics(line, wordSpacingEm, template, resolvedActiveWordMode, resolvedWordSpacingPercent)
                         lw <= maxLineWidth
                     }
                     return splitLines to allFit
                 }
             }
 
-            val effectiveMaxLines = if (allowOverflowWrap && maxLines == 1 && words.size >= 2) 2 else maxLines
+            val effectiveMaxLines = if (!isBuildUpFade && allowOverflowWrap && maxLines == 1 && words.size >= 2) 2 else maxLines
 
             val charCap = template.maxCharsPerLineOverride
             if (charCap != null && effectiveMaxLines >= 2 && words.size >= 2) {
@@ -3335,13 +3441,13 @@ object CaptionRenderer {
                     val clampedSplit = splitIdx.coerceIn(1, words.lastIndex)
                     val l1 = words.subList(0, clampedSplit)
                     val l2 = words.subList(clampedSplit, words.size)
-                    val (_, _, w1) = computeLineMetrics(l1, wordSpacingEm, template, resolvedActiveWordMode)
-                    val (_, _, w2) = computeLineMetrics(l2, wordSpacingEm, template, resolvedActiveWordMode)
+                    val (_, _, w1) = computeLineMetrics(l1, wordSpacingEm, template, resolvedActiveWordMode, resolvedWordSpacingPercent)
+                    val (_, _, w2) = computeLineMetrics(l2, wordSpacingEm, template, resolvedActiveWordMode, resolvedWordSpacingPercent)
                     return listOf(l1, l2) to (maxOf(w1, w2) <= maxLineWidth)
                 }
             }
 
-            val (_, _, singleLineW) = computeLineMetrics(words, wordSpacingEm, template, resolvedActiveWordMode)
+            val (_, _, singleLineW) = computeLineMetrics(words, wordSpacingEm, template, resolvedActiveWordMode, resolvedWordSpacingPercent)
             val forceBalancedTwoLines = template.preferBalancedTwoLinesForThreePlusWords && words.size >= 3 && effectiveMaxLines >= 2
             if (!forceBalancedTwoLines && (singleLineW <= maxLineWidth || effectiveMaxLines == 1)) {
                 return listOf(words) to (singleLineW <= maxLineWidth)
@@ -3361,8 +3467,8 @@ object CaptionRenderer {
                     if (!allowSingleWordLine && !passAllowOrphan && words.size >= 3 && (l1.size == 1 || l2.size == 1)) {
                         continue
                     }
-                    val (_, _, w1) = computeLineMetrics(l1, wordSpacingEm, template, resolvedActiveWordMode)
-                    val (_, _, w2) = computeLineMetrics(l2, wordSpacingEm, template, resolvedActiveWordMode)
+                    val (_, _, w1) = computeLineMetrics(l1, wordSpacingEm, template, resolvedActiveWordMode, resolvedWordSpacingPercent)
+                    val (_, _, w2) = computeLineMetrics(l2, wordSpacingEm, template, resolvedActiveWordMode, resolvedWordSpacingPercent)
                     val maxW = maxOf(w1, w2)
                     val diff = abs(w1 - w2)
 
@@ -3386,23 +3492,42 @@ object CaptionRenderer {
             }
         }
 
+        val useFixedBehaviorLines = behavior != null &&
+            activeGroup.lines.isNotEmpty() &&
+            activeGroup.lines.sumOf { it.words.size } == preparedWords.size
+
+        fun sliceFixedBehaviorLines(words: List<RenderWord>): Pair<List<List<RenderWord>>, Boolean> {
+            var cursor = 0
+            val split = activeGroup.lines.map { line ->
+                val end = (cursor + line.words.size).coerceAtMost(words.size)
+                val slice = words.subList(cursor, end)
+                cursor = end
+                slice
+            }.filter { it.isNotEmpty() }
+            val allFit = split.all { line ->
+                computeLineMetrics(line, wordSpacingEm, template, resolvedActiveWordMode, resolvedWordSpacingPercent).third <= maxLineWidth
+            }
+            return split to allFit
+        }
+
         var chosenShrink = 1.0f
         var chosenLines: List<List<RenderWord>>? = null
         var step = 0
         while (true) {
             val candidateShrink = (1.0f - step * 0.05f).coerceAtLeast(MIN_AUTO_SHRINK_FACTOR)
             val candidateWords = buildRenderWords(candidateShrink, clampExtremeSingleTokenWidth = false)
-            val (candidateLines, allFit) = partitionBalancedLines(candidateWords, allowOverflowWrap = false)
+            val (candidateLines, allFit) = if (useFixedBehaviorLines) {
+                sliceFixedBehaviorLines(candidateWords)
+            } else {
+                partitionBalancedLines(candidateWords, allowOverflowWrap = false)
+            }
             chosenShrink = candidateShrink
             chosenLines = candidateLines
             if (allFit || candidateShrink <= MIN_AUTO_SHRINK_FACTOR + 0.001f) {
                 if (!allFit) {
-                    val (wrappedLines, wrappedFit) = partitionBalancedLines(candidateWords, allowOverflowWrap = true)
-                    if (wrappedFit) {
-                        chosenLines = wrappedLines
-                    } else {
-                        val worstW = wrappedLines.maxOfOrNull { line ->
-                            computeLineMetrics(line, wordSpacingEm, template, resolvedActiveWordMode).third
+                    if (useFixedBehaviorLines) {
+                        val worstW = candidateLines.maxOfOrNull { line ->
+                            computeLineMetrics(line, wordSpacingEm, template, resolvedActiveWordMode, resolvedWordSpacingPercent).third
                         } ?: maxLineWidth
                         val extraShrink = if (worstW > maxLineWidth && preparedWords.size > 1) {
                             (MIN_AUTO_SHRINK_FACTOR * (maxLineWidth / worstW) * 0.96f).coerceIn(0.42f, MIN_AUTO_SHRINK_FACTOR)
@@ -3411,7 +3536,24 @@ object CaptionRenderer {
                         }
                         chosenShrink = extraShrink
                         val clampedWords = buildRenderWords(extraShrink, clampExtremeSingleTokenWidth = true)
-                        chosenLines = partitionBalancedLines(clampedWords, allowOverflowWrap = true).first
+                        chosenLines = sliceFixedBehaviorLines(clampedWords).first
+                    } else {
+                        val (wrappedLines, wrappedFit) = partitionBalancedLines(candidateWords, allowOverflowWrap = true)
+                        if (wrappedFit) {
+                            chosenLines = wrappedLines
+                        } else {
+                            val worstW = wrappedLines.maxOfOrNull { line ->
+                                computeLineMetrics(line, wordSpacingEm, template, resolvedActiveWordMode, resolvedWordSpacingPercent).third
+                            } ?: maxLineWidth
+                            val extraShrink = if (worstW > maxLineWidth && preparedWords.size > 1) {
+                                (MIN_AUTO_SHRINK_FACTOR * (maxLineWidth / worstW) * 0.96f).coerceIn(0.42f, MIN_AUTO_SHRINK_FACTOR)
+                            } else {
+                                MIN_AUTO_SHRINK_FACTOR
+                            }
+                            chosenShrink = extraShrink
+                            val clampedWords = buildRenderWords(extraShrink, clampExtremeSingleTokenWidth = true)
+                            chosenLines = partitionBalancedLines(clampedWords, allowOverflowWrap = true).first
+                        }
                     }
                 }
                 break
@@ -3439,20 +3581,41 @@ object CaptionRenderer {
         val hasShadow = shadowOpacity > 0f
 
         fun finalizeLine(wordsInLine: List<RenderWord>): RenderLine {
-            val (gap, minGap, totalWidth) = computeLineMetrics(wordsInLine, wordSpacingEm, template, resolvedActiveWordMode)
+            val (gap, minGap, totalWidth) = computeLineMetrics(wordsInLine, wordSpacingEm, template, resolvedActiveWordMode, resolvedWordSpacingPercent)
             val maxH = wordsInLine.maxOf { it.height }
             val lineIsRtl = isRtl || wordsInLine.any { TranscriptionLanguages.containsRtlText(it.displayText) }
+            val longestIdxInLine = if (isBuildUpFade && wordsInLine.isNotEmpty()) {
+                var bestIdx = 0
+                var bestScore = -1
+                for (wIdx in wordsInLine.indices) {
+                    val txt = wordsInLine[wIdx].displayText
+                    val letterScore = txt.count { it.isLetterOrDigit() }
+                    val score = if (letterScore > 0) letterScore else txt.length
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestIdx = wIdx
+                    }
+                }
+                bestIdx
+            } else null
+
             val placedWords = if (lineIsRtl) {
                 var curRightX = totalWidth / 2f
-                wordsInLine.map { rw ->
+                wordsInLine.mapIndexed { idx, rw ->
                     val wordLeftX = curRightX - rw.width
                     curRightX -= (rw.width + gap)
-                    rw.copy(x = wordLeftX)
+                    rw.copy(
+                        x = wordLeftX,
+                        isKeyWord = if (isBuildUpFade) idx == longestIdxInLine else rw.isKeyWord
+                    )
                 }
             } else {
                 var curX = -totalWidth / 2f
-                wordsInLine.map { rw ->
-                    val placed = rw.copy(x = curX)
+                wordsInLine.mapIndexed { idx, rw ->
+                    val placed = rw.copy(
+                        x = curX,
+                        isKeyWord = if (isBuildUpFade) idx == longestIdxInLine else rw.isKeyWord
+                    )
                     curX += rw.width + gap
                     placed
                 }
@@ -3469,13 +3632,13 @@ object CaptionRenderer {
 
         val lines = (chosenLines ?: emptyList()).map { finalizeLine(it) }
 
-        val lineSpacingMult = overrides?.lineSpacing ?: when {
+        val lineSpacingMult = behavior?.lineSpacing ?: overrides?.lineSpacing ?: when {
             isStackedKeyWord -> 1.14f
             template.usesPdfTimingSpec -> template.lineHeightMultiplier
             else -> 1.18f
         }
         val totalBlockHeight = lines.sumOf { line ->
-            val hasKey = line.words.any { it.isKeyWord }
+            val hasKey = behavior == null && line.words.any { it.isKeyWord }
             val mult = if (isStackedKeyWord && hasKey) lineSpacingMult * 0.96f else lineSpacingMult
             (line.maxHeight * mult).toDouble()
         }.toFloat()
@@ -3545,7 +3708,10 @@ object CaptionRenderer {
             curveAmount = resolvedCurve,
             haloColor = resolvedHaloColor,
             autoContrastApplied = needsContrastBoost,
-            isRtl = isRtl
+            isRtl = isRtl,
+            isBuildUpFade = isBuildUpFade,
+            buildUpFadeGradTop = buildUpFadeGradTop,
+            buildUpFadeGradBot = buildUpFadeGradBot
         )
     }
 

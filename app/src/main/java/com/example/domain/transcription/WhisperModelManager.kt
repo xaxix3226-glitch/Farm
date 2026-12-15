@@ -6,6 +6,7 @@ import com.example.util.AppErrorReporter
 import com.example.util.AppErrorSeverity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -21,7 +22,9 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.coroutineContext
+import kotlin.math.roundToInt
 
 data class WhisperModelInfo(
     val id: String,
@@ -30,6 +33,7 @@ data class WhisperModelInfo(
     val downloadUrl: String,
     val estimatedSizeBytes: Long,
     val speedNote: String,
+    val warningNote: String? = null,
     val sha256Hex: String? = null,
     val legacyFileName: String? = null
 )
@@ -44,37 +48,53 @@ sealed interface ModelDownloadState {
 
 class WhisperModelManager(private val context: Context) {
 
-    // Multilingual q5_1 quantized GGML models keep peak RAM low (targeting 4–6 GB devices)
-    // while supporting Auto-detect and all supported languages.
+    // Multilingual quantized GGML models keep file sizes compact and never bundle weights in APK.
     val modelFast = WhisperModelInfo(
-        id = "fast",
-        displayName = "Fast (Tiny q5_1)",
+        id = MODEL_ID_TINY,
+        displayName = "Tiny",
         fileName = "ggml-tiny-q5_1.bin",
         legacyFileName = "ggml-tiny.en-q5_1.bin",
         downloadUrl = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q5_1.bin",
         estimatedSizeBytes = 32_200_000L,
-        speedNote = "~4x faster than real-time on 4–6 GB RAM phones. Best speed with solid accuracy."
+        speedNote = "Fastest, lowest accuracy"
     )
 
     val modelAccurate = WhisperModelInfo(
-        id = "accurate",
-        displayName = "Accurate (Base q5_1)",
+        id = MODEL_ID_BASE,
+        displayName = "Base",
         fileName = "ggml-base-q5_1.bin",
         legacyFileName = "ggml-base.en-q5_1.bin",
         downloadUrl = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin",
         estimatedSizeBytes = 59_700_000L,
-        speedNote = "Higher accuracy on background noise & accents. Recommended for >6 GB RAM devices."
+        speedNote = "Fast, basic accuracy"
     )
 
     val modelBest = WhisperModelInfo(
-        id = "best",
-        displayName = "Best (Small q5_1)",
+        id = MODEL_ID_SMALL,
+        displayName = "Small",
         fileName = "ggml-small-q5_1.bin",
         legacyFileName = "ggml-small.en-q5_1.bin",
         downloadUrl = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin",
-        estimatedSizeBytes = 190_000_000L,
-        speedNote = "Maximum multilingual transcription accuracy. Offered on >=6 GB RAM devices."
+        estimatedSizeBytes = 190_085_487L,
+        speedNote = "Recommended, much more accurate"
     )
+
+    val modelSmall: WhisperModelInfo
+        get() = modelBest
+
+    val modelMedium = WhisperModelInfo(
+        id = MODEL_ID_MEDIUM,
+        displayName = "Medium",
+        fileName = "ggml-medium-q5_0.bin",
+        legacyFileName = "ggml-medium-q5_1.bin",
+        downloadUrl = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium-q5_0.bin",
+        estimatedSizeBytes = 539_212_467L,
+        speedNote = "Most accurate, slow, large download",
+        warningNote = "Warning: may be slow or run out of memory on weaker devices"
+    )
+
+    private val allModels: List<WhisperModelInfo>
+        get() = listOf(modelFast, modelAccurate, modelBest, modelMedium)
 
     fun getDeviceRamGb(): Double {
         return try {
@@ -88,20 +108,43 @@ class WhisperModelManager(private val context: Context) {
         }
     }
 
-    val availableModels: List<WhisperModelInfo>
-        get() {
-            val ram = getDeviceRamGb()
-            return if (ram >= 5.5) {
-                listOf(modelFast, modelAccurate, modelBest)
-            } else {
-                listOf(modelFast, modelAccurate)
-            }
+    fun getAvailableRamBytes(): Long {
+        return try {
+            val actManager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            val memInfo = ActivityManager.MemoryInfo()
+            actManager.getMemoryInfo(memInfo)
+            memInfo.availMem
+        } catch (_: Exception) {
+            Long.MAX_VALUE
         }
+    }
+
+    fun isLowMemoryDevice(): Boolean {
+        return try {
+            val actManager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            val memInfo = ActivityManager.MemoryInfo()
+            actManager.getMemoryInfo(memInfo)
+            actManager.isLowRamDevice || memInfo.lowMemory
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    val availableModels: List<WhisperModelInfo>
+        get() = allModels
+
+    private val modelPrefs by lazy {
+        val prefContext = context.applicationContext ?: context
+        prefContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    }
 
     private val modelsDir = File(context.filesDir, "whisper_models").apply { mkdirs() }
 
     private val downloadMutex = Mutex()
     private val activeDownloadLock = Any()
+    private val activeDownloadJobs = ConcurrentHashMap<String, Job>()
+    private val activeConnections = ConcurrentHashMap<String, HttpURLConnection>()
+    private val userCancelledIds = ConcurrentHashMap.newKeySet<String>()
 
     internal var connectionFactory: (String) -> HttpURLConnection = { urlString ->
         URL(urlString).openConnection() as HttpURLConnection
@@ -113,14 +156,48 @@ class WhisperModelManager(private val context: Context) {
     private val _activeDownloadIds = MutableStateFlow<Set<String>>(emptySet())
     val activeDownloadIds: StateFlow<Set<String>> = _activeDownloadIds.asStateFlow()
 
-    private val _selectedModelId = MutableStateFlow(determineDefaultModelId())
+    private val _selectedModelId = MutableStateFlow(loadPersistedOrDefaultModelId())
     val selectedModelId: StateFlow<String> = _selectedModelId.asStateFlow()
 
     private val _downloadedModelIds = MutableStateFlow(scanDownloadedModelIds())
     val downloadedModelIds: StateFlow<Set<String>> = _downloadedModelIds.asStateFlow()
 
-    fun findModel(modelId: String): WhisperModelInfo =
-        listOf(modelFast, modelAccurate, modelBest).find { it.id == modelId } ?: modelFast
+    fun normalizeModelId(modelId: String?): String {
+        return when (modelId?.trim()?.lowercase(Locale.US)) {
+            "fast", "tiny" -> MODEL_ID_TINY
+            "accurate", "base" -> MODEL_ID_BASE
+            "best", "small" -> MODEL_ID_SMALL
+            "medium" -> MODEL_ID_MEDIUM
+            else -> MODEL_ID_TINY
+        }
+    }
+
+    fun findModel(modelId: String): WhisperModelInfo {
+        val resolved = normalizeModelId(modelId)
+        return allModels.find { it.id == resolved } ?: modelFast
+    }
+
+    fun formatModelSizeMb(sizeBytes: Long): String {
+        val mb = (sizeBytes.toDouble() / (1024.0 * 1024.0)).roundToInt().coerceAtLeast(1)
+        return "$mb MB"
+    }
+
+    private fun loadPersistedOrDefaultModelId(): String {
+        val saved = runCatching { modelPrefs.getString(KEY_SELECTED_MODEL_ID, null) }.getOrNull()
+        if (!saved.isNullOrBlank()) {
+            val normalized = saved.trim().lowercase(Locale.US)
+            if (normalized in setOf("fast", "tiny", "accurate", "base", "best", "small", "medium")) {
+                return normalizeModelId(normalized)
+            }
+        }
+        return determineDefaultModelId()
+    }
+
+    private fun persistSelectedModelId(modelId: String) {
+        runCatching {
+            modelPrefs.edit().putString(KEY_SELECTED_MODEL_ID, normalizeModelId(modelId)).apply()
+        }
+    }
 
     fun isModelSizeValid(sizeBytes: Long, estimatedSizeBytes: Long): Boolean {
         val minBytes = (estimatedSizeBytes * 0.90).toLong()
@@ -161,7 +238,7 @@ class WhisperModelManager(private val context: Context) {
     }
 
     private fun scanDownloadedModelIds(): Set<String> {
-        return listOf(modelFast, modelAccurate, modelBest)
+        return allModels
             .filter { model ->
                 val file = resolveExistingModelFile(model)
                 validateOrDeleteFile(file, model)
@@ -175,8 +252,8 @@ class WhisperModelManager(private val context: Context) {
     }
 
     /**
-     * Defaults to the fastest quantized model (`fast` / Tiny q5_1) on low-end 4–6 GB RAM devices
-     * so on-device transcription runs reliably without OOM or UI sluggishness.
+     * Defaults to Tiny (`fast`) on low-end 4–6 GB RAM devices so on-device transcription
+     * runs reliably without OOM or UI sluggishness.
      */
     fun determineDefaultModelId(): String {
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
@@ -192,18 +269,55 @@ class WhisperModelManager(private val context: Context) {
         }
     }
 
-    fun selectModel(modelId: String) {
-        _selectedModelId.value = modelId
+    @Volatile
+    private var previousSelectedModelId: String? = null
+
+    fun selectModel(modelId: String, persist: Boolean = true) {
+        val resolvedId = findModel(modelId).id
+        val currentId = _selectedModelId.value
+        if (persist && currentId != resolvedId && isModelDownloaded(currentId)) {
+            previousSelectedModelId = currentId
+        }
+        _selectedModelId.value = resolvedId
+        if (persist) {
+            persistSelectedModelId(resolvedId)
+        }
         refreshDownloadedModels()
-        val isValid = isModelDownloaded(modelId)
+        val isValid = isModelDownloaded(resolvedId)
         synchronized(activeDownloadLock) {
-            val current = _downloadStates.value[modelId]
+            val current = _downloadStates.value[resolvedId]
             if (current !is ModelDownloadState.Downloading &&
                 current !is ModelDownloadState.Verifying &&
                 current !is ModelDownloadState.Error
             ) {
                 _downloadStates.value = _downloadStates.value + (
-                    modelId to if (isValid) ModelDownloadState.Ready else ModelDownloadState.Idle
+                    resolvedId to if (isValid) ModelDownloadState.Ready else ModelDownloadState.Idle
+                )
+            }
+        }
+    }
+
+    fun revertToPreviousModel(failedModelId: String): String? {
+        val failedResolved = findModel(failedModelId).id
+        val prev = previousSelectedModelId?.takeIf { it != failedResolved && isModelDownloaded(it) }
+            ?: return null
+        previousSelectedModelId = null
+        selectModel(prev, persist = true)
+        return prev
+    }
+
+    fun recordModelError(modelId: String, message: String, canRetry: Boolean = true) {
+        val resolvedId = findModel(modelId).id
+        updateModelState(resolvedId, ModelDownloadState.Error(message, canRetry = canRetry))
+    }
+
+    fun clearModelError(modelId: String) {
+        val resolvedId = findModel(modelId).id
+        synchronized(activeDownloadLock) {
+            if (_downloadStates.value[resolvedId] is ModelDownloadState.Error) {
+                val ready = isModelDownloaded(resolvedId)
+                _downloadStates.value = _downloadStates.value + (
+                    resolvedId to if (ready) ModelDownloadState.Ready else ModelDownloadState.Idle
                 )
             }
         }
@@ -275,7 +389,31 @@ class WhisperModelManager(private val context: Context) {
         )
     }
 
-    private val networkMonitor = com.example.util.NetworkMonitor(context)
+    fun cancelDownload(modelId: String) {
+        val model = findModel(modelId)
+        userCancelledIds.add(model.id)
+        activeDownloadJobs.remove(model.id)?.cancel()
+        activeConnections.remove(model.id)?.let { conn ->
+            runCatching { conn.disconnect() }
+        }
+        val partFile = File(modelsDir, "${model.fileName}.part")
+        if (partFile.exists()) {
+            runCatching { partFile.delete() }
+        }
+        synchronized(activeDownloadLock) {
+            _activeDownloadIds.value = _activeDownloadIds.value - model.id
+            val cur = _downloadStates.value[model.id]
+            if (cur is ModelDownloadState.Downloading || cur is ModelDownloadState.Verifying) {
+                _downloadStates.value = _downloadStates.value + (model.id to ModelDownloadState.Idle)
+            }
+        }
+    }
+
+    private val networkMonitor by lazy { com.example.util.NetworkMonitor(context) }
+
+    internal var onlineAllowedCheck: (allowMobileData: Boolean, actionLabel: String) -> String? = { allowMobileData, actionLabel ->
+        networkMonitor.checkOnlineAllowed(allowMobileData = allowMobileData, actionLabel = actionLabel)
+    }
 
     fun isConnectedToWifi(): Boolean = networkMonitor.isWifi()
 
@@ -285,6 +423,7 @@ class WhisperModelManager(private val context: Context) {
 
     suspend fun downloadModel(modelId: String, allowMobileData: Boolean = true) {
         val model = findModel(modelId)
+        userCancelledIds.remove(model.id)
 
         val otherRunningModelName: String? = synchronized(activeDownloadLock) {
             val active = _activeDownloadIds.value
@@ -311,6 +450,10 @@ class WhisperModelManager(private val context: Context) {
             return
         }
 
+        coroutineContext[Job]?.let { job ->
+            activeDownloadJobs[model.id] = job
+        }
+
         updateModelState(
             model.id,
             ModelDownloadState.Downloading(0f, 0L, model.estimatedSizeBytes)
@@ -324,6 +467,12 @@ class WhisperModelManager(private val context: Context) {
             }
         } catch (ce: CancellationException) {
             withContext(NonCancellable) {
+                if (userCancelledIds.remove(model.id)) {
+                    val partFile = File(modelsDir, "${model.fileName}.part")
+                    if (partFile.exists()) {
+                        runCatching { partFile.delete() }
+                    }
+                }
                 synchronized(activeDownloadLock) {
                     val cur = _downloadStates.value[model.id]
                     if (cur is ModelDownloadState.Downloading || cur is ModelDownloadState.Verifying) {
@@ -333,6 +482,9 @@ class WhisperModelManager(private val context: Context) {
             }
             throw ce
         } finally {
+            activeDownloadJobs.remove(model.id)
+            activeConnections.remove(model.id)
+            userCancelledIds.remove(model.id)
             synchronized(activeDownloadLock) {
                 _activeDownloadIds.value = _activeDownloadIds.value - model.id
             }
@@ -351,9 +503,9 @@ class WhisperModelManager(private val context: Context) {
             return
         }
 
-        val networkBlockReason = networkMonitor.checkOnlineAllowed(
-            allowMobileData = allowMobileData,
-            actionLabel = "downloading speech model"
+        val networkBlockReason = onlineAllowedCheck(
+            allowMobileData,
+            "downloading speech model"
         )
         if (networkBlockReason != null) {
             updateModelState(model.id, ModelDownloadState.Error(networkBlockReason, canRetry = true))
@@ -367,7 +519,7 @@ class WhisperModelManager(private val context: Context) {
                 model.id,
                 ModelDownloadState.Error(
                     "Insufficient storage. Need at least ${(requiredSpace / (1024 * 1024))} MB free.",
-                    canRetry = false
+                    canRetry = true
                 )
             )
             return
@@ -385,6 +537,7 @@ class WhisperModelManager(private val context: Context) {
         var outputStream: FileOutputStream? = null
 
         try {
+            coroutineContext.ensureActive()
             connection = connectionFactory(model.downloadUrl).apply {
                 connectTimeout = 15000
                 readTimeout = 20000
@@ -392,6 +545,7 @@ class WhisperModelManager(private val context: Context) {
                     setRequestProperty("Range", "bytes=$existingPartBytes-")
                 }
             }
+            activeConnections[model.id] = connection
 
             val responseCode = connection.responseCode
             val isPartial = responseCode == HttpURLConnection.HTTP_PARTIAL && existingPartBytes > 0L
@@ -401,9 +555,11 @@ class WhisperModelManager(private val context: Context) {
                 if (responseCode == 416) {
                     partFile.delete()
                 }
+                val responseDetail = runCatching { connection.responseMessage }.getOrNull()?.takeIf { it.isNotBlank() }
+                val detailSuffix = if (responseDetail != null) " ($responseDetail)" else ""
                 updateModelState(
                     model.id,
-                    ModelDownloadState.Error("Server returned code $responseCode. Check your internet connection.")
+                    ModelDownloadState.Error("HTTP $responseCode$detailSuffix while downloading ${model.displayName}.")
                 )
                 return
             }
@@ -431,6 +587,9 @@ class WhisperModelManager(private val context: Context) {
 
             while (inputStream.read(buffer).also { bytesRead = it } != -1) {
                 coroutineContext.ensureActive()
+                if (userCancelledIds.contains(model.id)) {
+                    throw CancellationException("Download cancelled by user")
+                }
                 outputStream.write(buffer, 0, bytesRead)
                 bytesWritten += bytesRead
                 downloadedBytes += bytesRead
@@ -444,6 +603,11 @@ class WhisperModelManager(private val context: Context) {
                     model.id,
                     ModelDownloadState.Downloading(fraction, downloadedBytes, totalBytes)
                 )
+            }
+
+            coroutineContext.ensureActive()
+            if (userCancelledIds.contains(model.id)) {
+                throw CancellationException("Download cancelled by user")
             }
 
             outputStream.flush()
@@ -512,12 +676,17 @@ class WhisperModelManager(private val context: Context) {
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Exception) {
+            if (userCancelledIds.contains(model.id)) {
+                throw CancellationException("Download cancelled by user", e)
+            }
             AppErrorReporter.report("WhisperModelManager.downloadModel", e, AppErrorSeverity.ERROR, showBanner = true)
+            val realMsg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
             updateModelState(
                 model.id,
-                ModelDownloadState.Error(e.localizedMessage ?: "Network error downloading model")
+                ModelDownloadState.Error(realMsg, canRetry = true)
             )
         } finally {
+            activeConnections.remove(model.id)
             try {
                 outputStream?.close()
             } catch (e: Exception) {
@@ -542,5 +711,15 @@ class WhisperModelManager(private val context: Context) {
             }
         }
         return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    companion object {
+        const val MODEL_ID_TINY = "fast"
+        const val MODEL_ID_BASE = "accurate"
+        const val MODEL_ID_SMALL = "best"
+        const val MODEL_ID_MEDIUM = "medium"
+
+        private const val PREFS_NAME = "clipfarm_whisper_model_prefs"
+        private const val KEY_SELECTED_MODEL_ID = "selected_whisper_model_id"
     }
 }

@@ -27,6 +27,20 @@ data class TranscriptionDiagnostics(
     val languageConfidence: Float? = null
 )
 
+class WhisperModelMemoryException(
+    val modelId: String,
+    val fallbackModelId: String,
+    message: String,
+    cause: Throwable? = null
+) : IllegalStateException(message, cause)
+
+class WhisperModelLoadException(
+    val modelId: String,
+    val previousModelId: String,
+    message: String,
+    cause: Throwable? = null
+) : IllegalStateException(message, cause)
+
 /**
  * High-performance on-device transcription provider backed by whisper.cpp via JNI.
  * Extracts 16 kHz mono float audio, skips silent sections via VAD, and transcribes
@@ -248,11 +262,71 @@ class WhisperProvider(
         val validModelFile = requireNotNull(modelFile)
         if (activeContextPtr == 0L || loadedModelPath != validModelFile.absolutePath) {
             releaseModelContext()
-            activeContextPtr = initContextFn(validModelFile.absolutePath)
+            var loadOom: OutOfMemoryError? = null
+            var loadThrowable: Throwable? = null
+            activeContextPtr = try {
+                initContextFn(validModelFile.absolutePath)
+            } catch (oom: OutOfMemoryError) {
+                loadOom = oom
+                0L
+            } catch (t: Throwable) {
+                loadThrowable = t
+                0L
+            }
             if (activeContextPtr == 0L) {
+                val isMedium = selectedModelId == WhisperModelManager.MODEL_ID_MEDIUM
+                val availRamBytes = modelManager?.getAvailableRamBytes() ?: Long.MAX_VALUE
+                val isMemoryError = loadOom != null || (
+                    isMedium && (
+                        modelManager?.isLowMemoryDevice() == true ||
+                            availRamBytes in 1L until MEDIUM_MIN_AVAILABLE_RAM_BYTES ||
+                            hasValidGgmlHeader(validModelFile)
+                        )
+                    )
+                if (isMemoryError) {
+                    val causeDetail = loadOom?.localizedMessage?.takeIf { it.isNotBlank() }
+                        ?: "insufficient free memory"
+                    val fallbackId = WhisperModelManager.MODEL_ID_SMALL
+                    val targetModelName = modelManager?.findModel(selectedModelId)?.displayName ?: selectedModelId
+                    val errorMsg = if (isMedium) {
+                        "Not enough memory to load Medium model ($causeDetail). Switched back to Small."
+                    } else {
+                        "Not enough memory to load $targetModelName model ($causeDetail)."
+                    }
+                    modelManager?.recordModelError(selectedModelId, errorMsg, canRetry = true)
+                    if (isMedium) {
+                        modelManager?.selectModel(fallbackId, persist = true)
+                        throw WhisperModelMemoryException(
+                            modelId = selectedModelId,
+                            fallbackModelId = fallbackId,
+                            message = errorMsg,
+                            cause = loadOom
+                        )
+                    }
+                    val prevId = modelManager?.revertToPreviousModel(selectedModelId)
+                    if (prevId != null) {
+                        throw WhisperModelLoadException(selectedModelId, prevId, errorMsg, loadOom)
+                    }
+                    throw IllegalStateException(errorMsg, loadOom)
+                }
+                if (loadThrowable != null) {
+                    val realMsg = loadThrowable.localizedMessage?.takeIf { it.isNotBlank() }
+                        ?: loadThrowable.javaClass.simpleName
+                    modelManager?.recordModelError(selectedModelId, realMsg, canRetry = true)
+                    val prevId = modelManager?.revertToPreviousModel(selectedModelId)
+                    if (prevId != null) {
+                        throw WhisperModelLoadException(selectedModelId, prevId, realMsg, loadThrowable)
+                    }
+                    throw IllegalStateException(realMsg, loadThrowable)
+                }
                 validModelFile.delete()
                 modelManager?.markModelCorruptedAndRemoved(selectedModelId)
-                throw IllegalStateException("Model file was corrupted and removed. Download it again.")
+                val corruptMsg = "Model file was corrupted and removed. Download it again."
+                val prevId = modelManager?.revertToPreviousModel(selectedModelId)
+                if (prevId != null) {
+                    throw WhisperModelLoadException(selectedModelId, prevId, corruptMsg)
+                }
+                throw IllegalStateException(corruptMsg)
             }
             loadedModelPath = validModelFile.absolutePath
         }
@@ -451,6 +525,29 @@ class WhisperProvider(
         const val SAMPLE_RATE = 16000
         const val CHUNK_SECONDS = 30
         const val OVERLAP_SECONDS = 2
+        const val MEDIUM_MIN_AVAILABLE_RAM_BYTES = 1_200_000_000L
+
+        fun hasValidGgmlHeader(file: File): Boolean {
+            return try {
+                if (!file.exists() || file.length() < 4L) return false
+                val header = ByteArray(4)
+                file.inputStream().use { input ->
+                    if (input.read(header) < 4) return false
+                }
+                val b0 = header[0].toInt() and 0xFF
+                val b1 = header[1].toInt() and 0xFF
+                val b2 = header[2].toInt() and 0xFF
+                val b3 = header[3].toInt() and 0xFF
+                val magic = (b0 shl 24) or (b1 shl 16) or (b2 shl 8) or b3
+                // whisper.cpp GGML/GGJT/GGMF/GGUF magic bytes in either endianness
+                magic == 0x67676d6c || magic == 0x6c6d6767 ||
+                    magic == 0x67676a74 || magic == 0x746a6767 ||
+                    magic == 0x67676d66 || magic == 0x666d6767 ||
+                    magic == 0x47475546 || magic == 0x46554747
+            } catch (_: Exception) {
+                false
+            }
+        }
 
         fun planChunkWindows(
             totalSamples: Int,

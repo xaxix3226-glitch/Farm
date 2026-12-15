@@ -188,7 +188,7 @@ class HookRegenerateInstructionTest {
     }
 
     @Test
-    fun buildAnalysisRequestJson_max12WordsAndOptionalUserInstruction() {
+    fun buildAnalysisRequestJson_usesNewHookInstructionAndOptionalUserInstruction() {
         val analyzer = GeminiClipAnalyzer()
         val words = sampleWords()
 
@@ -199,7 +199,7 @@ class HookRegenerateInstructionTest {
             .getJSONArray("parts")
             .getJSONObject(0)
             .getString("text")
-        assertTrue(emptyPrompt.contains("Max 12 words each."))
+        assertTrue(emptyPrompt.contains(GeminiClipAnalyzer.HOOK_INSTRUCTION))
         assertFalse(emptyPrompt.contains("User instruction for the hooks:"))
 
         val customJson = analyzer.buildAnalysisRequestJson(words, "en", "more dramatic, include the lawyer's name")
@@ -209,7 +209,7 @@ class HookRegenerateInstructionTest {
             .getJSONArray("parts")
             .getJSONObject(0)
             .getString("text")
-        assertTrue(customPrompt.contains("Max 12 words each."))
+        assertTrue(customPrompt.contains(GeminiClipAnalyzer.HOOK_INSTRUCTION))
         assertTrue(customPrompt.contains("User instruction for the hooks: more dramatic, include the lawyer's name. Follow it for all hooks."))
     }
 

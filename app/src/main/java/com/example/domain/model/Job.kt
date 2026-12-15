@@ -357,6 +357,15 @@ data class TextCard(
 )
 
 @Serializable
+data class PauseCutEdit(
+    val id: String = "",
+    val startMs: Long,
+    val endMs: Long
+) {
+    val durationMs: Long get() = (endMs - startMs).coerceAtLeast(0L)
+}
+
+@Serializable
 data class Clip(
     val id: String,
     val title: String,
@@ -385,7 +394,9 @@ data class Clip(
     val detectedLanguageCode: String? = null,
     val detectedLanguageConfidence: Float? = null,
     val geminiAnalysis: GeminiClipAnalysis = GeminiClipAnalysis(),
-    val colorOverride: ColorAdjustments? = null
+    val colorOverride: ColorAdjustments? = null,
+    val pauseCuts: List<PauseCutEdit> = emptyList(),
+    val captionBehavior: CaptionBehaviorSettings? = null
 )
 
 @Serializable
@@ -430,7 +441,11 @@ fun computeClipSettingsHash(clip: Clip, settings: JobSettings): String {
     val hook = clip.hookTitle
     val hookSummary = "${hook.enabled}:${hook.text}:${hook.style}:${hook.durationMode}:${hook.durationSec}:${hook.startSec}:${hook.positionX}:${hook.positionY}:${hook.positionPreset}:${hook.fontId}:${hook.textColor}:${hook.textGradientEndColor}:${hook.highlightColor}:${hook.sizeScale}:${hook.opacity}:${hook.boxEnabled}:${hook.boxColor}:${hook.boxGradientEndColor}:${hook.boxCornerRadiusDp}:${hook.entranceAnimation}:${hook.useCustomStyling}:${hook.rotationDeg}"
     val resolvedTemplateId = clip.captionStyleOverrides?.templateId ?: settings.captionSettings.templateId
-    val captionSummary = "${settings.captionSettings.enabled}:${settings.captionSettings.emojisEnabled}:$resolvedTemplateId:${settings.captionSettings.activeVariantId}:${settings.captionSettings.fontIdOverride}:${settings.captionSettings.syncMs}:${settings.captionSettings.sizeScale}:${settings.captionSettings.positionX}:${settings.captionSettings.positionY}:${settings.captionSettings.censorProfanity}:${settings.captionSettings.wordsPerCaption}:${settings.captionSettings.languageCode}:${settings.captionSettings.showPunctuation}:${settings.captionSettings.removePunctuation}:${settings.captionSettings.autoContrast}:$breaksSummary:${clip.captionStyleOverrides ?: settings.captionStyleOverrides}:${settings.captionSettings.templateVariants[resolvedTemplateId]}"
+    val resolvedBehavior = settings.captionSettings.resolveBehavior(
+        overrides = clip.captionStyleOverrides ?: settings.captionStyleOverrides,
+        clipBehavior = clip.captionBehavior
+    )
+    val captionSummary = "${settings.captionSettings.enabled}:${settings.captionSettings.emojisEnabled}:$resolvedTemplateId:${settings.captionSettings.activeVariantId}:${settings.captionSettings.fontIdOverride}:${settings.captionSettings.syncMs}:${settings.captionSettings.sizeScale}:${settings.captionSettings.positionX}:${settings.captionSettings.positionY}:${settings.captionSettings.censorProfanity}:${settings.captionSettings.wordsPerCaption}:${settings.captionSettings.languageCode}:${settings.captionSettings.showPunctuation}:${settings.captionSettings.removePunctuation}:${settings.captionSettings.autoContrast}:$breaksSummary:${clip.captionStyleOverrides ?: settings.captionStyleOverrides}:${settings.captionSettings.templateVariants[resolvedTemplateId]}:$resolvedBehavior"
     val encodingSummary = "${settings.sharpeningMode}:${settings.sharpeningCustomPct}:${settings.encodingQuality}:${settings.useHevc}:${settings.performanceMode}:${settings.basicFramingSafe}"
     val base = "${clip.startMs}-${clip.endMs}-$layoutSummary-$colorSummary-$captionSummary-$audioSummary-$hookSummary-$encodingSummary-${settings.aspect}-${settings.resolution}-${settings.textCardsEnabled}-${settings.textCardsPace}-$wordSummary-$cardsSummary"
     return base.hashCode().toString()
@@ -443,7 +458,8 @@ fun Clip.isUpToDate(settings: JobSettings): Boolean {
 @Serializable
 enum class CaptionGroupMode {
     FEW_WORDS,
-    SINGLE_WORD
+    SINGLE_WORD,
+    PHRASE
 }
 
 @Serializable
@@ -594,7 +610,10 @@ data class CaptionStyleOverrides(
     val syncMs: Long? = null,
     val showPunctuation: Boolean? = null,
     val removePunctuation: Boolean? = null,
-    val autoContrast: Boolean? = null
+    val autoContrast: Boolean? = null,
+    val wordSpacingPercent: Int? = null,
+    val templateMotionEnabled: Boolean? = null,
+    val templateMotionStrength: Float? = null
 )
 
 @Serializable
@@ -620,6 +639,184 @@ enum class TranscriptionMode(val label: String) {
 }
 
 @Serializable
+data class CaptionBehaviorSettings(
+    // Word grouping
+    val groupMode: CaptionGroupMode = CaptionGroupMode.FEW_WORDS,
+    val wordsPerCaption: Int = 3,
+    val minWords: Int = 2,
+    val maxWords: Int = 4,
+    val maxLines: Int = 2,
+    val pauseSplitMs: Long = 300L,
+    val allowOneWordPhrase: Boolean = false,
+    val removePunctuation: Boolean = true,
+    val stripAllPunctuationExceptApostrophes: Boolean = false,
+    // Timing
+    val syncMs: Long = 0L,
+    val groupLeadInMs: Long = -60L,
+    val exitHoldMs: Long = 700L,
+    val exitFadeMs: Long = 0L,
+    val singleWordFadePauseThresholdMs: Long? = null,
+    val singleWordFadeDelayMs: Long = 0L,
+    val minWordDisplayMs: Long = 150L,
+    val minGroupGapMs: Long = 40L,
+    // Position
+    val positionX: Float = 0.5f,
+    val positionY: Float = 0.62f,
+    // Line breaks
+    val maxWidthFraction: Float = 0.84f,
+    val maxCharsPerLine: Int? = null,
+    val preferBalancedTwoLinesForThreePlusWords: Boolean = false,
+    val lineSpacing: Float = 1.18f,
+    // Animation timing
+    val groupEntry: GroupEntryAnimation = GroupEntryAnimation.NONE,
+    val entryMs: Long = 140L,
+    val exitAnimation: ExitAnimation = ExitAnimation.NONE,
+    val exitMs: Long = 100L,
+    val wordReveal: WordRevealMode = WordRevealMode.ALL_AT_ONCE,
+    val wordEntry: WordEntryAnimation = WordEntryAnimation.NONE,
+    val animationSpeed: AnimationSpeed = AnimationSpeed.NORMAL,
+    val highlightTransition: HighlightTransitionMode = HighlightTransitionMode.INSTANT,
+    val motionEffectId: String? = null,
+    val motionIntensity: Float = 70f,
+    val templateMotionEnabled: Boolean = true,
+    val templateMotionStrength: Float = 100f
+)
+
+@Serializable
+data class CaptionLookSettings(
+    val templateId: String = "creator_clean",
+    val stylePresetId: String? = null,
+    val lookEffectId: String? = null,
+    val lookEffectStrength: Float? = null,
+    val lookEffectEdited: Boolean? = null,
+    val bubbleId: String? = null,
+    val fontId: String? = null,
+    val fontWeight: Int? = null,
+    val italic: Boolean? = null,
+    val sizeScale: Float = 1.0f,
+    val textCase: String? = null,
+    val letterSpacing: Float? = null,
+    val wordSpacing: Float? = null,
+    val wordSpacingPercent: Int? = null,
+    val curveAmount: Float? = null,
+    val textColor: Long? = null,
+    val textGradientTop: Long? = null,
+    val textGradientBottom: Long? = null,
+    val textOpacity: Float? = null,
+    val highlightColor: Long? = null,
+    val highlightGradientTop: Long? = null,
+    val highlightGradientBottom: Long? = null,
+    val activeWordStyle: ActiveWordMode? = null,
+    val emphasisColor: Long? = null,
+    val outlineColor: Long? = null,
+    val outlineWidth: Float? = null,
+    val outlineOpacity: Float? = null,
+    val outlineOnly: Boolean? = null,
+    val shadow: ShadowOverride? = null,
+    val box: BoxOverride? = null,
+    val edgeSoftness: Float? = null,
+    val glowEnabled: Boolean? = null,
+    val glowColor: Long? = null,
+    val glowStrength: Float? = null,
+    val glowLinkedToText: Boolean? = null,
+    val underlineLinkedToText: Boolean? = null,
+    val haloColor: Long? = null,
+    val autoContrast: Boolean = false
+) {
+    fun toStyleOverrides(base: CaptionStyleOverrides = CaptionStyleOverrides()): CaptionStyleOverrides {
+        return base.copy(
+            templateId = templateId,
+            stylePresetId = stylePresetId,
+            lookEffectId = lookEffectId,
+            lookEffectStrength = lookEffectStrength,
+            lookEffectEdited = lookEffectEdited,
+            bubbleId = bubbleId,
+            fontId = fontId,
+            fontWeight = fontWeight,
+            italic = italic,
+            sizeScale = sizeScale,
+            textCase = textCase,
+            letterSpacing = letterSpacing,
+            wordSpacing = wordSpacing,
+            wordSpacingPercent = wordSpacingPercent,
+            curveAmount = curveAmount,
+            textColor = textColor,
+            textGradientTop = textGradientTop,
+            textGradientBottom = textGradientBottom,
+            textOpacity = textOpacity,
+            highlightColor = highlightColor,
+            highlightGradientTop = highlightGradientTop,
+            highlightGradientBottom = highlightGradientBottom,
+            activeWordStyle = activeWordStyle,
+            emphasisColor = emphasisColor,
+            outlineColor = outlineColor,
+            outlineWidth = outlineWidth,
+            outlineOpacity = outlineOpacity,
+            outlineOnly = outlineOnly,
+            shadow = shadow,
+            box = box,
+            edgeSoftness = edgeSoftness,
+            glowEnabled = glowEnabled,
+            glowColor = glowColor,
+            glowStrength = glowStrength,
+            glowLinkedToText = glowLinkedToText,
+            underlineLinkedToText = underlineLinkedToText,
+            haloColor = haloColor,
+            autoContrast = autoContrast
+        )
+    }
+
+    companion object {
+        fun from(
+            template: CaptionTemplate,
+            overrides: CaptionStyleOverrides?,
+            settings: CaptionSettings
+        ): CaptionLookSettings {
+            return CaptionLookSettings(
+                templateId = overrides?.templateId ?: settings.templateId,
+                stylePresetId = overrides?.stylePresetId,
+                lookEffectId = overrides?.lookEffectId,
+                lookEffectStrength = overrides?.lookEffectStrength,
+                lookEffectEdited = overrides?.lookEffectEdited,
+                bubbleId = overrides?.bubbleId,
+                fontId = overrides?.fontId ?: settings.fontIdOverride,
+                fontWeight = overrides?.fontWeight,
+                italic = overrides?.italic,
+                sizeScale = overrides?.sizeScale ?: settings.sizeScale,
+                textCase = overrides?.textCase,
+                letterSpacing = overrides?.letterSpacing,
+                wordSpacing = overrides?.wordSpacing ?: settings.wordSpacing,
+                wordSpacingPercent = overrides?.wordSpacingPercent ?: settings.wordSpacingPercent,
+                curveAmount = overrides?.curveAmount,
+                textColor = overrides?.textColor ?: template.textColor,
+                textGradientTop = overrides?.textGradientTop ?: template.gradientTopColor,
+                textGradientBottom = overrides?.textGradientBottom ?: template.gradientBottomColor,
+                textOpacity = overrides?.textOpacity,
+                highlightColor = overrides?.highlightColor ?: template.highlightColor,
+                highlightGradientTop = overrides?.highlightGradientTop,
+                highlightGradientBottom = overrides?.highlightGradientBottom,
+                activeWordStyle = overrides?.activeWordStyle ?: template.activeWord,
+                emphasisColor = overrides?.emphasisColor,
+                outlineColor = overrides?.outlineColor ?: template.outlineColor,
+                outlineWidth = overrides?.outlineWidth ?: template.outlineWidth,
+                outlineOpacity = overrides?.outlineOpacity,
+                outlineOnly = overrides?.outlineOnly,
+                shadow = overrides?.shadow,
+                box = overrides?.box,
+                edgeSoftness = overrides?.edgeSoftness ?: template.defaultEdgeSoftness,
+                glowEnabled = overrides?.glowEnabled ?: template.defaultGlowEnabled,
+                glowColor = overrides?.glowColor ?: template.defaultGlowColor,
+                glowStrength = overrides?.glowStrength ?: template.defaultGlowStrength,
+                glowLinkedToText = overrides?.glowLinkedToText,
+                underlineLinkedToText = overrides?.underlineLinkedToText,
+                haloColor = overrides?.haloColor,
+                autoContrast = overrides?.autoContrast ?: settings.autoContrast
+            )
+        }
+    }
+}
+
+@Serializable
 data class CaptionSettings(
     val enabled: Boolean = true,
     val templateId: String = "creator_clean",
@@ -641,17 +838,84 @@ data class CaptionSettings(
     val autoContrast: Boolean = false,
     val emojisEnabled: Boolean = false,
     val activeVariantId: String = "A",
-    val templateVariants: Map<String, TemplateVariantPair> = emptyMap()
+    val templateVariants: Map<String, TemplateVariantPair> = emptyMap(),
+    val templateMotionEnabled: Boolean? = null,
+    val templateMotionStrength: Float? = null,
+    val wordSpacing: Float? = null,
+    val wordSpacingPercent: Int? = null,
+    val behavior: CaptionBehaviorSettings = CaptionBehaviorSettings()
 ) {
+    fun resolveBehavior(
+        overrides: CaptionStyleOverrides? = null,
+        clipBehavior: CaptionBehaviorSettings? = null
+    ): CaptionBehaviorSettings {
+        val base = clipBehavior ?: behavior
+        val defaultBehavior = CaptionBehaviorSettings()
+
+        val effSyncMs = overrides?.syncMs
+            ?: if (clipBehavior != null) clipBehavior.syncMs
+            else if (base.syncMs != defaultBehavior.syncMs) base.syncMs else syncMs
+        val effPosX = overrides?.positionX
+            ?: if (clipBehavior != null) clipBehavior.positionX
+            else if (base.positionX != defaultBehavior.positionX) base.positionX else positionX
+        val effPosY = overrides?.positionY
+            ?: if (clipBehavior != null) clipBehavior.positionY
+            else if (base.positionY != defaultBehavior.positionY) base.positionY else positionY
+        val effWordsPerCaption = overrides?.maxWordsPerGroup
+            ?: if (clipBehavior != null) clipBehavior.wordsPerCaption
+            else if (base.wordsPerCaption != defaultBehavior.wordsPerCaption) base.wordsPerCaption else wordsPerCaption
+        val effRemovePunctuation = overrides?.removePunctuation
+            ?: overrides?.showPunctuation?.let { !it }
+            ?: if (clipBehavior != null) {
+                clipBehavior.removePunctuation
+            } else {
+                removePunctuation
+                    ?: showPunctuation?.let { !it }
+                    ?: base.removePunctuation
+            }
+        val effGroupMode = when {
+            base.groupMode != defaultBehavior.groupMode -> base.groupMode
+            effWordsPerCaption == 1 -> CaptionGroupMode.SINGLE_WORD
+            displayModeOverride == DisplayMode.ONE_WORD && clipBehavior == null -> CaptionGroupMode.SINGLE_WORD
+            else -> base.groupMode
+        }
+        val effMaxWords = if (effWordsPerCaption != base.maxWords && effGroupMode == CaptionGroupMode.FEW_WORDS) {
+            effWordsPerCaption.coerceIn(1, 6)
+        } else {
+            base.maxWords
+        }
+        val effTemplateMotionEnabled = overrides?.templateMotionEnabled
+            ?: if (clipBehavior != null) clipBehavior.templateMotionEnabled else (templateMotionEnabled ?: base.templateMotionEnabled)
+        val effTemplateMotionStrength = overrides?.templateMotionStrength
+            ?: if (clipBehavior != null) clipBehavior.templateMotionStrength else (templateMotionStrength ?: base.templateMotionStrength)
+
+        return base.copy(
+            groupMode = effGroupMode,
+            wordsPerCaption = effWordsPerCaption.coerceIn(1, 6),
+            maxWords = effMaxWords,
+            removePunctuation = effRemovePunctuation,
+            syncMs = effSyncMs,
+            positionX = effPosX,
+            positionY = effPosY,
+            lineSpacing = overrides?.lineSpacing ?: base.lineSpacing,
+            groupEntry = overrides?.entryAnimation ?: base.groupEntry,
+            exitAnimation = overrides?.exitAnimation ?: base.exitAnimation,
+            wordReveal = overrides?.wordReveal ?: base.wordReveal,
+            wordEntry = overrides?.wordEntry ?: base.wordEntry,
+            animationSpeed = overrides?.animationSpeed ?: base.animationSpeed,
+            highlightTransition = overrides?.highlightTransition ?: base.highlightTransition,
+            motionEffectId = overrides?.motionEffectId ?: base.motionEffectId,
+            motionIntensity = overrides?.motionIntensity ?: base.motionIntensity,
+            templateMotionEnabled = effTemplateMotionEnabled,
+            templateMotionStrength = effTemplateMotionStrength
+        )
+    }
+
     fun isRemovePunctuationEnabled(
         overrides: CaptionStyleOverrides?,
         templateDefaultShowPunct: Boolean = false
     ): Boolean {
-        return overrides?.removePunctuation
-            ?: removePunctuation
-            ?: overrides?.showPunctuation?.let { !it }
-            ?: showPunctuation?.let { !it }
-            ?: !templateDefaultShowPunct
+        return resolveBehavior(overrides = overrides).removePunctuation
     }
 }
 
@@ -808,13 +1072,15 @@ data class ColorAdjustments(
     val brightness: Float = 0f,
     val contrast: Float = 0f,
     val saturation: Float = 0f,
-    val warmth: Float = 0f
+    val warmth: Float = 0f,
+    val tint: Float = 0f
 ) {
     val isDefault: Boolean
         get() = kotlin.math.abs(brightness) < 0.001f &&
             kotlin.math.abs(contrast) < 0.001f &&
             kotlin.math.abs(saturation) < 0.001f &&
-            kotlin.math.abs(warmth) < 0.001f
+            kotlin.math.abs(warmth) < 0.001f &&
+            kotlin.math.abs(tint) < 0.001f
 }
 
 enum class ColorPreset(val label: String, val adjustments: ColorAdjustments) {
