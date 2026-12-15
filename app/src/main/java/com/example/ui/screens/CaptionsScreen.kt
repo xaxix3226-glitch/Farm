@@ -438,7 +438,7 @@ fun CaptionsScreen(
             }
 
             OutlinedButton(
-                onClick = { viewModel.exportClipSrt(activeClip.id) },
+                onClick = { viewModel.exportClipTranscriptPdf(activeClip.id) },
                 enabled = isDownloadTranscriptEnabled,
                 shape = RoundedCornerShape(10.dp),
                 border = BorderStroke(1.dp, if (isDownloadTranscriptEnabled) Accent else DividerColor),

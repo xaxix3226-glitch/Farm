@@ -396,7 +396,8 @@ data class Clip(
     val geminiAnalysis: GeminiClipAnalysis = GeminiClipAnalysis(),
     val colorOverride: ColorAdjustments? = null,
     val pauseCuts: List<PauseCutEdit> = emptyList(),
-    val captionBehavior: CaptionBehaviorSettings? = null
+    val captionBehavior: CaptionBehaviorSettings? = null,
+    val hookFlashes: List<HookFlash> = emptyList()
 )
 
 @Serializable
@@ -437,9 +438,11 @@ fun computeClipSettingsHash(clip: Clip, settings: JobSettings): String {
     val breaksSummary = "${clip.manualBreaks.forcedBreaks.sorted().joinToString(",")}|${clip.manualBreaks.forcedJoins.sorted().joinToString(",")}"
     val layoutSummary = "${clip.layoutOverride ?: settings.layout}"
     val colorSummary = "${clip.colorOverride ?: settings.colorAdjustments}"
-    val audioSummary = (clip.audioOverride ?: settings.audioSettings).resolvedSummary()
+    val effectiveAudio = clip.audioOverride ?: settings.audioSettings
+    val audioSummary = effectiveAudio.resolvedSummary()
     val hook = clip.hookTitle
-    val hookSummary = "${hook.enabled}:${hook.text}:${hook.style}:${hook.durationMode}:${hook.durationSec}:${hook.startSec}:${hook.positionX}:${hook.positionY}:${hook.positionPreset}:${hook.fontId}:${hook.textColor}:${hook.textGradientEndColor}:${hook.highlightColor}:${hook.sizeScale}:${hook.opacity}:${hook.boxEnabled}:${hook.boxColor}:${hook.boxGradientEndColor}:${hook.boxCornerRadiusDp}:${hook.entranceAnimation}:${hook.useCustomStyling}:${hook.rotationDeg}"
+    val flashesSummary = clip.hookFlashes.joinToString(",") { "${it.id}:${it.startSec}:${it.colorArgb}:${it.intensity}" }
+    val hookSummary = "${hook.enabled}:${hook.text}:${hook.style}:${hook.durationMode}:${hook.durationSec}:${hook.startSec}:${hook.positionX}:${hook.positionY}:${hook.positionPreset}:${hook.fontId}:${hook.textColor}:${hook.textGradientEndColor}:${hook.highlightColor}:${hook.sizeScale}:${hook.opacity}:${hook.boxEnabled}:${hook.boxColor}:${hook.boxGradientEndColor}:${hook.boxCornerRadiusDp}:${hook.entranceAnimation}:${hook.useCustomStyling}:${hook.rotationDeg}:${effectiveAudio.effectiveVideoFadeInSec}:${effectiveAudio.effectiveVideoFadeOutSec}:$flashesSummary"
     val resolvedTemplateId = clip.captionStyleOverrides?.templateId ?: settings.captionSettings.templateId
     val resolvedBehavior = settings.captionSettings.resolveBehavior(
         overrides = clip.captionStyleOverrides ?: settings.captionStyleOverrides,

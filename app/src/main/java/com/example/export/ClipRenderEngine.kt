@@ -457,6 +457,9 @@ class ClipRenderEngine(
         val videoEffects = mutableListOf<Effect>()
         val activeColor = clip.colorOverride ?: settings.colorAdjustments
         videoEffects.addAll(ColorEffectFactory.buildVideoEffects(activeColor))
+        if (clip.hookFlashes.isNotEmpty()) {
+            videoEffects.add(FlashVideoEffect(clip.hookFlashes))
+        }
         if (useBasicFraming) {
             Log.i(TAG, "Configuring render path '$renderPathLabel' using Media3 Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP (${outW}x${outH})")
             videoEffects.add(
@@ -495,12 +498,14 @@ class ClipRenderEngine(
             )
         }
 
-        if (audioSettings.videoFadeInBlack || audioSettings.videoFadeOutBlack) {
+        val fadeInSec = audioSettings.effectiveVideoFadeInSec
+        val fadeOutSec = audioSettings.effectiveVideoFadeOutSec
+        if (fadeInSec > 0f || fadeOutSec > 0f) {
             videoEffects.add(
                 FadeVideoEffect(
                     clipDurationMs = durationMs,
-                    fadeInBlack = audioSettings.videoFadeInBlack,
-                    fadeOutBlack = audioSettings.videoFadeOutBlack
+                    fadeInSec = fadeInSec,
+                    fadeOutSec = fadeOutSec
                 )
             )
         }
@@ -598,7 +603,7 @@ class ClipRenderEngine(
                 throw IllegalStateException("Failed finalizing rendered MP4 file")
             }
 
-            val hasVideoFades = audioSettings.videoFadeInBlack || audioSettings.videoFadeOutBlack
+            val hasVideoFades = audioSettings.effectiveVideoFadeInSec > 0f || audioSettings.effectiveVideoFadeOutSec > 0f
             val verification = withContext(Dispatchers.IO) {
                 OutputPictureVerifier.verifyOutputFile(
                     outputFile = finalCacheFile,

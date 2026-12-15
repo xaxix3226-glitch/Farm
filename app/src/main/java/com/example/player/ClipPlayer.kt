@@ -418,6 +418,19 @@ class ClipPlayer(private val context: Context) {
         }
     }
 
+    fun refreshCurrentFrameIfPaused() {
+        try {
+            if (!exoPlayer.isPlaying && exoPlayer.playbackState == Player.STATE_READY) {
+                exoPlayer.seekTo(exoPlayer.currentPosition)
+            }
+        } catch (e: Throwable) {
+            val msg = e.localizedMessage?.takeIf { it.isNotBlank() }
+                ?: "Unable to refresh preview frame (${e.javaClass.simpleName})"
+            _videoEffectsError.value = msg
+            AppErrorReporter.report("ClipPlayer.refreshFrame", e, msg, AppErrorSeverity.WARNING, showBanner = true)
+        }
+    }
+
     fun setAudioPreview(volumePct: Float, muted: Boolean) {
         savedUserVolume = if (muted) 0f else (volumePct / 100f).coerceIn(0f, 1.5f)
         exoPlayer.volume = savedUserVolume

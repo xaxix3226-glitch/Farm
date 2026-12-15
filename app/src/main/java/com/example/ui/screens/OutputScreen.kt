@@ -769,24 +769,6 @@ fun OutputScreen(
                                 )
                             }
                         }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            OutputTogglePill(
-                                label = "Fade in",
-                                checked = audio.videoFadeInBlack,
-                                onClick = { viewModel.updateJobAudioSettings { it.copy(videoFadeInBlack = !it.videoFadeInBlack) } },
-                                modifier = Modifier.weight(1f).testTag("output_video_fade_in_switch")
-                            )
-                            OutputTogglePill(
-                                label = "Fade out",
-                                checked = audio.videoFadeOutBlack,
-                                onClick = { viewModel.updateJobAudioSettings { it.copy(videoFadeOutBlack = !it.videoFadeOutBlack) } },
-                                modifier = Modifier.weight(1f).testTag("output_video_fade_out_switch")
-                            )
-                        }
                     }
                 }
             }
@@ -1235,36 +1217,6 @@ fun OutputScreen(
             },
             containerColor = Surface,
             modifier = Modifier.testTag("notification_rationale_dialog")
-        )
-    }
-}
-
-@Composable
-private fun OutputTogglePill(
-    label: String,
-    checked: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    Box(
-        modifier = modifier
-            .height(40.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .background(if (checked) Raised else Ground)
-            .then(
-                if (checked) Modifier.border(1.5.dp, Accent, RoundedCornerShape(10.dp))
-                else Modifier.border(1.dp, DividerColor, RoundedCornerShape(10.dp))
-            )
-            .clickable(onClick = onClick)
-            .padding(horizontal = 8.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            text = label,
-            fontSize = 12.sp,
-            fontWeight = if (checked) FontWeight.Bold else FontWeight.Medium,
-            color = if (checked) Accent else TextPrimary,
-            maxLines = 1
         )
     }
 }

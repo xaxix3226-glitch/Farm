@@ -69,6 +69,11 @@ import com.example.domain.model.ColorAdjustments
 import com.example.domain.model.ColorPreset
 import com.example.domain.model.GeminiAnalysisStatus
 import com.example.domain.model.GeminiClipAnalysis
+import com.example.domain.model.FLASH_DEFAULT_INTENSITY
+import com.example.domain.model.FLASH_DURATION_SEC
+import com.example.domain.model.FLASH_MAX_INTENSITY
+import com.example.domain.model.FLASH_MIN_INTENSITY
+import com.example.domain.model.HookFlash
 import com.example.domain.model.HighlightTransitionMode
 import com.example.domain.model.HookTitle
 import com.example.domain.model.PauseCutEdit
@@ -111,6 +116,7 @@ import com.example.export.ExportManager
 import com.example.export.ExportQueueItem
 import com.example.export.ExportQueueRepository
 import com.example.export.ExportState
+import com.example.export.FlashVideoEffect
 import com.example.export.QueueItemStatus
 import com.example.player.ClipPlayer
 import com.example.ui.components.ClipTimelineMath
@@ -384,6 +390,11 @@ class MainViewModel internal constructor(
 
     private var lastColorPreviewUpdateMs: Long = 0L
     private var colorPreviewThrottleJob: CoroutineJob? = null
+    private val previewFlashesRef = java.util.concurrent.atomic.AtomicReference<List<HookFlash>>(emptyList())
+    @Volatile
+    private var previewHasFlashEffectAttached: Boolean = false
+    private var lastFlashPreviewSeekMs: Long = 0L
+    private var flashPreviewSeekThrottleJob: CoroutineJob? = null
 
     private val autoTranscriptionJob: CoroutineJob?
         get() = currentJob.value?.let { transcriptionJobsByProject[it.id] }
@@ -965,7 +976,7 @@ class MainViewModel internal constructor(
             }
             val effAudio = activeClip?.audioOverride ?: resumed.settings.audioSettings
             clipPlayer.setAudioPreview(effAudio.volumePct, effAudio.muted)
-            if (step == WizardStep.LAYOUT || step == WizardStep.CAPTIONS || step == WizardStep.EXPORT) {
+            if (step == WizardStep.LAYOUT || step == WizardStep.CAPTIONS || step == WizardStep.HOOK || step == WizardStep.EXPORT) {
                 applyCurrentLayoutEffect()
             }
         } else {
@@ -6051,6 +6062,7 @@ class MainViewModel internal constructor(
             _isColorHoldToCompare.value = comparing
             if (comparing) {
                 colorPreviewThrottleJob?.cancel()
+                previewHasFlashEffectAttached = false
                 clipPlayer.clearVideoEffects()
                 clipPlayer.videoEffectsError.value?.let { _layoutFallbackMessage.value = it }
             } else {
@@ -6201,9 +6213,53 @@ class MainViewModel internal constructor(
         clipPlayer.clearVideoEffectsError()
     }
 
+    private fun activeEffectClip(job: Job? = currentJob.value): Clip? {
+        if (job == null) return null
+        val clipId = _selectedLayoutClipId.value
+            ?.takeIf { id -> job.clips.any { it.id == id } }
+            ?: job.activeClipId.ifBlank { job.clips.firstOrNull()?.id.orEmpty() }
+        return job.clips.find { it.id == clipId } ?: job.clips.firstOrNull()
+    }
+
+    private fun editedClipDurationSec(clip: Clip): Float {
+        val editedMs = (clip.endMs - clip.startMs - clip.pauseCuts.sumOf { it.durationMs }).coerceAtLeast(100L)
+        return editedMs / 1000f
+    }
+
+    private fun currentPreviewEditedTimeMs(): Long {
+        val clip = activeEffectClip() ?: return 0L
+        val posMs = clipPlayer.currentPositionMs.value
+        return PauseDetector.sourceRelToEditedMs(
+            sourceRelMs = (posMs - clip.startMs).coerceAtLeast(0L),
+            cuts = clip.pauseCuts
+        )
+    }
+
+    private fun buildPreviewVideoEffects(
+        colorAdjustments: ColorAdjustments,
+        clip: Clip?
+    ): List<androidx.media3.common.Effect> {
+        val effects = ColorEffectFactory.buildVideoEffects(colorAdjustments).toMutableList()
+        val flashes = clip?.hookFlashes.orEmpty()
+        previewFlashesRef.set(flashes)
+        if (flashes.isNotEmpty()) {
+            effects.add(
+                FlashVideoEffect(
+                    flashesProvider = { previewFlashesRef.get() },
+                    previewTimeMsProvider = { currentPreviewEditedTimeMs() }
+                )
+            )
+            previewHasFlashEffectAttached = true
+        } else {
+            previewHasFlashEffectAttached = false
+        }
+        return effects
+    }
+
     private fun applyActiveColorPreviewOnly(colorAdjustments: ColorAdjustments) {
-        val colorEffects = ColorEffectFactory.buildVideoEffects(colorAdjustments)
-        clipPlayer.setVideoEffects(colorEffects)
+        val clip = activeEffectClip()
+        val effects = buildPreviewVideoEffects(colorAdjustments, clip)
+        clipPlayer.setVideoEffects(effects)
         val effectErr = clipPlayer.videoEffectsError.value
         if (effectErr != null) {
             _layoutFallbackMessage.value = effectErr
@@ -6218,6 +6274,7 @@ class MainViewModel internal constructor(
         val clip = job.clips.find { it.id == clipId } ?: job.clips.firstOrNull()
         try {
             if (_isColorHoldToCompare.value) {
+                previewHasFlashEffectAttached = false
                 clipPlayer.clearVideoEffects()
                 clipPlayer.videoEffectsError.value?.let { _layoutFallbackMessage.value = it }
             } else {
@@ -6783,6 +6840,153 @@ class MainViewModel internal constructor(
         updateClipHookTitle(clipId) { it.copy(enabled = false) }
     }
 
+    private fun refreshFlashPreviewIfPaused(throttle: Boolean) {
+        if (!throttle) {
+            flashPreviewSeekThrottleJob?.cancel()
+            lastFlashPreviewSeekMs = SystemClock.elapsedRealtime()
+            clipPlayer.refreshCurrentFrameIfPaused()
+            clipPlayer.videoEffectsError.value?.let { _layoutFallbackMessage.value = it }
+            return
+        }
+        val nowMs = SystemClock.elapsedRealtime()
+        val elapsed = nowMs - lastFlashPreviewSeekMs
+        if (lastFlashPreviewSeekMs == 0L || elapsed >= 35L) {
+            flashPreviewSeekThrottleJob?.cancel()
+            lastFlashPreviewSeekMs = nowMs
+            clipPlayer.refreshCurrentFrameIfPaused()
+        } else if (flashPreviewSeekThrottleJob?.isActive != true) {
+            val waitMs = (35L - elapsed).coerceIn(10L, 35L)
+            flashPreviewSeekThrottleJob = viewModelScope.launch {
+                delay(waitMs)
+                lastFlashPreviewSeekMs = SystemClock.elapsedRealtime()
+                clipPlayer.refreshCurrentFrameIfPaused()
+            }
+        }
+    }
+
+    fun addClipHookFlash(clipId: String, colorArgb: Long, startSec: Float): String? {
+        return try {
+            val job = currentJob.value ?: return null
+            val clip = job.clips.find { it.id == clipId } ?: return null
+            val clipDurSec = editedClipDurationSec(clip)
+            val maxStart = (clipDurSec - FLASH_DURATION_SEC).coerceAtLeast(0f)
+            val safeStart = if (startSec.isFinite()) startSec.coerceIn(0f, maxStart) else 0f
+            val newFlash = HookFlash(
+                startSec = safeStart,
+                colorArgb = colorArgb,
+                intensity = FLASH_DEFAULT_INTENSITY
+            )
+            val updatedFlashes = clip.hookFlashes + newFlash
+            val updatedClips = job.clips.map {
+                if (it.id == clipId) it.copy(hookFlashes = updatedFlashes, renderedSettingsHash = null) else it
+            }
+            jobRepository.updateJob(job.copy(clips = updatedClips))
+            previewFlashesRef.set(updatedFlashes)
+            if (!previewHasFlashEffectAttached) {
+                applyCurrentLayoutEffect()
+            } else {
+                refreshFlashPreviewIfPaused(throttle = false)
+            }
+            newFlash.id
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Throwable) {
+            val msg = "Add flash failed: ${e.localizedMessage ?: e.javaClass.simpleName}"
+            AppErrorReporter.report("MainViewModel.addClipHookFlash", e, msg, AppErrorSeverity.WARNING, showBanner = true)
+            _layoutFallbackMessage.value = msg
+            null
+        }
+    }
+
+    fun moveClipHookFlash(clipId: String, flashId: String, newStartSec: Float, throttlePreview: Boolean = true) {
+        try {
+            val job = currentJob.value ?: return
+            val clip = job.clips.find { it.id == clipId } ?: return
+            val clipDurSec = editedClipDurationSec(clip)
+            val maxStart = (clipDurSec - FLASH_DURATION_SEC).coerceAtLeast(0f)
+            val safeStart = if (newStartSec.isFinite()) newStartSec.coerceIn(0f, maxStart) else 0f
+            val updatedFlashes = clip.hookFlashes.map { flash ->
+                if (flash.id == flashId) flash.copy(startSec = safeStart) else flash
+            }
+            val updatedClips = job.clips.map {
+                if (it.id == clipId) it.copy(hookFlashes = updatedFlashes, renderedSettingsHash = null) else it
+            }
+            jobRepository.updateJob(job.copy(clips = updatedClips))
+            previewFlashesRef.set(updatedFlashes)
+            if (!previewHasFlashEffectAttached && updatedFlashes.isNotEmpty()) {
+                applyCurrentLayoutEffect()
+            } else {
+                refreshFlashPreviewIfPaused(throttle = throttlePreview)
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Throwable) {
+            val msg = "Move flash failed: ${e.localizedMessage ?: e.javaClass.simpleName}"
+            AppErrorReporter.report("MainViewModel.moveClipHookFlash", e, msg, AppErrorSeverity.WARNING, showBanner = true)
+            _layoutFallbackMessage.value = msg
+        }
+    }
+
+    fun updateClipHookFlashIntensity(
+        clipId: String,
+        flashId: String,
+        intensity: Float,
+        throttlePreview: Boolean = true
+    ) {
+        try {
+            val job = currentJob.value ?: return
+            val clip = job.clips.find { it.id == clipId } ?: return
+            val safeIntensity = if (intensity.isFinite()) {
+                intensity.coerceIn(FLASH_MIN_INTENSITY, FLASH_MAX_INTENSITY)
+            } else {
+                FLASH_DEFAULT_INTENSITY
+            }
+            val updatedFlashes = clip.hookFlashes.map { flash ->
+                if (flash.id == flashId) flash.copy(intensity = safeIntensity) else flash
+            }
+            val updatedClips = job.clips.map {
+                if (it.id == clipId) it.copy(hookFlashes = updatedFlashes, renderedSettingsHash = null) else it
+            }
+            jobRepository.updateJob(job.copy(clips = updatedClips))
+            previewFlashesRef.set(updatedFlashes)
+            if (!previewHasFlashEffectAttached && updatedFlashes.isNotEmpty()) {
+                applyCurrentLayoutEffect()
+            } else {
+                refreshFlashPreviewIfPaused(throttle = throttlePreview)
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Throwable) {
+            val msg = "Flash intensity update failed: ${e.localizedMessage ?: e.javaClass.simpleName}"
+            AppErrorReporter.report("MainViewModel.updateClipHookFlashIntensity", e, msg, AppErrorSeverity.WARNING, showBanner = true)
+            _layoutFallbackMessage.value = msg
+        }
+    }
+
+    fun removeClipHookFlash(clipId: String, flashId: String) {
+        try {
+            val job = currentJob.value ?: return
+            val clip = job.clips.find { it.id == clipId } ?: return
+            val updatedFlashes = clip.hookFlashes.filterNot { it.id == flashId }
+            val updatedClips = job.clips.map {
+                if (it.id == clipId) it.copy(hookFlashes = updatedFlashes, renderedSettingsHash = null) else it
+            }
+            jobRepository.updateJob(job.copy(clips = updatedClips))
+            previewFlashesRef.set(updatedFlashes)
+            if (updatedFlashes.isEmpty()) {
+                applyCurrentLayoutEffect()
+            } else {
+                refreshFlashPreviewIfPaused(throttle = false)
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Throwable) {
+            val msg = "Delete flash failed: ${e.localizedMessage ?: e.javaClass.simpleName}"
+            AppErrorReporter.report("MainViewModel.removeClipHookFlash", e, msg, AppErrorSeverity.WARNING, showBanner = true)
+            _layoutFallbackMessage.value = msg
+        }
+    }
+
     fun regenerateGeminiHooks(clipId: String? = null, userInstruction: String? = null) {
         val job = currentJob.value ?: return
         val targetClip = (clipId?.let { id -> job.clips.find { it.id == id } })
@@ -7301,6 +7505,52 @@ class MainViewModel internal constructor(
                 "Saved SRT to Movies/Clip Farm/$baseName.srt"
             } else {
                 "Could not save SRT file"
+            }
+        }
+    }
+
+    fun exportClipTranscriptPdf(clipId: String) {
+        val job = currentJob.value ?: return
+        val clip = job.clips.find { it.id == clipId } ?: return
+        viewModelScope.launch {
+            try {
+                val videoName = job.sourceName.substringBeforeLast(".").ifBlank { "video" }
+                val clipTitle = clip.title.ifBlank { "clip" }
+                val baseName = "${SrtExporter.sanitizePdfFileName(videoName, "video")} - ${SrtExporter.sanitizePdfFileName(clipTitle, "clip")}"
+                val pdfBytes = withContext(Dispatchers.IO) {
+                    SrtExporter.buildTranscriptPdf(
+                        videoName = videoName,
+                        clip = clip,
+                        settings = job.settings
+                    )
+                }
+                if (pdfBytes == null) {
+                    _paritySavedMessage.value = "No caption words to export"
+                    return@launch
+                }
+                val uri = withContext(Dispatchers.IO) {
+                    SrtExporter.savePdf(getApplication(), baseName, pdfBytes)
+                }
+                _paritySavedMessage.value = if (uri != null) {
+                    "Saved PDF to Download/Clip Farm/$baseName.pdf"
+                } else {
+                    AppErrorReporter.reportNotice(
+                        "MainViewModel.exportClipTranscriptPdf",
+                        "Failed to save PDF '$baseName.pdf' to Download/Clip Farm"
+                    )
+                    "Could not save PDF"
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Throwable) {
+                AppErrorReporter.report(
+                    source = "MainViewModel.exportClipTranscriptPdf",
+                    throwable = e,
+                    userMessage = "Could not save PDF: ${e.localizedMessage ?: e.javaClass.simpleName}",
+                    severity = AppErrorSeverity.ERROR,
+                    showBanner = true
+                )
+                _paritySavedMessage.value = "Could not save PDF"
             }
         }
     }

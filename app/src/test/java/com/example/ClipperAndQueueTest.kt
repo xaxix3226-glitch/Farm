@@ -6,16 +6,24 @@ import com.example.domain.caption.HookTitleRenderer
 import com.example.domain.caption.HookTitleSuggester
 import com.example.domain.model.AudioSettings
 import com.example.domain.model.Clip
+import com.example.domain.model.FLASH_COLOR_OPTIONS
+import com.example.domain.model.FLASH_DEFAULT_INTENSITY
+import com.example.domain.model.HookFlash
 import com.example.domain.model.HookTitle
 import com.example.domain.model.HookTitleDuration
 import com.example.domain.model.HookTitleStyle
 import com.example.domain.model.JobSettings
 import com.example.domain.model.Word
+import com.example.domain.model.computeClipSettingsHash
 import com.example.domain.transcription.SentenceSnapper
 import com.example.export.FadeVideoEffect
+import com.example.export.FlashVideoEffect
 import com.example.util.SrtExporter
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.PI
@@ -207,5 +215,221 @@ class ClipperAndQueueTest {
         assertEquals(1.0f, FadeVideoEffect.fadeBrightnessAt(2500L, 5000L, fadeInBlack = true, fadeOutBlack = true), 0.001f)
         assertEquals(0.5f, FadeVideoEffect.fadeBrightnessAt(4850L, 5000L, fadeInBlack = true, fadeOutBlack = true), 0.02f)
         assertEquals(0.0f, FadeVideoEffect.fadeBrightnessAt(5000L, 5000L, fadeInBlack = true, fadeOutBlack = true), 0.001f)
+    }
+
+    @Test
+    fun fadeVideoEffect_customSecondsRamp() {
+        // Test custom 1.0s fade in and 2.0s fade out on 5000ms clip
+        val fadeIn = 1.0f
+        val fadeOut = 2.0f
+        assertEquals(0.0f, FadeVideoEffect.fadeBrightnessAt(0L, 5000L, fadeIn, fadeOut), 0.001f)
+        assertEquals(0.5f, FadeVideoEffect.fadeBrightnessAt(500L, 5000L, fadeIn, fadeOut), 0.01f)
+        assertEquals(1.0f, FadeVideoEffect.fadeBrightnessAt(1000L, 5000L, fadeIn, fadeOut), 0.001f)
+        assertEquals(1.0f, FadeVideoEffect.fadeBrightnessAt(2000L, 5000L, fadeIn, fadeOut), 0.001f)
+        // 4000ms has 1000ms remaining; for 2000ms fadeOut -> 1000 / 2000 = 0.5f
+        assertEquals(0.5f, FadeVideoEffect.fadeBrightnessAt(4000L, 5000L, fadeIn, fadeOut), 0.01f)
+        assertEquals(0.0f, FadeVideoEffect.fadeBrightnessAt(5000L, 5000L, fadeIn, fadeOut), 0.001f)
+
+        // Off (0s) -> constant 1.0f
+        assertEquals(1.0f, FadeVideoEffect.fadeBrightnessAt(0L, 5000L, 0f, 0f), 0.001f)
+        assertEquals(1.0f, FadeVideoEffect.fadeBrightnessAt(5000L, 5000L, 0f, 0f), 0.001f)
+    }
+
+    @Test
+    fun audioSettings_videoFadeSec_andLegacyFallback() {
+        val defaultAudio = com.example.domain.model.AudioSettings()
+        assertEquals(0f, defaultAudio.videoFadeInSec, 0.001f)
+        assertEquals(0f, defaultAudio.videoFadeOutSec, 0.001f)
+        assertEquals(0f, defaultAudio.effectiveVideoFadeInSec, 0.001f)
+        assertEquals(0f, defaultAudio.effectiveVideoFadeOutSec, 0.001f)
+
+        // Old project with boolean switch on -> treated as 0.3s
+        val legacyAudio = com.example.domain.model.AudioSettings(
+            videoFadeInBlack = true,
+            videoFadeOutBlack = true
+        )
+        assertEquals(0.3f, legacyAudio.effectiveVideoFadeInSec, 0.001f)
+        assertEquals(0.3f, legacyAudio.effectiveVideoFadeOutSec, 0.001f)
+
+        // New adjustable sliders
+        val customAudio = com.example.domain.model.AudioSettings(
+            videoFadeInSec = 1.5f,
+            videoFadeOutSec = 0.8f
+        )
+        assertEquals(1.5f, customAudio.effectiveVideoFadeInSec, 0.001f)
+        assertEquals(0.8f, customAudio.effectiveVideoFadeOutSec, 0.001f)
+    }
+
+    @Test
+    fun jobCacheKey_changesWhenVideoFadeDurationsChange() {
+        val clip = com.example.domain.model.Clip(
+            id = "c1",
+            title = "Test Clip",
+            startMs = 0L,
+            endMs = 5000L
+        )
+        val defaultSettings = com.example.domain.model.JobSettings()
+        val hash1 = com.example.domain.model.computeClipSettingsHash(clip, defaultSettings)
+
+        val fadeSettings = defaultSettings.copy(
+            audioSettings = defaultSettings.audioSettings.copy(videoFadeInSec = 1.0f)
+        )
+        val hash2 = com.example.domain.model.computeClipSettingsHash(clip, fadeSettings)
+        org.junit.Assert.assertNotEquals("Hash must change when videoFadeInSec changes", hash1, hash2)
+
+        val fadeOutSettings = defaultSettings.copy(
+            audioSettings = defaultSettings.audioSettings.copy(videoFadeOutSec = 0.5f)
+        )
+        val hash3 = com.example.domain.model.computeClipSettingsHash(clip, fadeOutSettings)
+        org.junit.Assert.assertNotEquals("Hash must change when videoFadeOutSec changes", hash1, hash3)
+        org.junit.Assert.assertNotEquals("Hash must change between fadeIn vs fadeOut", hash2, hash3)
+    }
+
+    @Test
+    fun flashColorOptions_containsOnlyRedAndGreenForNow() {
+        assertEquals(2, FLASH_COLOR_OPTIONS.size)
+        assertEquals("Red", FLASH_COLOR_OPTIONS[0].label)
+        assertEquals(0xFFFF2020L, FLASH_COLOR_OPTIONS[0].argb)
+        assertEquals("Green", FLASH_COLOR_OPTIONS[1].label)
+        assertEquals(0xFF20FF50L, FLASH_COLOR_OPTIONS[1].argb)
+    }
+
+    @Test
+    fun flashVideoEffect_fixed06SecEnvelope() {
+        val flash = HookFlash(
+            id = "f1",
+            startSec = 1.0f,
+            colorArgb = 0xFFFF2020L,
+            intensity = FLASH_DEFAULT_INTENSITY // 0.45f
+        )
+        val flashes = listOf(flash)
+
+        // Before start
+        assertEquals(0f, FlashVideoEffect.flashOverlayAt(999L, flashes).second, 0.001f)
+        // At start (0%)
+        assertEquals(0f, FlashVideoEffect.flashOverlayAt(1000L, flashes).second, 0.001f)
+        // Halfway up rise (65ms of 130ms)
+        assertEquals(0.225f, FlashVideoEffect.flashOverlayAt(1065L, flashes).second, 0.005f)
+        // Peak at +0.13s (1130ms)
+        val (peakColor, peakAlpha) = FlashVideoEffect.flashOverlayAt(1130L, flashes)
+        assertEquals(0xFFFF2020L, peakColor)
+        assertEquals(0.45f, peakAlpha, 0.001f)
+        // Halfway down fall (+130 + 225 = 1355ms)
+        assertEquals(0.225f, FlashVideoEffect.flashOverlayAt(1355L, flashes).second, 0.005f)
+        // Back to 0% after 0.45s decay (1580ms) and through 0.6s end (1600ms)
+        assertEquals(0f, FlashVideoEffect.flashOverlayAt(1580L, flashes).second, 0.001f)
+        assertEquals(0f, FlashVideoEffect.flashOverlayAt(1599L, flashes).second, 0.001f)
+        assertEquals(0f, FlashVideoEffect.flashOverlayAt(1600L, flashes).second, 0.001f)
+    }
+
+    @Test
+    fun flashVideoEffect_overlapPicksStrongerAtEachMoment() {
+        val red = HookFlash(
+            id = "red",
+            startSec = 1.0f,
+            colorArgb = 0xFFFF2020L,
+            intensity = 0.80f
+        )
+        val green = HookFlash(
+            id = "green",
+            startSec = 1.3f,
+            colorArgb = 0xFF20FF50L,
+            intensity = 0.50f
+        )
+        val flashes = listOf(red, green)
+
+        // At 1130ms: Red is at peak 0.80, Green has not started
+        val at1130 = FlashVideoEffect.flashOverlayAt(1130L, flashes)
+        assertEquals(0xFFFF2020L, at1130.first)
+        assertEquals(0.80f, at1130.second, 0.001f)
+
+        // At 1310ms: Red fading (180ms into 450ms -> 0.80 * 270/450 = 0.48), Green rising (10ms/130ms * 0.50 = 0.038)
+        val at1310 = FlashVideoEffect.flashOverlayAt(1310L, flashes)
+        assertEquals(0xFFFF2020L, at1310.first)
+        assertEquals(0.48f, at1310.second, 0.01f)
+
+        // At 1430ms: Red fading (300ms into 450ms -> 0.80 * 150/450 = 0.267), Green at peak (0.50) -> Green wins
+        val at1430 = FlashVideoEffect.flashOverlayAt(1430L, flashes)
+        assertEquals(0xFF20FF50L, at1430.first)
+        assertEquals(0.50f, at1430.second, 0.001f)
+    }
+
+    @Test
+    fun jobCacheKeyAndSerialization_preserveAndTrackHookFlashes() {
+        val baseClip = Clip(id = "c1", title = "Clip", startMs = 0L, endMs = 8000L)
+        val settings = JobSettings()
+        val h0 = computeClipSettingsHash(baseClip, settings)
+
+        val flash = HookFlash(id = "f1", startSec = 2.0f, colorArgb = 0xFF20FF50L, intensity = 0.45f)
+        val withFlash = baseClip.copy(hookFlashes = listOf(flash))
+        val h1 = computeClipSettingsHash(withFlash, settings)
+        assertNotEquals("Adding a flash must invalidate settings cache hash", h0, h1)
+
+        val movedFlash = withFlash.copy(hookFlashes = listOf(flash.copy(startSec = 3.5f)))
+        val h2 = computeClipSettingsHash(movedFlash, settings)
+        assertNotEquals("Moving a flash must invalidate settings cache hash", h1, h2)
+
+        val brighterFlash = withFlash.copy(hookFlashes = listOf(flash.copy(intensity = 0.90f)))
+        val h3 = computeClipSettingsHash(brighterFlash, settings)
+        assertNotEquals("Changing flash intensity must invalidate settings cache hash", h1, h3)
+
+        val json = Json { ignoreUnknownKeys = true }
+        val encoded = json.encodeToString(withFlash)
+        val decoded = json.decodeFromString<Clip>(encoded)
+        assertEquals(1, decoded.hookFlashes.size)
+        assertEquals(flash, decoded.hookFlashes.first())
+    }
+
+    @Test
+    fun transcriptPdfLines_usesOriginalVideoTimestampsBreaksEvery8sAndAppliesFilters() {
+        val clipStartMs = (15L * 60L + 23L) * 1000L // 0:15:23
+        val clip = Clip(
+            id = "c1",
+            title = "Hook Clip",
+            startMs = clipStartMs,
+            endMs = clipStartMs + 25_000L,
+            words = listOf(
+                Word("skipped", -500L, -100L, outsideClip = true),
+                Word("Hello", 0L, 400L),
+                Word("shit", 4_000L, 4_400L),
+                Word("everyone", 7_500L, 7_900L),
+                // >= 8s from first word (0ms -> 8200ms): starts new line at 0:15:31
+                Word("Next", 8_200L, 8_600L),
+                Word("section", 12_000L, 12_400L),
+                // >= 8s from 8200ms (16500ms - 8200ms = 8300ms): starts new line at 0:15:39
+                Word("Finally", 16_500L, 17_000L)
+            )
+        )
+        val settings = JobSettings(
+            captionSettings = com.example.domain.model.CaptionSettings(censorProfanity = true)
+        )
+        val lines = SrtExporter.buildTranscriptPdfLines(clip, settings)
+        assertEquals(3, lines.size)
+        assertTrue(lines[0].startsWith("[0:15:23] "))
+        assertFalse(lines[0].contains("skipped"))
+        assertFalse(lines[0].contains("shit"))
+        assertTrue(lines[0].contains("everyone"))
+        assertTrue(lines[1].startsWith("[0:15:31] Next section"))
+        assertTrue(lines[2].startsWith("[0:15:39] Finally"))
+
+        // Verify H:MM:SS timestamps can be parsed directly by PasteClipRangesParser
+        val t0 = lines[0].substringAfter('[').substringBefore(']')
+        val t1 = lines[1].substringAfter('[').substringBefore(']')
+        val parsed = com.example.util.PasteClipRangesParser.parse("$t0-$t1", clipStartMs + 30_000L)
+        assertTrue(parsed.errors.isEmpty())
+        assertEquals(1, parsed.ranges.size)
+        assertEquals(clipStartMs, parsed.ranges[0].startMs)
+        assertEquals(clipStartMs + 8_000L, parsed.ranges[0].endMs)
+    }
+
+    @Test
+    fun transcriptPdfWrapping_wrapsLongLineAtWordBoundaries() {
+        val wrapped = SrtExporter.wrapTextByWidth(
+            text = "[0:15:23] one two three four five six seven eight",
+            maxWidth = 120f,
+            measureWidth = { s -> s.length * 8f } // max 15 chars per line
+        )
+        assertTrue(wrapped.size >= 3)
+        assertTrue(wrapped.all { it.length * 8f <= 120f })
     }
 }

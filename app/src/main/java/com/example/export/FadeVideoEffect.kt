@@ -13,33 +13,53 @@ import com.example.util.AppErrorReporter
 import com.example.util.AppErrorSeverity
 
 /**
- * Shared Media3 GlEffect applying 0.3s fade-in from black and/or 0.3s fade-out to black
- * in the exact single render pass (used in both preview and Transformer export).
+ * Shared Media3 GlEffect applying adjustable fade-in from black and/or fade-out to black
+ * in the exact single render pass (used in Transformer export and video rendering).
  * Zero per-frame allocations.
  */
 @OptIn(UnstableApi::class)
 class FadeVideoEffect(
     private val clipDurationMs: Long,
-    private val fadeInBlack: Boolean,
-    private val fadeOutBlack: Boolean,
-    private val fadeDurationMs: Long = 300L
+    val fadeInSec: Float = 0f,
+    val fadeOutSec: Float = 0f
 ) : GlEffect {
+
+    constructor(
+        clipDurationMs: Long,
+        fadeInBlack: Boolean,
+        fadeOutBlack: Boolean,
+        fadeDurationMs: Long = 300L
+    ) : this(
+        clipDurationMs = clipDurationMs,
+        fadeInSec = if (fadeInBlack) fadeDurationMs / 1000f else 0f,
+        fadeOutSec = if (fadeOutBlack) fadeDurationMs / 1000f else 0f
+    )
 
     override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram {
         return FadeVideoShaderProgram(
             useHdr = useHdr,
             clipDurationMs = clipDurationMs.coerceAtLeast(1L),
-            fadeInBlack = fadeInBlack,
-            fadeOutBlack = fadeOutBlack,
-            fadeDurationMs = fadeDurationMs.coerceAtLeast(1L)
+            fadeInMs = (fadeInSec * 1000f).toLong().coerceAtLeast(0L),
+            fadeOutMs = (fadeOutSec * 1000f).toLong().coerceAtLeast(0L)
         )
     }
 
     override fun isNoOp(inputWidth: Int, inputHeight: Int): Boolean {
-        return !fadeInBlack && !fadeOutBlack
+        return fadeInSec <= 0f && fadeOutSec <= 0f
     }
 
     companion object {
+        fun fadeBrightnessAt(
+            timeMs: Long,
+            clipDurationMs: Long,
+            fadeInSec: Float,
+            fadeOutSec: Float
+        ): Float {
+            val fadeInMs = (fadeInSec * 1000f).toLong()
+            val fadeOutMs = (fadeOutSec * 1000f).toLong()
+            return fadeBrightnessAtMs(timeMs, clipDurationMs, fadeInMs, fadeOutMs)
+        }
+
         /**
          * Pure shared math computing video brightness multiplier [0f..1f] at [timeMs] within [clipDurationMs].
          */
@@ -50,17 +70,29 @@ class FadeVideoEffect(
             fadeOutBlack: Boolean,
             fadeDurationMs: Long = 300L
         ): Float {
-            if (!fadeInBlack && !fadeOutBlack) return 1.0f
+            val fadeInMs = if (fadeInBlack) fadeDurationMs else 0L
+            val fadeOutMs = if (fadeOutBlack) fadeDurationMs else 0L
+            return fadeBrightnessAtMs(timeMs, clipDurationMs, fadeInMs, fadeOutMs)
+        }
+
+        fun fadeBrightnessAtMs(
+            timeMs: Long,
+            clipDurationMs: Long,
+            fadeInMs: Long,
+            fadeOutMs: Long
+        ): Float {
+            if (fadeInMs <= 0L && fadeOutMs <= 0L) return 1.0f
             val safeDur = clipDurationMs.coerceAtLeast(1L)
-            val fadeDur = fadeDurationMs.coerceIn(1L, safeDur)
             var gain = 1.0f
-            if (fadeInBlack && timeMs < fadeDur) {
-                gain = (timeMs.coerceAtLeast(0L).toFloat() / fadeDur.toFloat()).coerceIn(0f, 1f)
+            if (fadeInMs > 0L && timeMs < fadeInMs) {
+                val clampedFadeIn = minOf(fadeInMs, safeDur)
+                gain = (timeMs.coerceAtLeast(0L).toFloat() / clampedFadeIn.toFloat()).coerceIn(0f, 1f)
             }
-            if (fadeOutBlack) {
+            if (fadeOutMs > 0L) {
+                val clampedFadeOut = minOf(fadeOutMs, safeDur)
                 val remaining = (safeDur - timeMs).coerceAtLeast(0L)
-                if (remaining < fadeDur) {
-                    val outGain = (remaining.toFloat() / fadeDur.toFloat()).coerceIn(0f, 1f)
+                if (remaining < clampedFadeOut) {
+                    val outGain = (remaining.toFloat() / clampedFadeOut.toFloat()).coerceIn(0f, 1f)
                     gain = minOf(gain, outGain)
                 }
             }
@@ -73,9 +105,8 @@ class FadeVideoEffect(
 private class FadeVideoShaderProgram(
     useHdr: Boolean,
     private val clipDurationMs: Long,
-    private val fadeInBlack: Boolean,
-    private val fadeOutBlack: Boolean,
-    private val fadeDurationMs: Long
+    private val fadeInMs: Long,
+    private val fadeOutMs: Long
 ) : SingleFrameGlShaderProgram(useHdr) {
 
     private val glProgram: GlProgram
@@ -129,12 +160,11 @@ private class FadeVideoShaderProgram(
 
     override fun drawFrame(inputTexId: Int, presentationTimeUs: Long) {
         val timeMs = presentationTimeUs / 1000L
-        val gain = FadeVideoEffect.fadeBrightnessAt(
+        val gain = FadeVideoEffect.fadeBrightnessAtMs(
             timeMs = timeMs,
             clipDurationMs = clipDurationMs,
-            fadeInBlack = fadeInBlack,
-            fadeOutBlack = fadeOutBlack,
-            fadeDurationMs = fadeDurationMs
+            fadeInMs = fadeInMs,
+            fadeOutMs = fadeOutMs
         )
 
         glProgram.use()

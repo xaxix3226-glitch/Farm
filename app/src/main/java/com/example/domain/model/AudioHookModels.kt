@@ -16,10 +16,26 @@ data class AudioSettings(
     val videoFadeInBlack: Boolean = false, // 0.3s fade in from black (video + audio)
     val videoFadeOutBlack: Boolean = false, // 0.3s fade out to black (video + audio)
     val cleanAudio: Boolean = false, // OFF by default; high-pass + adaptive background noise suppression
-    val cleanAudioMode: String = "Off" // "Off", "Light", "Strong"
+    val cleanAudioMode: String = "Off", // "Off", "Light", "Strong"
+    val videoFadeInSec: Float = 0f, // 0f .. 2.0f
+    val videoFadeOutSec: Float = 0f // 0f .. 2.0f
 ) {
+    val effectiveVideoFadeInSec: Float
+        get() = when {
+            videoFadeInSec > 0f -> videoFadeInSec
+            videoFadeInBlack -> 0.3f
+            else -> 0f
+        }
+
+    val effectiveVideoFadeOutSec: Float
+        get() = when {
+            videoFadeOutSec > 0f -> videoFadeOutSec
+            videoFadeOutBlack -> 0.3f
+            else -> 0f
+        }
+
     fun resolvedSummary(): String =
-        "$normalizeLoudness:$volumePct:$muted:$fadeInSec:$fadeOutSec:$videoFadeInBlack:$videoFadeOutBlack:$cleanAudio:$cleanAudioMode"
+        "$normalizeLoudness:$volumePct:$muted:$fadeInSec:$fadeOutSec:$videoFadeInBlack:$videoFadeOutBlack:$cleanAudio:$cleanAudioMode:$effectiveVideoFadeInSec:$effectiveVideoFadeOutSec"
 }
 
 @Serializable
@@ -115,3 +131,30 @@ data class HookTitle(
     val useCustomStyling: Boolean = false,
     val rotationDeg: Float = 0f
 )
+
+data class FlashColorOption(
+    val id: String,
+    val label: String,
+    val argb: Long
+)
+
+val FLASH_COLOR_OPTIONS: List<FlashColorOption> = listOf(
+    FlashColorOption(id = "red", label = "Red", argb = 0xFFFF2020L),
+    FlashColorOption(id = "green", label = "Green", argb = 0xFF20FF50L)
+)
+
+const val FLASH_DURATION_SEC: Float = 0.6f
+const val FLASH_RISE_SEC: Float = 0.13f
+const val FLASH_FALL_SEC: Float = 0.45f
+const val FLASH_DEFAULT_INTENSITY: Float = 0.45f
+const val FLASH_MIN_INTENSITY: Float = 0.10f
+const val FLASH_MAX_INTENSITY: Float = 1.00f
+
+@Serializable
+data class HookFlash(
+    val id: String = java.util.UUID.randomUUID().toString(),
+    val startSec: Float = 0f,
+    val colorArgb: Long = 0xFFFF2020L,
+    val intensity: Float = FLASH_DEFAULT_INTENSITY
+)
+

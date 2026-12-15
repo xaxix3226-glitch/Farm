@@ -362,49 +362,5 @@ fun StudioAudioTab(
             valueRange = 0f..1f,
             valueText = String.format("%.1fs", audioSettings.fadeOutSec)
         )
-
-        // Video black fades (0.3s video + audio)
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            FadeToggleChip(
-                label = "Black Fade In (0.3s)",
-                checked = audioSettings.videoFadeInBlack,
-                onToggle = { onUpdate { it.copy(videoFadeInBlack = !it.videoFadeInBlack) } },
-                modifier = Modifier.weight(1f)
-            )
-            FadeToggleChip(
-                label = "Black Fade Out (0.3s)",
-                checked = audioSettings.videoFadeOutBlack,
-                onToggle = { onUpdate { it.copy(videoFadeOutBlack = !it.videoFadeOutBlack) } },
-                modifier = Modifier.weight(1f)
-            )
-        }
-    }
-}
-
-@Composable
-private fun FadeToggleChip(
-    label: String,
-    checked: Boolean,
-    onToggle: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    Box(
-        modifier = modifier
-            .height(40.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(if (checked) Raised else Ground)
-            .then(if (checked) Modifier.border(1.5.dp, Accent, RoundedCornerShape(8.dp)) else Modifier)
-            .clickable(onClick = onToggle),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            text = label,
-            fontSize = 12.sp,
-            fontWeight = if (checked) FontWeight.Bold else FontWeight.Medium,
-            color = if (checked) Accent else TextPrimary
-        )
     }
 }

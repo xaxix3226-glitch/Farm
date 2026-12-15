@@ -189,13 +189,13 @@ class ClipAudioProcessor(
 
         fun computeFadeInSeconds(settings: AudioSettings): Float {
             val userFade = settings.fadeInSec.coerceIn(0f, 1.0f)
-            val videoFade = if (settings.videoFadeInBlack) VIDEO_BLACK_FADE_SEC else 0f
+            val videoFade = settings.effectiveVideoFadeInSec
             return maxOf(userFade, videoFade)
         }
 
         fun computeFadeOutSeconds(settings: AudioSettings): Float {
             val userFade = settings.fadeOutSec.coerceIn(0f, 1.0f)
-            val videoFade = if (settings.videoFadeOutBlack) VIDEO_BLACK_FADE_SEC else 0f
+            val videoFade = settings.effectiveVideoFadeOutSec
             return maxOf(userFade, videoFade)
         }
 
