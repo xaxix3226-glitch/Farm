@@ -46,6 +46,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.FolderSpecial
 import androidx.compose.material.icons.filled.HourglassTop
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PlayArrow
@@ -92,7 +93,8 @@ import androidx.core.content.FileProvider
 import com.example.data.repository.ExportedVideoItem
 import com.example.domain.model.ClipStatus
 import com.example.domain.model.Job
-import com.example.domain.model.wizardSteps
+import com.example.domain.model.ProjectMode
+import com.example.domain.model.stepsForMode
 import com.example.export.ExportQueueItem
 import com.example.export.QueueItemStatus
 import com.example.ui.MainViewModel
@@ -131,6 +133,7 @@ fun HomeScreen(
     val pendingDelete by viewModel.pendingMediaDelete.collectAsState()
     val findClipsRecord by viewModel.findClipsJobRecord.collectAsState()
     val transcribingProjectIds by viewModel.transcribingProjectIds.collectAsState()
+    val developerMode by viewModel.developerMode.collectAsState()
 
     var projectForRename by remember { mutableStateOf<Job?>(null) }
     var renameInput by remember { mutableStateOf("") }
@@ -233,22 +236,24 @@ fun HomeScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(48.dp)
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(Surface)
-                                .border(1.dp, DividerColor, RoundedCornerShape(14.dp))
-                                .clickable { viewModel.openSettingsDiagnostics() }
-                                .testTag("home_diagnostics_button"),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.ErrorOutline,
-                                contentDescription = "Diagnostics",
-                                tint = if (errorEntries.isNotEmpty()) ErrorRed else TextSecondary,
-                                modifier = Modifier.size(20.dp)
-                            )
+                        if (developerMode) {
+                            Box(
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(Surface)
+                                    .border(1.dp, DividerColor, RoundedCornerShape(14.dp))
+                                    .clickable { viewModel.openSettingsDiagnostics() }
+                                    .testTag("home_diagnostics_button"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.ErrorOutline,
+                                    contentDescription = "Diagnostics",
+                                    tint = if (errorEntries.isNotEmpty()) ErrorRed else TextSecondary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                         }
 
                         Box(
@@ -403,51 +408,110 @@ fun HomeScreen(
                 }
             }
 
-            // SECONDARY CARD: NEW CLIP (EXISTING 5-STEP MANUAL FLOW)
+            // SECONDARY ROW: NEW CLIP (EXISTING FLOW) + PODCAST (7-STEP WIDE FLOW)
             item {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .defaultMinSize(minHeight = 64.dp)
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(Surface)
-                        .border(1.dp, DividerColor, RoundedCornerShape(16.dp))
-                        .clickable { viewModel.startNewVideoFromHome() }
-                        .padding(14.dp)
-                        .testTag("home_new_video_button"),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Box(
+                    Row(
                         modifier = Modifier
-                            .size(44.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(Raised)
-                            .border(1.dp, DividerColor, RoundedCornerShape(12.dp)),
-                        contentAlignment = Alignment.Center
+                            .weight(1f)
+                            .defaultMinSize(minHeight = 76.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Surface)
+                            .border(1.dp, DividerColor, RoundedCornerShape(16.dp))
+                            .clickable { viewModel.startNewVideoFromHome() }
+                            .padding(12.dp)
+                            .testTag("home_new_video_button"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Add,
-                            contentDescription = "New clip",
-                            tint = TextPrimary,
-                            modifier = Modifier.size(20.dp)
-                        )
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(11.dp))
+                                .background(Raised)
+                                .border(1.dp, DividerColor, RoundedCornerShape(11.dp)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Add,
+                                contentDescription = "New clip",
+                                tint = TextPrimary,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "New clip",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "Cut it yourself",
+                                fontSize = 11.sp,
+                                color = TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(2.dp)
+
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .defaultMinSize(minHeight = 76.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Surface)
+                            .border(1.dp, Accent.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
+                            .clickable { viewModel.startNewPodcastFromHome() }
+                            .padding(12.dp)
+                            .testTag("home_podcast_button"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Text(
-                            text = "New clip",
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = TextPrimary
-                        )
-                        Text(
-                            text = "Cut it yourself, step by step",
-                            fontSize = 12.sp,
-                            color = TextSecondary
-                        )
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(11.dp))
+                                .background(Accent.copy(alpha = 0.14f))
+                                .border(1.dp, Accent.copy(alpha = 0.35f), RoundedCornerShape(11.dp)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Mic,
+                                contentDescription = "Podcast",
+                                tint = Accent,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "Podcast",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "Wide 7-step edit",
+                                fontSize = 11.sp,
+                                color = TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
             }
@@ -458,10 +522,10 @@ fun HomeScreen(
                     val isExported = job.clips.isNotEmpty() &&
                         job.clips.all { it.status == ClipStatus.DONE && !it.outdated && it.outputs.any { o -> !o.fileDeleted } }
                     val stageLabel = if (isExported) {
-                        "Exported"
+                        if (job.mode == ProjectMode.PODCAST) "Podcast · Exported" else "Exported"
                     } else {
-                        val stepTitle = wizardSteps.find { it.id == job.currentStepId }?.title ?: "Cut"
-                        stepTitle
+                        val stepTitle = stepsForMode(job.mode).find { it.id == job.currentStepId }?.titleForMode(job.mode) ?: "Cut"
+                        if (job.mode == ProjectMode.PODCAST) "Podcast · $stepTitle" else stepTitle
                     }
                     Row(
                         modifier = Modifier
@@ -693,8 +757,8 @@ fun HomeScreen(
                 }
             }
 
-            // VISIBLE ERRORS CARD (if any)
-            if (errorEntries.isNotEmpty()) {
+            // VISIBLE ERRORS CARD (developer mode only)
+            if (developerMode && errorEntries.isNotEmpty()) {
                 item {
                     Row(
                         modifier = Modifier
@@ -833,7 +897,7 @@ fun HomeScreen(
                             color = TextPrimary
                         )
                         Text(
-                            text = "Tap \"Find clips\" or \"New clip\" above to start clipping.",
+                            text = "Tap \"Find clips\", \"New clip\", or \"Podcast\" above to start.",
                             fontSize = 13.sp,
                             color = TextSecondary
                         )
@@ -1392,9 +1456,10 @@ private fun RecentProjectRow(
     val allExported = project.clips.isNotEmpty() &&
         project.clips.all { it.status == ClipStatus.DONE && !it.outdated && it.outputs.any { o -> !o.fileDeleted } }
     val stepChipLabel = if (allExported) {
-        "Exported"
+        if (project.mode == ProjectMode.PODCAST) "Podcast · Exported" else "Exported"
     } else {
-        wizardSteps.find { it.id == project.currentStepId }?.title ?: "Cut"
+        val stepTitle = stepsForMode(project.mode).find { it.id == project.currentStepId }?.titleForMode(project.mode) ?: "Cut"
+        if (project.mode == ProjectMode.PODCAST) "Podcast · $stepTitle" else stepTitle
     }
     val chipColor = if (allExported) Accent else TextSecondary
 

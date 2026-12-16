@@ -100,7 +100,7 @@ class GeometryAndTimeTest {
 
     @Test
     fun testBuiltInTemplatesCount() {
-        assertEquals(29, BuiltInTemplates.TEMPLATES.size)
+        assertEquals(31, BuiltInTemplates.TEMPLATES.size)
         assertNotNull(BuiltInTemplates.getById("creator_clean"))
         assertNotNull(BuiltInTemplates.getById("bold_outline"))
         assertNotNull(BuiltInTemplates.getById("boxed_highlight"))
@@ -129,6 +129,9 @@ class GeometryAndTimeTest {
         assertNotNull(BuiltInTemplates.getById("handwritten_underline"))
         assertNotNull(BuiltInTemplates.getById("bouncy_black_word"))
         assertNotNull(BuiltInTemplates.getById("navy_on_white_halo"))
+        assertNotNull(BuiltInTemplates.getById("build_up_fade"))
+        assertNotNull(BuiltInTemplates.getById("clean_subtitle"))
+        assertNotNull(BuiltInTemplates.getById("tight_word"))
     }
 
     @Test

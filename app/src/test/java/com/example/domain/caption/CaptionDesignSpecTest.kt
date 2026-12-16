@@ -63,17 +63,19 @@ class CaptionDesignSpecTest {
             "handwritten_underline",
             "bouncy_black_word",
             "navy_on_white_halo",
-            "build_up_fade"
+            "build_up_fade",
+            "clean_subtitle",
+            "tight_word"
         )
-        assertEquals(29, BuiltInTemplates.TEMPLATES.size)
+        assertEquals(31, BuiltInTemplates.TEMPLATES.size)
         assertEquals(expectedIds, BuiltInTemplates.TEMPLATES.map { it.id })
-        assertEquals(29, BuiltInTemplates.TEMPLATES.map { it.name }.toSet().size)
+        assertEquals(31, BuiltInTemplates.TEMPLATES.map { it.name }.toSet().size)
 
         for (tpl in BuiltInTemplates.TEMPLATES) {
             assertTrue("${tpl.id} must define non-blank samplePhrase", tpl.samplePhrase.isNotBlank())
             assertTrue(
                 "${tpl.id} must have shadow enabled for legibility",
-                tpl.shadow || tpl.usesPdfTimingSpec || tpl.box != null
+                tpl.shadow || tpl.usesPdfTimingSpec || tpl.box != null || tpl.id == BuiltInTemplates.TIGHT_WORD_ID
             )
             assertNotEquals(
                 "${tpl.id} must define distinct A and B variants",

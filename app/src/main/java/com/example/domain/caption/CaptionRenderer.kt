@@ -137,7 +137,7 @@ object CaptionRenderer {
     private var lastBehaviorHash: Int = 0
     private var lastManualBreaksHash: Int = 0
     private var lastIs916: Boolean = false
-    private var lastIsBuildUpFade: Boolean = false
+    private var lastTemplateGroupingKey: String = ""
     private var cachedGroups: List<CaptionGroup> = emptyList()
 
     private val layoutCache = LruCache<Int, ComputedCaptionLayout>(24)
@@ -287,7 +287,7 @@ object CaptionRenderer {
         cachedGroups = emptyList()
         lastWordsHash = 0
         lastBehaviorHash = 0
-        lastIsBuildUpFade = false
+        lastTemplateGroupingKey = ""
         layoutCache.evictAll()
         emojiRunsCache.evictAll()
     }
@@ -772,7 +772,7 @@ object CaptionRenderer {
 
         val maxLineW = layout.lines.maxOfOrNull { it.totalWidth } ?: 0f
         val posX = effBehavior.positionX
-        val posY = effBehavior.positionY
+        val posY = resolveEffectivePositionY(template, effBehavior, overrides)
         val halfW = (maxLineW * 0.5f / frameW.toFloat()).coerceIn(0.05f, 0.48f)
         val bgExtraV = if (layout.bgMode != BackgroundMode.NONE) layout.bgPadVPx else 0f
         val halfH = ((layout.totalBlockHeight * 0.5f + bgExtraV) / frameH.toFloat()).coerceIn(0.025f, 0.48f)
@@ -782,6 +782,23 @@ object CaptionRenderer {
             (posX + halfW).coerceIn(0f, 1f),
             (posY + halfH).coerceIn(0f, 1f)
         )
+    }
+
+    internal fun resolveEffectivePositionY(
+        template: CaptionTemplate,
+        behavior: CaptionBehaviorSettings,
+        overrides: CaptionStyleOverrides?
+    ): Float {
+        val rawPosY = behavior.positionY
+        return if (
+            (template.id == BuiltInTemplates.CLEAN_SUBTITLE_ID || template.id == BuiltInTemplates.TIGHT_WORD_ID) &&
+            overrides?.positionY == null &&
+            rawPosY == CaptionSafeZones.DEFAULT_SAFE_CAPTION_Y
+        ) {
+            template.defaultPositionY ?: rawPosY
+        } else {
+            rawPosY
+        }
     }
 
     /**
@@ -819,7 +836,7 @@ object CaptionRenderer {
                 if (activeCard == null) {
                     val visibleWords = words.filter { !it.outsideClip }
                     val resolvedBehavior = settings.resolveBehavior(overrides = overrides, clipBehavior = clipBehavior)
-                    val resolvedCaptionPosY = resolvedBehavior.positionY
+                    val resolvedCaptionPosY = resolveEffectivePositionY(template, resolvedBehavior, overrides)
                     val captionNorm = if (visibleWords.isNotEmpty()) {
                         computeCaptionBoundingBoxNorm(
                             context = context,
@@ -925,9 +942,9 @@ object CaptionRenderer {
             AppErrorReporter.report(
                 source = "CaptionRenderer.drawCaptions",
                 throwable = t,
-                userMessage = "Caption render failed: ${t.localizedMessage ?: t.javaClass.simpleName}",
+                userMessage = "Couldn't display captions for this frame.",
                 severity = AppErrorSeverity.ERROR,
-                showBanner = true
+                showBanner = false
             )
         }
     }
@@ -1065,7 +1082,7 @@ object CaptionRenderer {
 
         val resolvedBehavior = settings.resolveBehavior(overrides = overrides, clipBehavior = clipBehavior)
         val effBehavior = applyBehaviorMotion(resolvedBehavior)
-        val resolvedCaptionPosY = effBehavior.positionY
+        val resolvedCaptionPosY = resolveEffectivePositionY(template, effBehavior, overrides)
         val visibleWords = words.filter { !it.outsideClip }
 
         if (!settings.enabled || visibleWords.isEmpty()) {
@@ -1087,7 +1104,12 @@ object CaptionRenderer {
         }
 
         val is916 = frameH > frameW
-        val isBuildUpFade = template.id == BuiltInTemplates.BUILD_UP_FADE_ID
+        val templateGroupingKey = when (template.id) {
+            BuiltInTemplates.BUILD_UP_FADE_ID,
+            BuiltInTemplates.CLEAN_SUBTITLE_ID,
+            BuiltInTemplates.TIGHT_WORD_ID -> template.id
+            else -> ""
+        }
         val wordsHash = visibleWords.hashCode()
         val breaksHash = manualBreaks.hashCode()
         val behaviorHash = effBehavior.hashCode()
@@ -1096,7 +1118,7 @@ object CaptionRenderer {
             behaviorHash == lastBehaviorHash &&
             breaksHash == lastManualBreaksHash &&
             is916 == lastIs916 &&
-            isBuildUpFade == lastIsBuildUpFade
+            templateGroupingKey == lastTemplateGroupingKey
         ) {
             cachedGroups
         } else {
@@ -1114,7 +1136,7 @@ object CaptionRenderer {
             lastBehaviorHash = behaviorHash
             lastManualBreaksHash = breaksHash
             lastIs916 = is916
-            lastIsBuildUpFade = isBuildUpFade
+            lastTemplateGroupingKey = templateGroupingKey
             cachedGroups = computed
             computed
         }
@@ -1859,7 +1881,7 @@ object CaptionRenderer {
 
         val refH = frameW * REFERENCE_ASPECT_9_16
         val posX = effBehavior.positionX
-        var posY = effBehavior.positionY
+        var posY = resolveEffectivePositionY(template, effBehavior, overrides)
         if (hookTitle != null && HookTitleRenderer.isVisibleAt(hookTitle, timeMs, null) &&
             hookTitle.positionPreset == HookPositionPreset.TOP && posY < 0.30f
         ) {
@@ -2811,8 +2833,14 @@ object CaptionRenderer {
         val lookStrengthFrac = ((overrides?.lookEffectStrength ?: 100f).coerceIn(0f, 100f)) / 100f
 
         val refH = frameW * REFERENCE_ASPECT_9_16
-        val sizeBasisPx = if (template.sizeUsesFrameWidth) frameW.toFloat() else refH
+        val sizeBasisPx = when {
+            template.sizeUsesFrameHeight -> frameH.toFloat()
+            template.sizeUsesFrameWidth -> frameW.toFloat()
+            else -> refH
+        }
         val isBuildUpFade = template.id == BuiltInTemplates.BUILD_UP_FADE_ID
+        val isCleanSubtitle = template.id == BuiltInTemplates.CLEAN_SUBTITLE_ID
+        val isTightWord = template.id == BuiltInTemplates.TIGHT_WORD_ID
         val isStackedKeyWord = template.stackedKeyWord || template.id == "stacked_key_word" || template.id == "typographic"
         val (buildUpFadeGradTop, buildUpFadeGradBot) = if (isBuildUpFade) {
             CaptionCustomizationPresets.resolveBuildUpFadeGradient(
@@ -3095,21 +3123,19 @@ object CaptionRenderer {
             else -> 0xFFFFFFFFL
         }
 
-        val maxLineWidth = frameW * (if (isBuildUpFade) (template.maxWidthFraction ?: MAX_FRAME_WIDTH_FRACTION) else (behavior?.maxWidthFraction ?: template.maxWidthFraction ?: MAX_FRAME_WIDTH_FRACTION))
-        val allowSingleWordLine = if (isBuildUpFade) {
-            false
-        } else if (behavior != null) {
-            behavior.groupMode == CaptionGroupMode.SINGLE_WORD || behavior.wordsPerCaption == 1
-        } else {
-            template.groupMode == CaptionGroupMode.SINGLE_WORD ||
+        val maxLineWidth = frameW * (if (isBuildUpFade || isCleanSubtitle) (template.maxWidthFraction ?: MAX_FRAME_WIDTH_FRACTION) else (behavior?.maxWidthFraction ?: template.maxWidthFraction ?: MAX_FRAME_WIDTH_FRACTION))
+        val allowSingleWordLine = when {
+            isBuildUpFade || isCleanSubtitle -> false
+            isTightWord -> true
+            behavior != null -> behavior.groupMode == CaptionGroupMode.SINGLE_WORD || behavior.wordsPerCaption == 1
+            else -> template.groupMode == CaptionGroupMode.SINGLE_WORD ||
                 (overrides?.maxWordsPerGroup ?: settings.wordsPerCaption) == 1
         }
-        val maxLines = if (isBuildUpFade) {
-            1
-        } else if (allowSingleWordLine) {
-            if (activeGroup.words.size > 1) 2 else 1
-        } else {
-            (behavior?.maxLines ?: template.maxLines).coerceIn(1, 2)
+        val maxLines = when {
+            isBuildUpFade || isTightWord -> 1
+            isCleanSubtitle -> 2
+            allowSingleWordLine -> if (activeGroup.words.size > 1) 2 else 1
+            else -> (behavior?.maxLines ?: template.maxLines).coerceIn(1, 2)
         }
         val isRtl = TranscriptionLanguages.isRtlLanguage(settings.languageCode) ||
             activeGroup.words.any { TranscriptionLanguages.containsRtlText(it.text) }
@@ -3178,7 +3204,11 @@ object CaptionRenderer {
             }
             val stripAllExceptApos = behavior?.stripAllPunctuationExceptApostrophes
                 ?: (template.usesPdfTimingSpec && template.stripAllPunctuationExceptApostrophes)
-            val punctFormatted = formatPunctuation(censored, showPunctuation, stripQuestionAndExclamation = stripAllExceptApos)
+            val punctFormatted = if (isCleanSubtitle) {
+                censored
+            } else {
+                formatPunctuation(censored, showPunctuation, stripQuestionAndExclamation = stripAllExceptApos)
+            }
             val effectiveCase = overrides?.textCase ?: if (template.lowercaseOnly) "LOWER" else null
             val text = if (isStackedKeyWord && !isKeyWord && overrides?.textCase == null) {
                 punctFormatted.lowercase(textLocale)
@@ -3186,7 +3216,7 @@ object CaptionRenderer {
                 formatTextCase(
                     rawText = punctFormatted,
                     textCase = effectiveCase,
-                    wordAllCaps = word.style?.allCaps,
+                    wordAllCaps = if (isCleanSubtitle) null else word.style?.allCaps,
                     templateAllCaps = template.allCaps,
                     locale = textLocale
                 )
@@ -3492,7 +3522,7 @@ object CaptionRenderer {
             }
         }
 
-        val useFixedBehaviorLines = behavior != null &&
+        val useFixedBehaviorLines = (behavior != null || isCleanSubtitle) &&
             activeGroup.lines.isNotEmpty() &&
             activeGroup.lines.sumOf { it.words.size } == preparedWords.size
 
@@ -3632,7 +3662,11 @@ object CaptionRenderer {
 
         val lines = (chosenLines ?: emptyList()).map { finalizeLine(it) }
 
-        val lineSpacingMult = behavior?.lineSpacing ?: overrides?.lineSpacing ?: when {
+        val defaultBehaviorLineSpacing = CaptionBehaviorSettings().lineSpacing
+        val lineSpacingMult = overrides?.lineSpacing ?: when {
+            isCleanSubtitle && (behavior == null || behavior.lineSpacing == defaultBehaviorLineSpacing) ->
+                template.lineHeightMultiplier
+            behavior != null -> behavior.lineSpacing
             isStackedKeyWord -> 1.14f
             template.usesPdfTimingSpec -> template.lineHeightMultiplier
             else -> 1.18f

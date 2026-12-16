@@ -219,6 +219,12 @@ object CaptionTimeline {
             return evaluateBuildUpFadeWordStatesAt(group, template, overrides, timeMs, behavior)
         }
 
+        if (template.id == BuiltInTemplates.CLEAN_SUBTITLE_ID ||
+            template.id == BuiltInTemplates.TIGHT_WORD_ID
+        ) {
+            return evaluateInstantStaticWordStatesAt(group, overrides, timeMs, behavior)
+        }
+
         if (behavior == null && template.usesPdfTimingSpec) {
             return evaluatePdfWordStatesAt(group, template, overrides, timeMs)
         }
@@ -1277,6 +1283,97 @@ object CaptionTimeline {
             wordStates = wordStates
         )
     }
+
+    private fun evaluateInstantStaticWordStatesAt(
+        group: CaptionGroup,
+        overrides: CaptionStyleOverrides?,
+        timeMs: Long,
+        behavior: CaptionBehaviorSettings?
+    ): GroupTimelineState {
+        val wordSyncMs = behavior?.syncMs ?: overrides?.syncMs ?: group.syncMs
+        val extraGroupSyncMs = wordSyncMs - group.syncMs
+        val groupStart = (group.startMs + extraGroupSyncMs).coerceAtLeast(0L)
+        val groupEnd = (group.endMs + extraGroupSyncMs).coerceAtLeast(groupStart)
+
+        val effectiveStarts = LongArray(group.words.size)
+        val effectiveEnds = LongArray(group.words.size)
+        for (k in group.words.indices) {
+            val w = group.words[k]
+            val shiftedStart = (w.startMs + wordSyncMs).coerceAtLeast(groupStart)
+            effectiveStarts[k] = if (k == 0) {
+                groupStart
+            } else {
+                maxOf(shiftedStart, effectiveStarts[k - 1] + 1L)
+            }
+            effectiveEnds[k] = if (k == group.words.lastIndex) {
+                groupEnd
+            } else {
+                maxOf(w.endMs + wordSyncMs, effectiveStarts[k] + 1L)
+            }
+        }
+
+        if (timeMs !in groupStart..groupEnd) {
+            return GroupTimelineState(
+                activeWordIndex = -1,
+                isGroupVisible = false,
+                groupAlpha = 0f,
+                groupScale = 1f,
+                groupTranslateY = 0f,
+                groupWipeFraction = 0f,
+                wordStates = group.words.indices.map { k ->
+                    WordTimelineState(
+                        wordIndex = k,
+                        visible = false,
+                        alpha = 0f,
+                        scale = 1f,
+                        translateY = 0f,
+                        translateX = 0f,
+                        wipeFraction = 0f,
+                        isActive = false,
+                        animProgress = 0f,
+                        effectiveStartMs = effectiveStarts[k],
+                        effectiveEndMs = effectiveEnds[k]
+                    )
+                }
+            )
+        }
+
+        var activeWordIndex = 0
+        for (k in group.words.indices) {
+            if (effectiveStarts[k] <= timeMs) {
+                activeWordIndex = k
+            } else {
+                break
+            }
+        }
+
+        val wordStates = group.words.indices.map { k ->
+            WordTimelineState(
+                wordIndex = k,
+                visible = true,
+                alpha = 1.0f,
+                scale = 1.0f,
+                translateY = 0f,
+                translateX = 0f,
+                wipeFraction = 1.0f,
+                isActive = (k == activeWordIndex),
+                animProgress = 0f,
+                effectiveStartMs = effectiveStarts[k],
+                effectiveEndMs = effectiveEnds[k],
+                colorBlendFraction = 1.0f
+            )
+        }
+
+        return GroupTimelineState(
+            activeWordIndex = activeWordIndex,
+            isGroupVisible = true,
+            groupAlpha = 1.0f,
+            groupScale = 1.0f,
+            groupTranslateY = 0f,
+            groupWipeFraction = 1.0f,
+            wordStates = wordStates
+        )
+    }
 }
 
 /**
@@ -1391,6 +1488,8 @@ object CaptionTimingChecker {
                     )
                 } else if (!effTemplate.usesPdfTimingSpec &&
                     effTemplate.id != BuiltInTemplates.BUILD_UP_FADE_ID &&
+                    effTemplate.id != BuiltInTemplates.CLEAN_SUBTITLE_ID &&
+                    effTemplate.id != BuiltInTemplates.TIGHT_WORD_ID &&
                     effTemplate.groupMode != CaptionGroupMode.PHRASE &&
                     gapMs < CaptionGrouper.MIN_GROUP_GAP_MS
                 ) {

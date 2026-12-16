@@ -379,8 +379,8 @@ class CaptionTimelineTest {
     }
 
     @Test
-    fun typewriterTemplate_revealsCharactersLeftToRightDeterministically_andCatalogHas28Templates() {
-        assertEquals(29, BuiltInTemplates.TEMPLATES.size)
+    fun typewriterTemplate_revealsCharactersLeftToRightDeterministically_andCatalogHas31Templates() {
+        assertEquals(31, BuiltInTemplates.TEMPLATES.size)
         assertTrue(BuiltInTemplates.TEMPLATES.any { it.id == "typewriter" })
 
         val words = listOf(

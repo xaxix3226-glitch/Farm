@@ -87,10 +87,13 @@ import com.example.domain.model.SuggestedEmoji
 import com.example.domain.model.TemplateVariantPair
 import com.example.domain.model.UserSavedTemplate
 import com.example.domain.model.VideoWindow
+import com.example.domain.model.ProjectMode
 import com.example.domain.model.WizardStep
 import com.example.domain.model.Word
 import com.example.domain.model.WordStyle
 import com.example.domain.model.TranscriptionMode
+import com.example.domain.model.podcastSteps
+import com.example.domain.model.stepsForMode
 import com.example.domain.model.wizardSteps
 import com.example.domain.transcription.AudioRmsAnalysis
 import com.example.domain.transcription.ClipAudioRange
@@ -211,6 +214,9 @@ class MainViewModel internal constructor(
 
     private val _currentStep = MutableStateFlow(WizardStep.IMPORT)
     val currentStep: StateFlow<WizardStep> = _currentStep.asStateFlow()
+
+    private val _activeProjectMode = MutableStateFlow(ProjectMode.STREAM)
+    val activeProjectMode: StateFlow<String> = _activeProjectMode.asStateFlow()
 
     private val _deviceVideos = MutableStateFlow<List<DeviceVideo>>(emptyList())
     val deviceVideos: StateFlow<List<DeviceVideo>> = _deviceVideos.asStateFlow()
@@ -343,6 +349,9 @@ class MainViewModel internal constructor(
     private val settingsPrefs = application.getSharedPreferences(SETTINGS_PREFS_NAME, Context.MODE_PRIVATE)
     private val _defaultTranscriptionMode = MutableStateFlow(loadDefaultTranscriptionMode())
     val defaultTranscriptionMode: StateFlow<TranscriptionMode> = _defaultTranscriptionMode.asStateFlow()
+
+    private val _developerMode = MutableStateFlow(settingsPrefs.getBoolean(KEY_DEVELOPER_MODE, false))
+    val developerMode: StateFlow<Boolean> = _developerMode.asStateFlow()
 
     private val _pendingModeSwitchTarget = MutableStateFlow<TranscriptionMode?>(null)
     val pendingModeSwitchTarget: StateFlow<TranscriptionMode?> = _pendingModeSwitchTarget.asStateFlow()
@@ -785,7 +794,8 @@ class MainViewModel internal constructor(
         currentJob.value?.let { job ->
             if (job.sourceUri.isNotBlank()) {
                 clipPlayer.setSource(job.sourceUri)
-                val restoredStep = wizardSteps.find { it.id == job.currentStepId } ?: WizardStep.CUT
+                _activeProjectMode.value = job.mode
+                val restoredStep = stepsForMode(job.mode).find { it.id == job.currentStepId } ?: WizardStep.CUT
                 _currentStep.value = restoredStep
 
                 // Apply active clip bounds if available
@@ -896,6 +906,27 @@ class MainViewModel internal constructor(
     }
 
     fun startNewVideoFromHome() {
+        startNewFlowFromHome(ProjectMode.STREAM)
+    }
+
+    fun startNewPodcastFromHome() {
+        try {
+            startNewFlowFromHome(ProjectMode.PODCAST)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            AppErrorReporter.report(
+                source = "MainViewModel.startNewPodcastFromHome",
+                throwable = t,
+                userMessage = "Could not open Podcast mode.",
+                severity = AppErrorSeverity.ERROR,
+                showBanner = false
+            )
+            _paritySavedMessage.value = "Could not open Podcast mode. Please try again."
+        }
+    }
+
+    private fun startNewFlowFromHome(mode: String) {
         detachForegroundTranscriptionForProjectSwitch()
         clearAllTranscriptUndoRedo()
         clearAllPauseState()
@@ -910,6 +941,7 @@ class MainViewModel internal constructor(
         clipPlayer.stopAndClear()
         jobRepository.clearJob()
         exportManager.resetExportState()
+        _activeProjectMode.value = mode
         _currentStep.value = WizardStep.IMPORT
         _isQueueOpen.value = false
         _isMyExportsOpen.value = false
@@ -951,7 +983,8 @@ class MainViewModel internal constructor(
         _isHomeOpen.value = false
         exportManager.resetExportState()
 
-        val step = wizardSteps.find { it.id == resumed.currentStepId } ?: WizardStep.IMPORT
+        _activeProjectMode.value = resumed.mode
+        val step = stepsForMode(resumed.mode).find { it.id == resumed.currentStepId } ?: WizardStep.IMPORT
         _currentStep.value = step
 
         if (resumed.sourceUri.isNotBlank()) {
@@ -970,13 +1003,13 @@ class MainViewModel internal constructor(
             val activeClip = resumed.clips.find { it.id == resumed.activeClipId } ?: resumed.clips.firstOrNull()
             initClipTimelineFromJob(resumed, resetHistory = true)
             if (activeClip != null && step != WizardStep.IMPORT) {
-                val loopClip = step == WizardStep.LAYOUT || step == WizardStep.CAPTIONS || step == WizardStep.EXPORT
+                val loopClip = step != WizardStep.CUT
                 clipPlayer.setClipBounds(activeClip.startMs, activeClip.endMs, loop = loopClip)
                 clipPlayer.seekTo(activeClip.startMs)
             }
             val effAudio = activeClip?.audioOverride ?: resumed.settings.audioSettings
             clipPlayer.setAudioPreview(effAudio.volumePct, effAudio.muted)
-            if (step == WizardStep.LAYOUT || step == WizardStep.CAPTIONS || step == WizardStep.HOOK || step == WizardStep.EXPORT) {
+            if (step != WizardStep.IMPORT && step != WizardStep.CUT) {
                 applyCurrentLayoutEffect()
             }
         } else {
@@ -1906,36 +1939,57 @@ class MainViewModel internal constructor(
 
     fun openSelectedVideoInEditor() {
         val video = _selectedImportVideo.value ?: return
-        if (currentJob.value != null) {
-            cancelActiveTranscription(clearError = true)
-        } else {
-            detachForegroundTranscriptionForProjectSwitch()
+        try {
+            val activeMode = _activeProjectMode.value
+            val existingJob = currentJob.value
+            if (existingJob != null && existingJob.sourceUri == video.uri && existingJob.mode == activeMode) {
+                _isHomeOpen.value = false
+                goToStep(WizardStep.CUT)
+                return
+            }
+            if (existingJob != null) {
+                cancelActiveTranscription(clearError = true)
+            } else {
+                detachForegroundTranscriptionForProjectSwitch()
+            }
+            clearAllTranscriptUndoRedo()
+            clipRangeDirtyInClipStep = false
+            _isEditingBatchClip.value = false
+            _isColorHoldToCompare.value = false
+            colorPreviewThrottleJob?.cancel()
+            _isHomeOpen.value = false
+            exportManager.resetExportState()
+            val job = jobRepository.createNewJob(
+                sourceUri = video.uri,
+                sourceName = video.title,
+                durationMs = video.durationMs,
+                sourceWidth = video.width,
+                sourceHeight = video.height,
+                sourceFrameRate = video.frameRate,
+                sourceBitrateBps = video.bitrateBps,
+                sourceRotationDeg = video.rotationDeg,
+                defaultTranscriptionMode = _defaultTranscriptionMode.value,
+                defaultWhisperModelId = whisperModelManager.selectedModelId.value,
+                mode = activeMode
+            )
+            clipPlayer.setSource(video.uri)
+            initClipTimelineFromJob(job, resetHistory = true)
+            job.clips.firstOrNull()?.let {
+                clipPlayer.setClipBounds(it.startMs, it.endMs)
+            }
+            _currentStep.value = WizardStep.CUT
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            AppErrorReporter.report(
+                source = "MainViewModel.openSelectedVideoInEditor",
+                throwable = t,
+                userMessage = "Could not open video in Cut.",
+                severity = AppErrorSeverity.ERROR,
+                showBanner = false
+            )
+            _paritySavedMessage.value = "Could not open video. Please try again."
         }
-        clearAllTranscriptUndoRedo()
-        clipRangeDirtyInClipStep = false
-        _isEditingBatchClip.value = false
-        _isColorHoldToCompare.value = false
-        colorPreviewThrottleJob?.cancel()
-        _isHomeOpen.value = false
-        exportManager.resetExportState()
-        val job = jobRepository.createNewJob(
-            sourceUri = video.uri,
-            sourceName = video.title,
-            durationMs = video.durationMs,
-            sourceWidth = video.width,
-            sourceHeight = video.height,
-            sourceFrameRate = video.frameRate,
-            sourceBitrateBps = video.bitrateBps,
-            sourceRotationDeg = video.rotationDeg,
-            defaultTranscriptionMode = _defaultTranscriptionMode.value,
-            defaultWhisperModelId = whisperModelManager.selectedModelId.value
-        )
-        clipPlayer.setSource(video.uri)
-        initClipTimelineFromJob(job, resetHistory = true)
-        job.clips.firstOrNull()?.let {
-            clipPlayer.setClipBounds(it.startMs, it.endMs)
-        }
-        _currentStep.value = WizardStep.CUT
     }
 
     fun selectVideo(video: DeviceVideo) {
@@ -1957,103 +2011,132 @@ class MainViewModel internal constructor(
     }
 
     fun goToStep(step: WizardStep) {
-        val prevStep = _currentStep.value
-        _currentStep.value = step
-        currentJob.value?.let { job ->
-            jobRepository.updateJob(job.copy(currentStepId = step.id))
-        }
-
-        if (prevStep == WizardStep.LAYOUT && step != WizardStep.LAYOUT) {
-            _layoutGestureHudActive.value = false
-        }
-
-        // Resolve multi-segment split boundaries cleanly and release Cut resources when leaving Cut step
-        if (prevStep == WizardStep.CUT && step != WizardStep.CUT) {
-            val segs = _clipSegments.value
-            if (segs.size > 1) {
-                val resolvedStart = segs.first().startMs
-                val resolvedEnd = segs.last().endMs
-                val kept = listOf(segs.first().copy(startMs = resolvedStart, endMs = resolvedEnd))
-                _clipSegments.value = kept
-                _selectedClipSegmentId.value = kept.first().id
-                updateClipContinueState(kept)
-                updateActiveClipBounds(resolvedStart, resolvedEnd)
+        try {
+            val prevStep = _currentStep.value
+            val currentMode = currentJob.value?.mode ?: _activeProjectMode.value
+            val allowedSteps = stepsForMode(currentMode)
+            val resolvedStep = if (step in allowedSteps) step else allowedSteps.firstOrNull() ?: WizardStep.IMPORT
+            _currentStep.value = resolvedStep
+            currentJob.value?.let { job ->
+                jobRepository.updateJob(job.copy(currentStepId = resolvedStep.id))
             }
-            releaseClipTimelineResources()
-        }
 
-        if (prevStep == WizardStep.CAPTIONS && step != WizardStep.CAPTIONS && _tightenPausesState.value !is TightenPausesUiState.Hidden) {
-            skipTightenPauses()
-        }
-
-        // Configure playback bounds based on step — all steps after Cut work strictly on the selected clip range
-        when (step) {
-            WizardStep.IMPORT -> {
-                clipPlayer.setPauseCutSkips(emptyList())
-                clipPlayer.pause()
+            if (prevStep == WizardStep.LAYOUT && resolvedStep != WizardStep.LAYOUT) {
+                _layoutGestureHudActive.value = false
             }
-            WizardStep.CUT -> {
-                clipPlayer.setPauseCutSkips(emptyList())
-                val job = currentJob.value
-                if (job != null) {
-                    initClipTimelineFromJob(job, resetHistory = false)
+
+            // Resolve multi-segment split boundaries cleanly and release Cut resources when leaving Cut step
+            if (prevStep == WizardStep.CUT && resolvedStep != WizardStep.CUT) {
+                val segs = _clipSegments.value
+                if (segs.size > 1) {
+                    val resolvedStart = segs.first().startMs
+                    val resolvedEnd = segs.last().endMs
+                    val kept = listOf(segs.first().copy(startMs = resolvedStart, endMs = resolvedEnd))
+                    _clipSegments.value = kept
+                    _selectedClipSegmentId.value = kept.first().id
+                    updateClipContinueState(kept)
+                    updateActiveClipBounds(resolvedStart, resolvedEnd)
                 }
-                val activeClip = job?.clips?.find { it.id == job.activeClipId } ?: job?.clips?.firstOrNull()
-                if (activeClip != null) {
-                    clipPlayer.setClipBounds(activeClip.startMs, activeClip.endMs, loop = false)
-                    clipPlayer.seekTo(activeClip.startMs)
-                }
+                releaseClipTimelineResources()
             }
-            WizardStep.CAPTIONS,
-            WizardStep.LAYOUT,
-            WizardStep.HOOK,
-            WizardStep.EXPORT -> {
-                val job = currentJob.value
-                val activeClip = job?.clips?.find { it.id == job.activeClipId } ?: job?.clips?.firstOrNull()
-                if (activeClip != null) {
-                    clipPlayer.setClipBounds(activeClip.startMs, activeClip.endMs, loop = true)
-                    clipPlayer.setPauseCutSkips(
-                        activeClip.pauseCuts.map { cut -> (activeClip.startMs + cut.startMs)..(activeClip.startMs + cut.endMs) }
-                    )
-                    clipPlayer.seekTo(activeClip.startMs)
-                    if (step == WizardStep.HOOK &&
-                        activeClip.words.any { !it.outsideClip } &&
-                        (activeClip.geminiAnalysis.status == GeminiAnalysisStatus.IDLE ||
-                            activeClip.geminiAnalysis.analyzedTranscriptHash != activeClip.transcriptHash)
-                    ) {
-                        launchGeminiAnalysisForClip(
-                            clipId = activeClip.id,
-                            expectedTranscriptHash = activeClip.transcriptHash,
-                            force = false
-                        )
+
+            if (prevStep == WizardStep.CAPTIONS && resolvedStep != WizardStep.CAPTIONS && _tightenPausesState.value !is TightenPausesUiState.Hidden) {
+                skipTightenPauses()
+            }
+
+            // Configure playback bounds based on step — all steps after Cut work strictly on the selected clip range
+            when (resolvedStep) {
+                WizardStep.IMPORT -> {
+                    clipPlayer.setPauseCutSkips(emptyList())
+                    clipPlayer.pause()
+                }
+                WizardStep.CUT -> {
+                    clipPlayer.setPauseCutSkips(emptyList())
+                    val job = currentJob.value
+                    if (job != null) {
+                        initClipTimelineFromJob(job, resetHistory = false)
                     }
-                } else {
-                    clipPlayer.clearClipBounds()
+                    val activeClip = job?.clips?.find { it.id == job.activeClipId } ?: job?.clips?.firstOrNull()
+                    if (activeClip != null) {
+                        clipPlayer.setClipBounds(activeClip.startMs, activeClip.endMs, loop = false)
+                        clipPlayer.seekTo(activeClip.startMs)
+                    }
                 }
-                applyCurrentLayoutEffect()
+                WizardStep.PODCAST_AUTO_LOCK,
+                WizardStep.CAPTIONS,
+                WizardStep.PODCAST_TEMPLATE,
+                WizardStep.PODCAST_STILL_IMAGES,
+                WizardStep.LAYOUT,
+                WizardStep.HOOK,
+                WizardStep.EXPORT -> {
+                    val job = currentJob.value
+                    val activeClip = job?.clips?.find { it.id == job.activeClipId } ?: job?.clips?.firstOrNull()
+                    if (activeClip != null) {
+                        clipPlayer.setClipBounds(activeClip.startMs, activeClip.endMs, loop = true)
+                        clipPlayer.setPauseCutSkips(
+                            activeClip.pauseCuts.map { cut -> (activeClip.startMs + cut.startMs)..(activeClip.startMs + cut.endMs) }
+                        )
+                        clipPlayer.seekTo(activeClip.startMs)
+                        if (resolvedStep == WizardStep.HOOK &&
+                            activeClip.words.any { !it.outsideClip } &&
+                            (activeClip.geminiAnalysis.status == GeminiAnalysisStatus.IDLE ||
+                                activeClip.geminiAnalysis.analyzedTranscriptHash != activeClip.transcriptHash)
+                        ) {
+                            launchGeminiAnalysisForClip(
+                                clipId = activeClip.id,
+                                expectedTranscriptHash = activeClip.transcriptHash,
+                                force = false
+                            )
+                        }
+                    } else {
+                        clipPlayer.clearClipBounds()
+                    }
+                    applyCurrentLayoutEffect()
+                }
             }
-        }
 
-        val leftClipAfterBoundsChange = prevStep == WizardStep.CUT && step != WizardStep.CUT && clipRangeDirtyInClipStep
-        if (leftClipAfterBoundsChange) {
-            clipRangeDirtyInClipStep = false
-        }
-        if (step == WizardStep.CAPTIONS || leftClipAfterBoundsChange) {
-            autoGenerateCaptionsIfNeeded(forceRestart = leftClipAfterBoundsChange)
+            if (currentMode == ProjectMode.PODCAST) {
+                if (resolvedStep == WizardStep.CAPTIONS) {
+                    val boundsDirty = clipRangeDirtyInClipStep
+                    clipRangeDirtyInClipStep = false
+                    autoGenerateCaptionsIfNeeded(forceRestart = boundsDirty)
+                }
+            } else {
+                val leftClipAfterBoundsChange = prevStep == WizardStep.CUT && resolvedStep != WizardStep.CUT && clipRangeDirtyInClipStep
+                if (leftClipAfterBoundsChange) {
+                    clipRangeDirtyInClipStep = false
+                }
+                if (resolvedStep == WizardStep.CAPTIONS || leftClipAfterBoundsChange) {
+                    autoGenerateCaptionsIfNeeded(forceRestart = leftClipAfterBoundsChange)
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            AppErrorReporter.report(
+                source = "MainViewModel.goToStep",
+                throwable = t,
+                userMessage = "Could not switch steps.",
+                severity = AppErrorSeverity.ERROR,
+                showBanner = false
+            )
+            _paritySavedMessage.value = "Could not switch steps. Please try again."
         }
     }
 
     fun nextStep() {
-        val currentIndex = wizardSteps.indexOf(_currentStep.value)
-        if (currentIndex < wizardSteps.lastIndex) {
-            goToStep(wizardSteps[currentIndex + 1])
+        val activeSteps = stepsForMode(currentJob.value?.mode ?: _activeProjectMode.value)
+        val currentIndex = activeSteps.indexOf(_currentStep.value)
+        if (currentIndex in 0 until activeSteps.lastIndex) {
+            goToStep(activeSteps[currentIndex + 1])
         }
     }
 
     fun prevStep() {
-        val currentIndex = wizardSteps.indexOf(_currentStep.value)
+        val activeSteps = stepsForMode(currentJob.value?.mode ?: _activeProjectMode.value)
+        val currentIndex = activeSteps.indexOf(_currentStep.value)
         if (currentIndex > 0) {
-            goToStep(wizardSteps[currentIndex - 1])
+            goToStep(activeSteps[currentIndex - 1])
         }
     }
 
@@ -2512,7 +2595,14 @@ class MainViewModel internal constructor(
                     ))
             _captionCustomNotice.value = if (hasCustom) "Customisations kept · Reset" else null
         } catch (t: Throwable) {
-            _captionCustomNotice.value = "Failed to switch template: ${t.localizedMessage ?: t.javaClass.simpleName}"
+            AppErrorReporter.report(
+                source = "MainViewModel.setCaptionTemplate",
+                throwable = t,
+                userMessage = "Couldn't switch caption template.",
+                severity = AppErrorSeverity.ERROR,
+                showBanner = false
+            )
+            _captionCustomNotice.value = "Couldn't switch template. Please try again."
         }
     }
 
@@ -2526,7 +2616,34 @@ class MainViewModel internal constructor(
                 )
             }
         } catch (t: Throwable) {
-            _captionCustomNotice.value = "Failed to update emphasis color: ${t.localizedMessage ?: t.javaClass.simpleName}"
+            AppErrorReporter.report(
+                source = "MainViewModel.setBuildUpFadeEmphasisColor",
+                throwable = t,
+                userMessage = "Couldn't update emphasis color.",
+                severity = AppErrorSeverity.ERROR,
+                showBanner = false
+            )
+            _captionCustomNotice.value = "Couldn't update emphasis color. Please try again."
+        }
+    }
+
+    fun setTightWordReadabilityShadow(enabled: Boolean) {
+        try {
+            updateStudioOverrides { o ->
+                o.copy(
+                    shadow = if (enabled) BuiltInTemplates.TIGHT_WORD_READABILITY_SHADOW else null,
+                    lookEffectEdited = if (o.lookEffectId != null) true else o.lookEffectEdited
+                )
+            }
+        } catch (t: Throwable) {
+            AppErrorReporter.report(
+                source = "MainViewModel.setTightWordReadabilityShadow",
+                throwable = t,
+                userMessage = "Couldn't update readability shadow.",
+                severity = AppErrorSeverity.ERROR,
+                showBanner = false
+            )
+            _captionCustomNotice.value = "Couldn't update readability shadow. Please try again."
         }
     }
 
@@ -3244,8 +3361,15 @@ class MainViewModel internal constructor(
 
     fun resetCaptionPosition() {
         val job = currentJob.value
+        val activeTpl = job?.let { resolvedTemplate(it) }
         val defaultX = CaptionSafeZones.DEFAULT_SAFE_CAPTION_X
-        val defaultY = CaptionSafeZones.DEFAULT_SAFE_CAPTION_Y
+        val defaultY = if (activeTpl?.id == BuiltInTemplates.CLEAN_SUBTITLE_ID ||
+            activeTpl?.id == BuiltInTemplates.TIGHT_WORD_ID
+        ) {
+            activeTpl.defaultPositionY ?: CaptionSafeZones.DEFAULT_SAFE_CAPTION_Y
+        } else {
+            CaptionSafeZones.DEFAULT_SAFE_CAPTION_Y
+        }
         if (job?.studioApplyToAllClips == true) {
             updateCaptionSettings {
                 it.copy(
@@ -3488,6 +3612,15 @@ class MainViewModel internal constructor(
     fun setDefaultTranscriptionMode(mode: TranscriptionMode) {
         settingsPrefs.edit().putString(KEY_DEFAULT_TRANSCRIPTION_MODE, mode.name).apply()
         _defaultTranscriptionMode.value = mode
+    }
+
+    fun setDeveloperMode(enabled: Boolean) {
+        settingsPrefs.edit().putBoolean(KEY_DEVELOPER_MODE, enabled).apply()
+        _developerMode.value = enabled
+        if (!enabled) {
+            _isSelfTestOpen.value = false
+            _isSettingsDiagnosticsOpen.value = false
+        }
     }
 
     fun setTranscriptionMode(mode: TranscriptionMode) {
@@ -7820,6 +7953,7 @@ class MainViewModel internal constructor(
             val effAudio = newJob.settings.audioSettings
             clipPlayer.setAudioPreview(effAudio.volumePct, effAudio.muted)
 
+            _activeProjectMode.value = ProjectMode.STREAM
             _currentStep.value = WizardStep.CUT
             _isEditingBatchClip.value = false
             _isFindClipsMomentPreviewOpen.value = false
@@ -7922,6 +8056,7 @@ class MainViewModel internal constructor(
             val effAudio = newJob.settings.audioSettings
             clipPlayer.setAudioPreview(effAudio.volumePct, effAudio.muted)
 
+            _activeProjectMode.value = ProjectMode.STREAM
             _currentStep.value = WizardStep.CAPTIONS
             _isEditingBatchClip.value = false
             _isFindClipsMomentPreviewOpen.value = false
@@ -8482,6 +8617,7 @@ class MainViewModel internal constructor(
     private companion object {
         const val SETTINGS_PREFS_NAME = "clipfarm_settings"
         const val KEY_DEFAULT_TRANSCRIPTION_MODE = "default_transcription_mode"
+        const val KEY_DEVELOPER_MODE = "developer_mode"
         const val COLOR_PREVIEW_THROTTLE_MS = 50L
     }
 }

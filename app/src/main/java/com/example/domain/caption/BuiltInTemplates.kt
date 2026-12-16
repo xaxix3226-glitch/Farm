@@ -11,6 +11,7 @@ import com.example.domain.model.CaptionTemplate
 import com.example.domain.model.DisplayMode
 import com.example.domain.model.ExitAnimation
 import com.example.domain.model.GroupEntryAnimation
+import com.example.domain.model.ShadowOverride
 import com.example.domain.model.WordEntryAnimation
 import com.example.domain.model.WordRevealMode
 import com.example.util.FontRef
@@ -25,6 +26,16 @@ object BuiltInTemplates {
     const val BUILD_UP_FADE_ID = "build_up_fade"
     const val BUILD_UP_FADE_RED_COLOR = 0xFFFF3B30L
     const val BUILD_UP_FADE_GREEN_COLOR = 0xFF22C55EL
+    const val CLEAN_SUBTITLE_ID = "clean_subtitle"
+    const val TIGHT_WORD_ID = "tight_word"
+
+    val TIGHT_WORD_READABILITY_SHADOW = ShadowOverride(
+        color = 0xFF000000L,
+        opacity = 0.65f,
+        blur = 0.008f,
+        dx = 0f,
+        dy = 0.003f
+    )
 
     val PLAIN_PHRASE = CaptionTemplate(
         id = "plain_phrase",
@@ -1596,6 +1607,106 @@ object BuiltInTemplates {
         )
     )
 
+    val CLEAN_SUBTITLE = CaptionTemplate(
+        id = CLEAN_SUBTITLE_ID,
+        name = "Clean Subtitle",
+        fontRef = FontRef.ROBOTO,
+        fontSize = 0.042f,
+        sizeUsesFrameWidth = true,
+        sizeUsesFrameHeight = false,
+        allCaps = false,
+        lowercaseOnly = false,
+        textColor = 0xFFFFFFFF,
+        highlightColor = 0xFFFFFFFF,
+        outlineColor = 0xFF000000,
+        outlineWidth = 0f,
+        shadow = true,
+        shadowSoft = true,
+        shadowBlurRatio = 0.00185f,
+        shadowDxRatio = 0f,
+        shadowDyRatio = 0.00093f,
+        shadowOpacity = 0.35f,
+        box = null,
+        activeWord = ActiveWordMode.NONE,
+        groupEntry = GroupEntryAnimation.NONE,
+        entryMs = 0L,
+        exitAnimation = ExitAnimation.NONE,
+        exitMs = 0L,
+        minWords = 1,
+        maxWords = 8,
+        maxLines = 2,
+        maxWidthFraction = 0.80f,
+        maxCharsPerLineOverride = 36,
+        lineHeightMultiplier = 1.2f,
+        pauseSplitMs = 250L,
+        allowOneWordPhrase = true,
+        groupMode = CaptionGroupMode.PHRASE,
+        wordReveal = WordRevealMode.ALL_AT_ONCE,
+        wordEntry = WordEntryAnimation.NONE,
+        groupLeadInMs = 0L,
+        exitHoldMs = 150L,
+        exitFadeMs = 0L,
+        instantExitNextPhrase = true,
+        defaultPositionY = 0.50f,
+        defaultShowPunctuation = true,
+        samplePhrase = "That was a long time ago",
+        variantA = CaptionStyleOverrides(
+            textColor = 0xFFFFFFFF
+        ),
+        variantB = CaptionStyleOverrides(
+            textColor = 0xFFFFF4D6
+        )
+    )
+
+    val TIGHT_WORD = CaptionTemplate(
+        id = TIGHT_WORD_ID,
+        name = "Tight Word",
+        fontRef = FontRef.INTER_EXTRABOLD,
+        fontSize = 0.09f,
+        sizeUsesFrameWidth = false,
+        sizeUsesFrameHeight = true,
+        defaultLetterSpacingEm = -0.05f,
+        allCaps = false,
+        lowercaseOnly = true,
+        textColor = 0xFFFFFFFF,
+        highlightColor = 0xFFFFFFFF,
+        outlineColor = 0xFF000000,
+        outlineWidth = 0f,
+        shadow = false,
+        shadowSoft = true,
+        shadowBlurRatio = 0f,
+        shadowDxRatio = 0f,
+        shadowDyRatio = 0f,
+        shadowOpacity = 0f,
+        box = null,
+        activeWord = ActiveWordMode.NONE,
+        groupEntry = GroupEntryAnimation.NONE,
+        entryMs = 0L,
+        exitAnimation = ExitAnimation.NONE,
+        exitMs = 0L,
+        minWords = 1,
+        maxWords = 1,
+        maxLines = 1,
+        pauseSplitMs = 500L,
+        allowOneWordPhrase = true,
+        groupMode = CaptionGroupMode.SINGLE_WORD,
+        wordReveal = WordRevealMode.WORD_BY_WORD,
+        wordEntry = WordEntryAnimation.NONE,
+        groupLeadInMs = 0L,
+        exitHoldMs = 200L,
+        exitFadeMs = 0L,
+        instantExitNextPhrase = true,
+        defaultPositionY = 0.50f,
+        samplePhrase = "of",
+        variantA = CaptionStyleOverrides(
+            textColor = 0xFFFFFFFF
+        ),
+        variantB = CaptionStyleOverrides(
+            textColor = 0xFFFFFFFF,
+            shadow = TIGHT_WORD_READABILITY_SHADOW
+        )
+    )
+
     // Compatibility aliases for existing saved projects & legacy tests
     @Deprecated("Use CALM_SINGLE_WORD", ReplaceWith("CALM_SINGLE_WORD"))
     val SINGLE_WORD_CALM: CaptionTemplate = CALM_SINGLE_WORD
@@ -1628,7 +1739,7 @@ object BuiltInTemplates {
     val EDITORIAL: CaptionTemplate = EDITORIAL_ITALIC
 
     /**
-     * Built-in caption templates in Clip Farm (16 original + 12 exact PDF spec templates + Build-up fade = 29).
+     * Built-in caption templates in Clip Farm (16 original + 12 exact PDF spec templates + Build-up fade + Clean Subtitle + Tight Word = 31).
      */
     val TEMPLATES: List<CaptionTemplate> = listOf(
         PLAIN_PHRASE,
@@ -1659,7 +1770,9 @@ object BuiltInTemplates {
         HANDWRITTEN_UNDERLINE,
         BOUNCY_BLACK_WORD,
         NAVY_ON_WHITE_HALO,
-        BUILD_UP_FADE
+        BUILD_UP_FADE,
+        CLEAN_SUBTITLE,
+        TIGHT_WORD
     )
 
     val ALL_TEMPLATES: List<CaptionTemplate> = TEMPLATES

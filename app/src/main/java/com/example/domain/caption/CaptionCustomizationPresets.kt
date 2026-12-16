@@ -643,6 +643,18 @@ object CaptionCustomizationPresets {
                 curveAllowed = true,
                 isGlowCapable = false
             )
+            BuiltInTemplates.CLEAN_SUBTITLE_ID, BuiltInTemplates.TIGHT_WORD_ID -> TemplateColorSlotMeta(
+                kind = TemplateColorKind.SINGLE,
+                primaryLabel = "Text",
+                secondaryLabel = null,
+                showSecondaryAndSwap = false,
+                defaultLinked = false,
+                supportsLinkToPrimary = false,
+                highlightTransitionOptions = emptyList(),
+                defaultTransition = HighlightTransitionMode.INSTANT,
+                curveAllowed = true,
+                isGlowCapable = false
+            )
             else -> {
                 if (template.activeWord == ActiveWordMode.COLOR || template.activeWord == ActiveWordMode.SCALE || template.stackedKeyWord) {
                     TemplateColorSlotMeta(

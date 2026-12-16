@@ -67,6 +67,7 @@ object FontRef {
     const val ANTON_REGULAR = "anton_regular"
     const val BRICOLAGE_GROTESQUE = "bricolage_grotesque"
     const val FREDOKA_SEMIBOLD = "fredoka_semibold"
+    const val ROBOTO = "roboto"
 }
 
 data class OptionalWeightSpec(
@@ -166,6 +167,7 @@ object FontRepository {
         FontItem("jetbrains_mono", "JetBrains Mono", FontSource.BUNDLED, FontCategory.CLEAN, "jetbrains_mono"),
         FontItem("jetbrains_mono_bold", "JetBrains Mono Bold", FontSource.BUNDLED, FontCategory.CLEAN, "jetbrains_mono_bold"),
         FontItem("open_sans_bold", "Open Sans Bold", FontSource.BUNDLED, FontCategory.CLEAN, "open_sans_bold"),
+        FontItem("roboto", "Roboto Regular", FontSource.BUNDLED, FontCategory.CLEAN, "roboto"),
         FontItem("roboto_bold", "Roboto Bold", FontSource.BUNDLED, FontCategory.CLEAN, "roboto_bold"),
         FontItem("figtree_extrabold", "Figtree ExtraBold", FontSource.BUNDLED, FontCategory.CLEAN, "figtree_extrabold"),
         FontItem("raleway_extrabold", "Raleway ExtraBold", FontSource.BUNDLED, FontCategory.CLEAN, "raleway_extrabold"),

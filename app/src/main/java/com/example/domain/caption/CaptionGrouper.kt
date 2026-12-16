@@ -153,6 +153,20 @@ object CaptionGrouper {
                 removePunctuation = behavior?.removePunctuation ?: removePunctuation
             )
         }
+        if (template.id == BuiltInTemplates.CLEAN_SUBTITLE_ID) {
+            return groupCleanSubtitle(
+                words = words,
+                manualBreaks = manualBreaks,
+                syncMs = behavior?.syncMs ?: syncMs
+            )
+        }
+        if (template.id == BuiltInTemplates.TIGHT_WORD_ID) {
+            return groupTightWord(
+                words = words,
+                syncMs = behavior?.syncMs ?: syncMs,
+                removePunctuation = behavior?.removePunctuation ?: removePunctuation
+            )
+        }
         if (behavior != null) {
             return groupWithBehavior(
                 words = words,
@@ -1242,6 +1256,245 @@ object CaptionGrouper {
                     syncMs = syncMs,
                     hasExitFade = gEnd > exitFadeStart,
                     exitFadeStartMs = exitFadeStart,
+                    contentEndMs = contentEnd
+                )
+            )
+            prevEnd = gEnd
+        }
+        return timedGroups
+    }
+
+    private val CLEAN_SUBTITLE_NATURAL_BREAK_BEFORE = setOf(
+        "and", "but", "or", "so", "because", "when", "while", "if", "that", "which",
+        "to", "for", "of", "with", "in", "on", "at", "from", "then", "until", "before", "after"
+    )
+
+    private fun hasCleanSubtitleSentenceEnd(text: String): Boolean {
+        val trimmed = text.trimEnd('"', '\'', '”', '’', '»', ')', ']', '}')
+        if (trimmed.endsWith("..") || trimmed.endsWith("…")) return false
+        return trimmed.endsWith(".") || trimmed.endsWith("?") || trimmed.endsWith("!") ||
+            trimmed.endsWith("؟") || trimmed.endsWith("。")
+    }
+
+    private fun stripCleanSubtitlePhraseEndPunctuation(text: String): String {
+        val trimmed = text.trimEnd()
+        if (trimmed.isEmpty()) return text
+        var suffixStart = trimmed.length
+        while (suffixStart > 0 && trimmed[suffixStart - 1] in charArrayOf('"', '\'', '”', '’', '»', ')', ']', '}')) {
+            suffixStart--
+        }
+        val core = trimmed.substring(0, suffixStart)
+        val suffix = trimmed.substring(suffixStart)
+        if (core.endsWith("..") || core.endsWith("…")) {
+            return trimmed
+        }
+        if (core.length > 1 && (core.endsWith(".") || core.endsWith(","))) {
+            return core.dropLast(1) + suffix
+        }
+        return trimmed
+    }
+
+    private fun formatCleanSubtitleLines(words: List<Word>, maxCharsPerLine: Int = 36): List<CaptionLine> {
+        if (words.isEmpty()) return emptyList()
+        if (words.size == 1) {
+            return listOf(CaptionLine(words = words, text = words[0].text))
+        }
+        val totalLen = words.sumOf { it.text.length } + (words.size - 1)
+        if (totalLen <= maxCharsPerLine) {
+            return listOf(CaptionLine(words = words, text = words.joinToString(" ") { it.text }))
+        }
+
+        var bestSplit = 1
+        var bestKey = Triple(Int.MAX_VALUE, Int.MAX_VALUE, Int.MAX_VALUE)
+        for (splitIdx in 1 until words.size) {
+            val l1 = words.subList(0, splitIdx)
+            val l2 = words.subList(splitIdx, words.size)
+            val len1 = l1.sumOf { it.text.length } + (l1.size - 1)
+            val len2 = l2.sumOf { it.text.length } + (l2.size - 1)
+            val overflow = maxOf(0, len1 - maxCharsPerLine) + maxOf(0, len2 - maxCharsPerLine)
+            val orphanPenalty = if (words.size >= 3 && (l1.size == 1 || l2.size == 1)) 1 else 0
+            val lastTok = l1.last().text
+            val nextTokClean = l2.first().text.lowercase().replace(Regex("[^a-z]"), "")
+            val naturalBonus = when {
+                lastTok.endsWith(",") || lastTok.endsWith(";") || lastTok.endsWith(":") || lastTok.endsWith("—") -> 4
+                nextTokClean in CLEAN_SUBTITLE_NATURAL_BREAK_BEFORE -> 2
+                else -> 0
+            }
+            val balanceScore = kotlin.math.abs(len1 - len2) - naturalBonus
+            val key = Triple(overflow, orphanPenalty, balanceScore)
+            if (key.first < bestKey.first ||
+                (key.first == bestKey.first && key.second < bestKey.second) ||
+                (key.first == bestKey.first && key.second == bestKey.second && key.third < bestKey.third)
+            ) {
+                bestKey = key
+                bestSplit = splitIdx
+            }
+        }
+        val top = words.subList(0, bestSplit)
+        val bot = words.subList(bestSplit, words.size)
+        return listOf(
+            CaptionLine(words = top, text = top.joinToString(" ") { it.text }),
+            CaptionLine(words = bot, text = bot.joinToString(" ") { it.text })
+        )
+    }
+
+    private fun groupCleanSubtitle(
+        words: List<Word>,
+        manualBreaks: ManualBreaks,
+        syncMs: Long
+    ): List<CaptionGroup> {
+        val prepared = ArrayList<PreparedGroupWord>(words.size)
+        for (i in words.indices) {
+            val rawWord = words[i]
+            val trimmedText = rawWord.text.trim()
+            if (trimmedText.isBlank()) continue
+            val keptWord = if (trimmedText == rawWord.text) rawWord else rawWord.copy(text = trimmedText)
+            prepared.add(PreparedGroupWord(cleanedWord = keptWord, rawText = rawWord.text, originalIndex = i))
+        }
+        if (prepared.isEmpty()) return emptyList()
+
+        val pauseBreakMs = 250L
+        val maxWordsPerPhrase = 8
+        val rawChunks = mutableListOf<List<Word>>()
+        var currentChunk = mutableListOf<PreparedGroupWord>()
+
+        for (i in prepared.indices) {
+            val item = prepared[i]
+            val prevItem = prepared.getOrNull(i - 1)
+            val forcedBreakHere = item.originalIndex in manualBreaks.forcedBreaks
+            val forcedJoinHere = item.originalIndex in manualBreaks.forcedJoins
+
+            val shouldBreakBefore = if (currentChunk.isNotEmpty() && prevItem != null) {
+                when {
+                    forcedBreakHere -> true
+                    forcedJoinHere -> false
+                    (item.cleanedWord.startMs - prevItem.cleanedWord.endMs) > pauseBreakMs -> true
+                    hasCleanSubtitleSentenceEnd(prevItem.rawText) -> true
+                    currentChunk.size >= maxWordsPerPhrase -> true
+                    else -> false
+                }
+            } else {
+                false
+            }
+
+            if (shouldBreakBefore) {
+                rawChunks.add(currentChunk.map { it.cleanedWord })
+                currentChunk = mutableListOf()
+            }
+            currentChunk.add(item)
+        }
+        if (currentChunk.isNotEmpty()) {
+            rawChunks.add(currentChunk.map { it.cleanedWord })
+        }
+
+        val cleanedChunks = rawChunks.map { chunk ->
+            val lastIdx = chunk.lastIndex
+            chunk.mapIndexed { idx, w ->
+                if (idx == lastIdx) {
+                    val stripped = stripCleanSubtitlePhraseEndPunctuation(w.text)
+                    if (stripped == w.text) w else w.copy(text = stripped)
+                } else {
+                    w
+                }
+            }
+        }
+
+        val minPhraseDisplayMs = 400L
+        val longPauseClearMs = 150L
+        val timedGroups = ArrayList<CaptionGroup>(cleanedChunks.size)
+        var prevEnd = -1L
+
+        for (gIdx in cleanedChunks.indices) {
+            val cWords = cleanedChunks[gIdx]
+            val shiftedStart = (cWords.first().startMs + syncMs).coerceAtLeast(0L)
+            val gStart = if (gIdx == 0) shiftedStart else maxOf(shiftedStart, prevEnd + 1L)
+            val rawContentEnd = maxOf(cWords.last().endMs + syncMs, shiftedStart + 1L)
+            val contentEnd = maxOf(cWords.last().endMs + syncMs, gStart + 1L)
+            val minDisplayEnd = gStart + minPhraseDisplayMs
+
+            val gEnd = if (gIdx < cleanedChunks.lastIndex) {
+                val nextRawStart = (cleanedChunks[gIdx + 1].first().startMs + syncMs).coerceAtLeast(0L)
+                val pauseGap = nextRawStart - rawContentEnd
+                val nextMinStart = maxOf(nextRawStart, gStart + 2L)
+                if (pauseGap < pauseBreakMs) {
+                    (nextMinStart - 1L).coerceAtLeast(gStart + 1L)
+                } else {
+                    val desiredEnd = maxOf(contentEnd + longPauseClearMs, minDisplayEnd)
+                    minOf(desiredEnd, nextMinStart - 1L).coerceAtLeast(gStart + 1L)
+                }
+            } else {
+                maxOf(contentEnd + longPauseClearMs, minDisplayEnd)
+            }
+
+            timedGroups.add(
+                CaptionGroup(
+                    words = cWords,
+                    startMs = gStart,
+                    endMs = gEnd,
+                    lines = formatCleanSubtitleLines(cWords, maxCharsPerLine = 36),
+                    syncMs = syncMs,
+                    hasExitFade = false,
+                    exitFadeStartMs = null,
+                    contentEndMs = contentEnd
+                )
+            )
+            prevEnd = gEnd
+        }
+        return timedGroups
+    }
+
+    private fun groupTightWord(
+        words: List<Word>,
+        syncMs: Long,
+        removePunctuation: Boolean
+    ): List<CaptionGroup> {
+        val prepared = ArrayList<Word>(words.size)
+        for (rawWord in words) {
+            val cleaned = stripPunctuationToken(
+                text = rawWord.text,
+                removePunctuation = removePunctuation,
+                stripQuestionAndExclamation = false
+            )
+            val finalText = cleaned.ifBlank { rawWord.text.trim() }
+            if (finalText.isBlank()) continue
+            prepared.add(if (finalText == rawWord.text) rawWord else rawWord.copy(text = finalText))
+        }
+        if (prepared.isEmpty()) return emptyList()
+
+        val holdPauseThresholdMs = 500L
+        val longPauseClearMs = 200L
+        val timedGroups = ArrayList<CaptionGroup>(prepared.size)
+        var prevEnd = -1L
+
+        for (i in prepared.indices) {
+            val w = prepared[i]
+            val shiftedStart = (w.startMs + syncMs).coerceAtLeast(0L)
+            val gStart = if (i == 0) shiftedStart else maxOf(shiftedStart, prevEnd + 1L)
+            val rawWordEnd = maxOf(w.endMs + syncMs, shiftedStart + 1L)
+            val contentEnd = maxOf(w.endMs + syncMs, gStart + 1L)
+
+            val gEnd = if (i < prepared.lastIndex) {
+                val nextRawStart = (prepared[i + 1].startMs + syncMs).coerceAtLeast(0L)
+                val pauseGap = nextRawStart - rawWordEnd
+                val nextMinStart = maxOf(nextRawStart, gStart + 2L)
+                if (pauseGap <= holdPauseThresholdMs) {
+                    (nextMinStart - 1L).coerceAtLeast(gStart + 1L)
+                } else {
+                    minOf(contentEnd + longPauseClearMs, nextMinStart - 1L).coerceAtLeast(gStart + 1L)
+                }
+            } else {
+                contentEnd + longPauseClearMs
+            }
+
+            timedGroups.add(
+                CaptionGroup(
+                    words = listOf(w),
+                    startMs = gStart,
+                    endMs = gEnd,
+                    lines = listOf(CaptionLine(words = listOf(w), text = w.text)),
+                    syncMs = syncMs,
+                    hasExitFade = false,
+                    exitFadeStartMs = null,
                     contentEndMs = contentEnd
                 )
             )

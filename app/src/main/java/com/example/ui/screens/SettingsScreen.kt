@@ -1,8 +1,12 @@
 package com.example.ui.screens
 
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -30,6 +34,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Key
@@ -49,6 +54,7 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -96,6 +102,7 @@ fun SettingsScreen(
     val geminiStorageError by viewModel.geminiStorageError.collectAsState()
     val transcriptionStorageError by viewModel.transcriptionStorageError.collectAsState()
     val defaultTranscriptionMode by viewModel.defaultTranscriptionMode.collectAsState()
+    val developerMode by viewModel.developerMode.collectAsState()
 
     var geminiDraft by rememberSaveable {
         mutableStateOf(viewModel.secureApiKeyStore.getGeminiApiKey())
@@ -106,6 +113,21 @@ fun SettingsScreen(
     var showGeminiKey by rememberSaveable { mutableStateOf(false) }
     var showTranscriptionKey by rememberSaveable { mutableStateOf(false) }
     var linkLaunchError by remember { mutableStateOf<String?>(null) }
+    var aboutTapCount by remember { mutableIntStateOf(0) }
+    val appVersionName = remember(context) {
+        runCatching {
+            val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.packageManager.getPackageInfo(
+                    context.packageName,
+                    PackageManager.PackageInfoFlags.of(0)
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                context.packageManager.getPackageInfo(context.packageName, 0)
+            }
+            pkgInfo.versionName?.takeIf { it.isNotBlank() } ?: "1.0"
+        }.getOrDefault("1.0")
+    }
 
     BackHandler {
         viewModel.closeSettings()
@@ -326,6 +348,138 @@ fun SettingsScreen(
                 testTag = "settings_transcription_test_button",
                 statusTag = "settings_transcription_status"
             )
+
+            // Small About row at bottom (7 taps unlocks Developer mode)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = 48.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Surface)
+                    .border(1.dp, DividerColor, RoundedCornerShape(14.dp))
+                    .clickable {
+                        if (!developerMode) {
+                            aboutTapCount += 1
+                            if (aboutTapCount >= 7) {
+                                aboutTapCount = 0
+                                viewModel.setDeveloperMode(true)
+                                Toast.makeText(context, "Developer mode on", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                    .testTag("settings_about_row"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "About",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = TextSecondary
+                )
+                Text(
+                    text = "Version $appVersionName",
+                    fontSize = 13.sp,
+                    color = TextSecondary,
+                    modifier = Modifier.testTag("settings_about_version")
+                )
+            }
+
+            if (developerMode) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Surface)
+                        .border(1.dp, DividerColor, RoundedCornerShape(16.dp))
+                        .padding(16.dp)
+                        .testTag("settings_developer_options_section"),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "Developer options",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = TextPrimary
+                    )
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Ground)
+                            .border(1.dp, DividerColor, RoundedCornerShape(12.dp))
+                            .clickable { viewModel.openSettingsDiagnostics() }
+                            .padding(horizontal = 14.dp, vertical = 12.dp)
+                            .testTag("settings_developer_diagnostics_button"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ErrorOutline,
+                            contentDescription = "Diagnostics",
+                            tint = TextPrimary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "Diagnostics",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextPrimary
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Ground)
+                            .border(1.dp, DividerColor, RoundedCornerShape(12.dp))
+                            .clickable { viewModel.openSelfTest() }
+                            .padding(horizontal = 14.dp, vertical = 12.dp)
+                            .testTag("settings_developer_self_test_button"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Build,
+                            contentDescription = "Self test",
+                            tint = TextPrimary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "Self test",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextPrimary
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            aboutTapCount = 0
+                            viewModel.setDeveloperMode(false)
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, DividerColor),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("settings_turn_off_developer_mode_button")
+                    ) {
+                        Text(
+                            text = "Turn off developer mode",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextSecondary
+                        )
+                    }
+                }
+            }
         }
     }
 }

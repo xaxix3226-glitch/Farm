@@ -43,7 +43,9 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import com.example.domain.model.ProjectMode
 import com.example.domain.model.WizardStep
+import com.example.domain.model.stepsForMode
 import com.example.domain.model.wizardSteps
 import com.example.export.ExportState
 import com.example.ui.components.ErrorBannerHost
@@ -62,6 +64,9 @@ import com.example.ui.screens.ImportScreen
 import com.example.ui.screens.LayoutScreen
 import com.example.ui.screens.MyExportsScreen
 import com.example.ui.screens.OutputScreen
+import com.example.ui.screens.PodcastAutoLockScreen
+import com.example.ui.screens.PodcastStillImagesScreen
+import com.example.ui.screens.PodcastTemplateScreen
 import com.example.ui.screens.QueueScreen
 import com.example.ui.screens.SelfTestScreen
 import com.example.ui.screens.SettingsDiagnosticsScreen
@@ -107,6 +112,8 @@ fun ClipFarmApp(
     val clipContinueLengthMs by viewModel.clipContinueLengthMs.collectAsState()
     val tightenPausesState by viewModel.tightenPausesState.collectAsState()
     val isPlayerPlaying by viewModel.clipPlayer.isPlaying.collectAsState()
+    val developerMode by viewModel.developerMode.collectAsState()
+    val activeProjectMode by viewModel.activeProjectMode.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
     val animationsEnabled = AppMotion.rememberAnimationsEnabled()
     var lastExportToastKey by remember { mutableStateOf("IDLE") }
@@ -237,7 +244,10 @@ fun ClipFarmApp(
 
                 else -> {
                     val isBatchClipEdit = job?.isBatch == true && isEditingBatchClip
-                    val totalSteps = if (isBatchClipEdit) 3 else wizardSteps.size.coerceAtLeast(1)
+                    val currentMode = job?.mode ?: activeProjectMode
+                    val isPodcastMode = currentMode == ProjectMode.PODCAST && !isBatchClipEdit
+                    val activeSteps = stepsForMode(currentMode)
+                    val totalSteps = if (isBatchClipEdit) 3 else activeSteps.size.coerceAtLeast(1)
                     val stepNumber = if (isBatchClipEdit) {
                         when (currentStep) {
                             WizardStep.CAPTIONS -> 1
@@ -246,7 +256,7 @@ fun ClipFarmApp(
                             else -> 1
                         }
                     } else {
-                        (wizardSteps.indexOf(currentStep).takeIf { it >= 0 } ?: 0) + 1
+                        (activeSteps.indexOf(currentStep).takeIf { it >= 0 } ?: 0) + 1
                     }
 
                     var lastStepNumber by remember { mutableIntStateOf(stepNumber) }
@@ -256,7 +266,7 @@ fun ClipFarmApp(
                         navController.enableOnBackPressed(false)
                     }
 
-                    LaunchedEffect(currentStep) {
+                    LaunchedEffect(currentStep, currentMode) {
                         lastStepNumber = stepNumber
                         val backStackEntry = navController.currentBackStackEntry ?: return@LaunchedEffect
                         val currentRoute = backStackEntry.destination.route
@@ -292,13 +302,20 @@ fun ClipFarmApp(
                     val isNextEnabled = when (currentStep) {
                         WizardStep.IMPORT -> selectedImportVideo != null || (job != null && job?.sourceUri?.isNotBlank() == true)
                         WizardStep.CUT -> job?.clips?.isNotEmpty() == true && canContinueFromClip
+                        WizardStep.PODCAST_AUTO_LOCK -> true
                         WizardStep.CAPTIONS -> true
+                        WizardStep.PODCAST_TEMPLATE -> true
+                        WizardStep.PODCAST_STILL_IMAGES -> true
                         WizardStep.LAYOUT -> true
                         WizardStep.HOOK -> true
                         WizardStep.EXPORT -> true
                     }
 
+                    val isPodcastPlaceholderStep = currentStep == WizardStep.PODCAST_AUTO_LOCK ||
+                        currentStep == WizardStep.PODCAST_TEMPLATE ||
+                        currentStep == WizardStep.PODCAST_STILL_IMAGES
                     val showWizardBottomBar = currentStep != WizardStep.EXPORT &&
+                        !isPodcastPlaceholderStep &&
                         !(currentStep == WizardStep.LAYOUT && layoutGestureHudActive)
 
                     Scaffold(
@@ -306,9 +323,12 @@ fun ClipFarmApp(
                         snackbarHost = { SnackbarHost(snackbarHostState) },
                         topBar = {
                             WizardStepBar(
-                                title = currentStep.title,
+                                title = currentStep.titleForMode(currentMode),
                                 stepIndex = stepNumber,
                                 totalSteps = totalSteps,
+                                stepLabels = if (isPodcastMode) {
+                                    activeSteps.mapIndexed { idx, step -> "${idx + 1} ${step.titleForMode(currentMode)}" }
+                                } else null,
                                 onBack = {
                                     if (currentStep == WizardStep.LAYOUT && layoutGestureHudActive) {
                                         viewModel.setLayoutGestureHudActive(false)
@@ -341,8 +361,10 @@ fun ClipFarmApp(
                                         }
                                     }
                                 } else null,
-                                onTitleClick = { viewModel.openSelfTest() },
-                                onTitleLongClick = if (currentStep == WizardStep.EXPORT) {
+                                onTitleClick = if (developerMode) {
+                                    { viewModel.openSelfTest() }
+                                } else null,
+                                onTitleLongClick = if (developerMode && currentStep == WizardStep.EXPORT) {
                                     { viewModel.saveSharpnessTestFrame() }
                                 } else null
                             )
@@ -405,8 +427,26 @@ fun ClipFarmApp(
                                 composable(WizardStep.CUT.id) {
                                     ClipScreen(viewModel = viewModel)
                                 }
+                                composable(WizardStep.PODCAST_AUTO_LOCK.id) {
+                                    PodcastAutoLockScreen(
+                                        onBack = { viewModel.prevStep() },
+                                        onNext = { viewModel.nextStep() }
+                                    )
+                                }
                                 composable(WizardStep.CAPTIONS.id) {
                                     CaptionsScreen(viewModel = viewModel)
+                                }
+                                composable(WizardStep.PODCAST_TEMPLATE.id) {
+                                    PodcastTemplateScreen(
+                                        onBack = { viewModel.prevStep() },
+                                        onNext = { viewModel.nextStep() }
+                                    )
+                                }
+                                composable(WizardStep.PODCAST_STILL_IMAGES.id) {
+                                    PodcastStillImagesScreen(
+                                        onBack = { viewModel.prevStep() },
+                                        onNext = { viewModel.nextStep() }
+                                    )
                                 }
                                 composable(WizardStep.LAYOUT.id) {
                                     LayoutScreen(viewModel = viewModel)

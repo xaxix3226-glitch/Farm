@@ -130,6 +130,7 @@ fun TemplatesTabStripContent(
     onTranscribeNow: () -> Unit,
     onAddManualWords: () -> Unit,
     onSelectBuildUpEmphasisColor: (Boolean) -> Unit = {},
+    onToggleTightWordReadabilityShadow: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -456,6 +457,32 @@ fun TemplatesTabStripContent(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
+                                } else if (tpl.id == BuiltInTemplates.CLEAN_SUBTITLE_ID) {
+                                    Text(
+                                        text = formattedTokens.take(3).joinToString(" "),
+                                        fontFamily = FontFamily(typeface),
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Normal,
+                                        color = Color.White,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                } else if (tpl.id == BuiltInTemplates.TIGHT_WORD_ID) {
+                                    val tightText = if (userSampleTokens.isNotEmpty()) {
+                                        userSampleTokens.first().lowercase()
+                                    } else {
+                                        "of"
+                                    }
+                                    Text(
+                                        text = tightText,
+                                        fontFamily = FontFamily(typeface),
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        letterSpacing = (-0.7).sp,
+                                        color = Color.White,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 } else {
                                     val annotated = buildAnnotatedString {
                                         formattedTokens.take(2).forEachIndexed { idx, tok ->
@@ -619,6 +646,50 @@ fun TemplatesTabStripContent(
                                 }
                             }
                         }
+                    }
+                }
+
+                if (activeTemplate.id == BuiltInTemplates.TIGHT_WORD_ID) {
+                    val readabilityShadowEnabled = (activeOverrides.shadow?.opacity ?: 0f) > 0.05f
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Raised)
+                            .border(1.dp, DividerColor, RoundedCornerShape(12.dp))
+                            .clickable { onToggleTightWordReadabilityShadow(!readabilityShadowEnabled) }
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "Readability shadow",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = TextPrimary
+                            )
+                            Text(
+                                text = "Soft dark shadow for bright backgrounds",
+                                fontSize = 11.sp,
+                                color = TextSecondary
+                            )
+                        }
+                        Switch(
+                            checked = readabilityShadowEnabled,
+                            onCheckedChange = onToggleTightWordReadabilityShadow,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Ground,
+                                checkedTrackColor = Accent,
+                                uncheckedThumbColor = TextSecondary,
+                                uncheckedTrackColor = com.example.ui.theme.Surface
+                            ),
+                            modifier = Modifier.testTag("tight_word_readability_shadow_switch")
+                        )
                     }
                 }
             }

@@ -79,10 +79,12 @@ import com.example.domain.caption.BuiltInTemplates
 import com.example.domain.caption.CaptionRenderer
 import com.example.domain.layout.SharpnessMeter
 import com.example.domain.layout.SharpnessTipAction
+import com.example.domain.model.AspectRatio
 import com.example.domain.model.Background
 import com.example.domain.model.EncodingQualityPreset
 import com.example.domain.model.Layout
 import com.example.domain.model.PerformanceMode
+import com.example.domain.model.ProjectMode
 import com.example.domain.model.ScalerQuality
 import com.example.domain.model.SharpeningMode
 import com.example.domain.model.VideoWindow
@@ -213,8 +215,12 @@ fun OutputScreen(
     }
     val previewTimeMs = if (activeClip != null) (currentPositionMs - activeClip.startMs).coerceAtLeast(0L) else 0L
 
-    val outDims = remember(settings.resolution, settings.aspect) {
-        SharpnessMeter.outputDimensions(settings.resolution, settings.aspect)
+    val outDims = remember(settings.resolution, settings.aspect, settings.preserveSourceAspect, currentJob.sourceWidth, currentJob.sourceHeight) {
+        if (settings.preserveSourceAspect) {
+            SharpnessMeter.outputDimensionsForSource(settings.resolution, currentJob.sourceWidth, currentJob.sourceHeight, settings.aspect)
+        } else {
+            SharpnessMeter.outputDimensions(settings.resolution, settings.aspect)
+        }
     }
     val sharpness = remember(
         activeLayout,
@@ -270,8 +276,13 @@ fun OutputScreen(
         )
 
         // 1. COMPACT CENTERED PREVIEW (~36% height)
+        val outputPreviewAspect = if (currentJob.mode == ProjectMode.PODCAST && currentJob.sourceWidth > 0 && currentJob.sourceHeight > 0) {
+            AspectRatio.fromDimensions(currentJob.sourceWidth, currentJob.sourceHeight)
+        } else {
+            settings.aspect
+        }
         AspectRatioPreviewContainer(
-            aspect = settings.aspect,
+            aspect = outputPreviewAspect,
             modifier = Modifier
                 .weight(0.36f)
                 .fillMaxWidth()
@@ -360,30 +371,57 @@ fun OutputScreen(
                 val layoutLabel = "${settings.aspect.label} | ${activeLayout.javaClass.simpleName.replace("Canvas", "Fill").replace("Fit", "Blur")}"
                 val cleanAudioLabel = settings.audioSettings.cleanAudioMode.ifBlank { if (settings.audioSettings.cleanAudio) "Light" else "Off" }
 
-                ExportSummaryRow(
-                    label = "Cut",
-                    value = cutLabel,
-                    onClick = { viewModel.goToStep(com.example.domain.model.WizardStep.CUT) },
-                    testTag = "summary_row_cut"
-                )
-                ExportSummaryRow(
-                    label = "Captions",
-                    value = captionsLabel,
-                    onClick = { viewModel.goToStep(com.example.domain.model.WizardStep.CAPTIONS) },
-                    testTag = "summary_row_captions"
-                )
-                ExportSummaryRow(
-                    label = "Layout",
-                    value = layoutLabel,
-                    onClick = { viewModel.goToStep(com.example.domain.model.WizardStep.LAYOUT) },
-                    testTag = "summary_row_layout"
-                )
-                ExportSummaryRow(
-                    label = "Clean audio",
-                    value = cleanAudioLabel,
-                    onClick = { viewModel.goToStep(com.example.domain.model.WizardStep.CUT) },
-                    testTag = "summary_row_clean_audio"
-                )
+                if (currentJob.mode == ProjectMode.PODCAST) {
+                    ExportSummaryRow(
+                        label = "Cut",
+                        value = cutLabel,
+                        onClick = { viewModel.goToStep(com.example.domain.model.WizardStep.CUT) },
+                        testTag = "summary_row_cut"
+                    )
+                    ExportSummaryRow(
+                        label = "Transcribe",
+                        value = captionsLabel,
+                        onClick = { viewModel.goToStep(com.example.domain.model.WizardStep.CAPTIONS) },
+                        testTag = "summary_row_captions"
+                    )
+                    ExportSummaryRow(
+                        label = "Template",
+                        value = "Original wide (uncropped)",
+                        onClick = { viewModel.goToStep(com.example.domain.model.WizardStep.PODCAST_TEMPLATE) },
+                        testTag = "summary_row_layout"
+                    )
+                    ExportSummaryRow(
+                        label = "Clean audio",
+                        value = cleanAudioLabel,
+                        onClick = { viewModel.goToStep(com.example.domain.model.WizardStep.CUT) },
+                        testTag = "summary_row_clean_audio"
+                    )
+                } else {
+                    ExportSummaryRow(
+                        label = "Cut",
+                        value = cutLabel,
+                        onClick = { viewModel.goToStep(com.example.domain.model.WizardStep.CUT) },
+                        testTag = "summary_row_cut"
+                    )
+                    ExportSummaryRow(
+                        label = "Captions",
+                        value = captionsLabel,
+                        onClick = { viewModel.goToStep(com.example.domain.model.WizardStep.CAPTIONS) },
+                        testTag = "summary_row_captions"
+                    )
+                    ExportSummaryRow(
+                        label = "Layout",
+                        value = layoutLabel,
+                        onClick = { viewModel.goToStep(com.example.domain.model.WizardStep.LAYOUT) },
+                        testTag = "summary_row_layout"
+                    )
+                    ExportSummaryRow(
+                        label = "Clean audio",
+                        value = cleanAudioLabel,
+                        onClick = { viewModel.goToStep(com.example.domain.model.WizardStep.CUT) },
+                        testTag = "summary_row_clean_audio"
+                    )
+                }
             }
             if (sourceMinDim in 1 until 720 && settings.aspect.height > settings.aspect.width) {
                 Row(
@@ -608,10 +646,12 @@ fun OutputScreen(
                             .padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        AspectRatioSelector(
-                            selectedAspect = settings.aspect,
-                            onSelectAspect = { chosen -> viewModel.updateAspect(chosen) }
-                        )
+                        if (currentJob.mode != ProjectMode.PODCAST) {
+                            AspectRatioSelector(
+                                selectedAspect = settings.aspect,
+                                onSelectAspect = { chosen -> viewModel.updateAspect(chosen) }
+                            )
+                        }
 
                         if (showScalerBanner) {
                             Row(

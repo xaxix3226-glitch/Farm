@@ -425,7 +425,8 @@ data class Job(
     val recipes: List<Recipe> = emptyList(),
     val sourceFindClipsJobId: String? = null,
     val sourceFindClipsMomentId: String? = null,
-    val isBatch: Boolean = false
+    val isBatch: Boolean = false,
+    val mode: String = ProjectMode.STREAM
 )
 
 fun computeClipSettingsHash(clip: Clip, settings: JobSettings): String {
@@ -988,6 +989,7 @@ data class CaptionTemplate(
     // Extended PDF spec fields (defaults keep existing 16 templates unchanged)
     val usesPdfTimingSpec: Boolean = false,
     val sizeUsesFrameWidth: Boolean = false,
+    val sizeUsesFrameHeight: Boolean = false,
     val skewDeg: Float = 0f,
     val defaultLetterSpacingEm: Float = 0f,
     val lineHeightMultiplier: Float = 1.18f,
@@ -1123,13 +1125,24 @@ data class JobSettings(
     val preserveSourceAspect: Boolean = false
 )
 
+object ProjectMode {
+    const val STREAM = "stream"
+    const val PODCAST = "podcast"
+}
+
 enum class WizardStep(val id: String, val title: String) {
     IMPORT("import", "Import"),
     CUT("cut", "Cut"),
+    PODCAST_AUTO_LOCK("podcast_auto_lock", "Auto Lock"),
     CAPTIONS("captions", "Captions"),
+    PODCAST_TEMPLATE("podcast_template", "Template"),
+    PODCAST_STILL_IMAGES("podcast_still_images", "Still Images"),
     LAYOUT("layout", "Layout"),
     HOOK("hook", "Hook"),
     EXPORT("export", "Export");
+
+    fun titleForMode(mode: String?): String =
+        if (mode == ProjectMode.PODCAST && this == CAPTIONS) "Transcribe" else title
 }
 
 val wizardSteps = listOf(
@@ -1140,3 +1153,16 @@ val wizardSteps = listOf(
     WizardStep.HOOK,
     WizardStep.EXPORT
 )
+
+val podcastSteps = listOf(
+    WizardStep.IMPORT,
+    WizardStep.CUT,
+    WizardStep.PODCAST_AUTO_LOCK,
+    WizardStep.CAPTIONS,
+    WizardStep.PODCAST_TEMPLATE,
+    WizardStep.PODCAST_STILL_IMAGES,
+    WizardStep.EXPORT
+)
+
+fun stepsForMode(mode: String?): List<WizardStep> =
+    if (mode == ProjectMode.PODCAST) podcastSteps else wizardSteps

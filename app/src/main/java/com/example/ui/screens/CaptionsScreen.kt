@@ -95,6 +95,7 @@ import com.example.domain.caption.CaptionSafeZones
 import com.example.domain.caption.HookTitleRenderer
 import com.example.domain.model.AspectRatio
 import com.example.domain.model.GeminiAnalysisStatus
+import com.example.domain.model.ProjectMode
 import com.example.domain.model.TranscriptionMode
 import com.example.domain.transcription.PauseDetector
 import com.example.ui.MainViewModel
@@ -273,7 +274,7 @@ fun CaptionsScreen(
 
     val resolvedBehavior = settings.resolveBehavior(activeOverrides, activeClip.captionBehavior)
     val resolvedPosX = resolvedBehavior.positionX
-    val resolvedPosY = resolvedBehavior.positionY
+    val resolvedPosY = CaptionRenderer.resolveEffectivePositionY(activeTemplate, resolvedBehavior, activeOverrides)
     val resolvedSizeScale = activeOverrides.sizeScale ?: settings.sizeScale
 
     val latestPosX by rememberUpdatedState(resolvedPosX)
@@ -557,8 +558,17 @@ fun CaptionsScreen(
                             .weight(1f)
                             .fillMaxWidth()
                     ) {
+                        val previewAspect = if (currentJob.mode == ProjectMode.PODCAST) {
+                            if (currentJob.sourceWidth > 0 && currentJob.sourceHeight > 0) {
+                                AspectRatio.fromDimensions(currentJob.sourceWidth, currentJob.sourceHeight)
+                            } else {
+                                currentJob.settings.aspect
+                            }
+                        } else {
+                            AspectRatio.NINE_SIXTEEN
+                        }
                         AspectRatioPreviewContainer(
-                            aspect = AspectRatio.NINE_SIXTEEN,
+                            aspect = previewAspect,
                             modifier = Modifier
                                 .fillMaxSize()
                                 .padding(horizontal = 16.dp, vertical = 4.dp),
@@ -626,9 +636,16 @@ fun CaptionsScreen(
                                                 }
                                             },
                                             onDoubleTap = {
+                                                val resetY = if (activeTemplate.id == BuiltInTemplates.CLEAN_SUBTITLE_ID ||
+                                                    activeTemplate.id == BuiltInTemplates.TIGHT_WORD_ID
+                                                ) {
+                                                    activeTemplate.defaultPositionY ?: CaptionSafeZones.DEFAULT_SAFE_CAPTION_Y
+                                                } else {
+                                                    CaptionSafeZones.DEFAULT_SAFE_CAPTION_Y
+                                                }
                                                 applyCaptionDragPosition(
                                                     CaptionSafeZones.DEFAULT_SAFE_CAPTION_X,
-                                                    CaptionSafeZones.DEFAULT_SAFE_CAPTION_Y
+                                                    resetY
                                                 )
                                             }
                                         )
@@ -1202,6 +1219,9 @@ fun CaptionsScreen(
                                     },
                                     onSelectBuildUpEmphasisColor = { isGreen ->
                                         viewModel.setBuildUpFadeEmphasisColor(isGreen)
+                                    },
+                                    onToggleTightWordReadabilityShadow = { enabled ->
+                                        viewModel.setTightWordReadabilityShadow(enabled)
                                     }
                                 )
 

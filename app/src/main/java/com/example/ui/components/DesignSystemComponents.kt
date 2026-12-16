@@ -15,6 +15,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -30,6 +33,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -61,6 +65,7 @@ fun WizardStepBar(
     onTitleClick: (() -> Unit)? = null,
     onTitleLongClick: (() -> Unit)? = null,
     rightContent: (@Composable () -> Unit)? = null,
+    stepLabels: List<String>? = null,
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -151,7 +156,7 @@ fun WizardStepBar(
 
         Spacer(Modifier.height(10.dp))
 
-        // Thin 5-segment progress bar
+        // Thin segment progress bar
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -165,6 +170,59 @@ fun WizardStepBar(
                         .clip(RoundedCornerShape(1.5.dp))
                         .background(if (isFilled) Accent else Raised)
                 )
+            }
+        }
+
+        if (!stepLabels.isNullOrEmpty()) {
+            Spacer(Modifier.height(8.dp))
+            val listState = rememberLazyListState()
+            LaunchedEffect(stepIndex, stepLabels.size) {
+                val targetIndex = (stepIndex - 1).coerceIn(0, stepLabels.lastIndex)
+                listState.animateScrollToItem(targetIndex)
+            }
+            LazyRow(
+                state = listState,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("podcast_step_indicator"),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                itemsIndexed(stepLabels) { idx, label ->
+                    val number = idx + 1
+                    val isCurrent = number == stepIndex
+                    val isDone = number < stepIndex
+                    val bgColor = when {
+                        isCurrent -> Accent.copy(alpha = 0.16f)
+                        isDone -> Raised
+                        else -> Surface
+                    }
+                    val borderColor = when {
+                        isCurrent -> Accent
+                        else -> DividerColor
+                    }
+                    val textColor = when {
+                        isCurrent -> Accent
+                        isDone -> TextPrimary
+                        else -> TextSecondary
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(bgColor)
+                            .border(1.dp, borderColor, RoundedCornerShape(9.dp))
+                            .padding(horizontal = 9.dp, vertical = 4.dp)
+                            .testTag("podcast_step_pill_$number")
+                    ) {
+                        Text(
+                            text = label,
+                            fontSize = 11.sp,
+                            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
+                            color = textColor,
+                            maxLines = 1
+                        )
+                    }
+                }
             }
         }
     }
