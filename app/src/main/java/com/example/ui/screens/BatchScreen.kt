@@ -28,11 +28,14 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -69,6 +72,9 @@ import com.example.domain.model.WizardStep
 import com.example.export.ExportQueueItem
 import com.example.export.QueueItemStatus
 import com.example.ui.MainViewModel
+import com.example.ui.components.SaveVideoTemplateDialog
+import com.example.ui.components.VideoTemplatePickerSheet
+import com.example.ui.components.VideoTemplateRow
 import com.example.ui.theme.Accent
 import com.example.ui.theme.Amber
 import com.example.ui.theme.DividerColor
@@ -103,7 +109,12 @@ fun BatchScreen(
     val job by viewModel.currentJob.collectAsState()
     val clipStatuses by viewModel.clipTranscriptionStatuses.collectAsState()
     val queueItems by viewModel.queueItems.collectAsState()
+    val videoTemplates by viewModel.videoTemplates.collectAsState()
+    val selectedTemplateId by viewModel.selectedVideoTemplateId.collectAsState()
     val currentJob = job ?: return
+    var showTemplateSheet by remember { mutableStateOf(false) }
+    var showHeaderMenu by remember { mutableStateOf(false) }
+    var showSaveTemplateDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(currentJob.id) {
         viewModel.autoGenerateCaptionsIfNeeded()
@@ -208,6 +219,34 @@ fun BatchScreen(
                         modifier = Modifier.testTag("batch_subtitle")
                     )
                 }
+                Box {
+                    IconButton(
+                        onClick = { showHeaderMenu = true },
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("batch_overflow_menu_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.MoreVert,
+                            contentDescription = "Batch menu",
+                            tint = TextPrimary
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = showHeaderMenu,
+                        onDismissRequest = { showHeaderMenu = false },
+                        containerColor = Raised
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Save as template", color = TextPrimary) },
+                            onClick = {
+                                showHeaderMenu = false
+                                showSaveTemplateDialog = true
+                            },
+                            modifier = Modifier.testTag("batch_save_as_template_item")
+                        )
+                    }
+                }
             }
 
             LazyColumn(
@@ -218,6 +257,16 @@ fun BatchScreen(
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                item(key = "batch_video_template_row") {
+                    val selectedName = remember(videoTemplates, selectedTemplateId) {
+                        selectedTemplateId?.let { id -> videoTemplates.firstOrNull { it.id == id }?.name }
+                    }
+                    VideoTemplateRow(
+                        selectedTemplateName = selectedName,
+                        onClick = { showTemplateSheet = true }
+                    )
+                }
+
                 item(key = "batch_look_card") {
                     // "Look for all clips" card
                     Column(
@@ -465,6 +514,31 @@ fun BatchScreen(
                 }
             }
         }
+    }
+
+    if (showTemplateSheet) {
+        VideoTemplatePickerSheet(
+            templates = videoTemplates,
+            selectedTemplateId = selectedTemplateId,
+            hasActiveClip = clips.isNotEmpty(),
+            onSelectTemplate = { viewModel.selectAndApplyVideoTemplate(it, applyToAllClips = true) },
+            onRenameTemplate = { id, newName -> viewModel.renameVideoTemplate(id, newName) },
+            onDeleteTemplate = { id -> viewModel.deleteVideoTemplate(id) },
+            onUpdateTemplateFromClip = { id -> viewModel.updateVideoTemplateFromCurrentClip(id) },
+            onToggleGroup = { id, group, enabled -> viewModel.setVideoTemplateGroupEnabled(id, group, enabled) },
+            onDismiss = { showTemplateSheet = false }
+        )
+    }
+
+    if (showSaveTemplateDialog) {
+        SaveVideoTemplateDialog(
+            defaultName = "Template ${videoTemplates.size + 1}",
+            onDismiss = { showSaveTemplateDialog = false },
+            onSave = { name ->
+                showSaveTemplateDialog = false
+                viewModel.saveCurrentClipAsVideoTemplate(name)
+            }
+        )
     }
 }
 

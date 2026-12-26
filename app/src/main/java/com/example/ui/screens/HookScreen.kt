@@ -47,6 +47,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.OpenInFull
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.Warning
@@ -119,9 +120,13 @@ import com.example.domain.model.CaptionSettings
 import com.example.domain.model.CaptionStyleOverrides
 import com.example.domain.model.CaptionTemplate
 import com.example.domain.model.Clip
+import com.example.domain.model.ColorAdjustments
 import com.example.domain.model.FLASH_COLOR_OPTIONS
+import com.example.domain.model.FLASH_DEFAULT_INTENSITY
 import com.example.domain.model.FLASH_DURATION_SEC
+import com.example.domain.model.FLASH_MAX_DURATION_SEC
 import com.example.domain.model.FLASH_MAX_INTENSITY
+import com.example.domain.model.FLASH_MIN_DURATION_SEC
 import com.example.domain.model.FLASH_MIN_INTENSITY
 import com.example.domain.model.GeminiAnalysisStatus
 import com.example.domain.model.HookFlash
@@ -149,6 +154,7 @@ import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.util.FontCategory
 import com.example.util.FontRepository
+import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -170,6 +176,7 @@ fun HookScreen(viewModel: MainViewModel) {
     val isPlaying by viewModel.clipPlayer.isPlaying.collectAsState()
     val layoutFallbackMessage by viewModel.layoutFallbackMessage.collectAsState()
     val videoEffectsError by viewModel.clipPlayer.videoEffectsError.collectAsState()
+    val isColorHoldToCompare by viewModel.isColorHoldToCompare.collectAsState()
 
     val currentJob = job ?: return
     val settings = currentJob.settings
@@ -180,6 +187,11 @@ fun HookScreen(viewModel: MainViewModel) {
     val hookTitle = activeClip.hookTitle
     val geminiAnalysis = activeClip.geminiAnalysis
     val activeLayout = activeClip.layoutOverride ?: settings.layout
+    val activeColor = if (currentJob.layoutApplyToAllClips) {
+        settings.colorAdjustments
+    } else {
+        activeClip.colorOverride ?: settings.colorAdjustments
+    }
     val activeOverrides = activeClip.captionStyleOverrides ?: settings.captionStyleOverrides
     val resolvedTemplateId = activeOverrides.templateId ?: settings.captionSettings.templateId
     val captionTemplate = remember(resolvedTemplateId) {
@@ -200,6 +212,27 @@ fun HookScreen(viewModel: MainViewModel) {
     var sampledLuminance by remember(activeClip.id) { mutableStateOf<Float?>(null) }
     var hookInstruction by rememberSaveable(activeClip.id) { mutableStateOf("") }
     var selectedFlashId by rememberSaveable(activeClip.id) { mutableStateOf<String?>(null) }
+    var lastFlashColorArgb by rememberSaveable { mutableStateOf(FLASH_COLOR_OPTIONS.first().argb) }
+    var showFlashColorPicker by remember { mutableStateOf(false) }
+    var flashColorPickerTargetId by remember { mutableStateOf<String?>(null) }
+    var peakFlashPreview by remember(activeClip.id) { mutableStateOf<Pair<Long, Float>?>(null) }
+    var peakFlashPreviewToken by remember(activeClip.id) { mutableIntStateOf(0) }
+
+    LaunchedEffect(peakFlashPreviewToken) {
+        if (peakFlashPreviewToken == 0) return@LaunchedEffect
+        delay(400L)
+        peakFlashPreview = null
+    }
+
+    fun triggerFlashPeakPreview(colorArgb: Long, intensity: Float) {
+        val clamped = intensity.coerceIn(FLASH_MIN_INTENSITY, FLASH_MAX_INTENSITY)
+        if (clamped <= 0f) {
+            peakFlashPreview = null
+        } else {
+            peakFlashPreview = colorArgb to clamped
+            peakFlashPreviewToken += 1
+        }
+    }
 
     LaunchedEffect(activeClip.hookFlashes, selectedFlashId) {
         if (selectedFlashId != null && activeClip.hookFlashes.none { it.id == selectedFlashId }) {
@@ -371,6 +404,9 @@ fun HookScreen(viewModel: MainViewModel) {
                     resolvedPosY = resolvedPosY,
                     sampledLuminance = sampledLuminance,
                     onSampledLuminance = { sampledLuminance = it },
+                    colorAdjustments = activeColor,
+                    colorCompareOff = isColorHoldToCompare,
+                    flashPreviewOverride = peakFlashPreview,
                     onPreviewSizeChanged = { previewSize = it },
                     isExpanded = true,
                     onExpand = {},
@@ -537,6 +573,9 @@ fun HookScreen(viewModel: MainViewModel) {
                 resolvedPosY = resolvedPosY,
                 sampledLuminance = sampledLuminance,
                 onSampledLuminance = { sampledLuminance = it },
+                colorAdjustments = activeColor,
+                colorCompareOff = isColorHoldToCompare,
+                flashPreviewOverride = peakFlashPreview,
                 onPreviewSizeChanged = { previewSize = it },
                 isExpanded = false,
                 onExpand = { isPreviewExpanded = true },
@@ -650,25 +689,57 @@ fun HookScreen(viewModel: MainViewModel) {
                 thumbnailRepository = viewModel.thumbnailRepository,
                 onSeekTo = { targetMs -> viewModel.clipPlayer.seekTo(targetMs) },
                 onUpdateHook = { transform -> viewModel.updateClipHookTitle(activeClip.id, transform) },
-                onSelectFlash = { flashId -> selectedFlashId = flashId },
+                onSelectFlash = { flashId ->
+                    selectedFlashId = flashId
+                    if (flashId != null) {
+                        activeClip.hookFlashes.find { it.id == flashId }?.let { tapped ->
+                            triggerFlashPeakPreview(tapped.colorArgb, tapped.intensity)
+                        }
+                    }
+                },
                 onAddFlash = { colorArgb, startSec ->
-                    val newId = viewModel.addClipHookFlash(activeClip.id, colorArgb, startSec)
+                    val chosen = colorArgb or 0xFF000000L
+                    lastFlashColorArgb = chosen
+                    val newId = viewModel.addClipHookFlash(activeClip.id, chosen, startSec)
                     if (newId != null) {
                         selectedFlashId = newId
+                        triggerFlashPeakPreview(chosen, FLASH_DEFAULT_INTENSITY)
                     }
                 },
                 onMoveFlash = { flashId, newStartSec, throttle ->
                     viewModel.moveClipHookFlash(activeClip.id, flashId, newStartSec, throttle)
                 },
+                onUpdateFlashColor = { flashId, colorArgb ->
+                    val chosen = colorArgb or 0xFF000000L
+                    lastFlashColorArgb = chosen
+                    viewModel.updateClipHookFlashColor(activeClip.id, flashId, chosen)
+                    activeClip.hookFlashes.find { it.id == flashId }?.let { flash ->
+                        triggerFlashPeakPreview(chosen, flash.intensity)
+                    }
+                },
+                onOpenFlashColorPicker = { targetId ->
+                    flashColorPickerTargetId = targetId
+                    showFlashColorPicker = true
+                },
                 onUpdateFlashIntensity = { flashId, intensity, throttle ->
                     viewModel.updateClipHookFlashIntensity(activeClip.id, flashId, intensity, throttle)
+                    activeClip.hookFlashes.find { it.id == flashId }?.let { flash ->
+                        triggerFlashPeakPreview(flash.colorArgb, intensity)
+                    }
+                },
+                onUpdateFlashDuration = { flashId, durationSec, throttle ->
+                    viewModel.updateClipHookFlashDuration(activeClip.id, flashId, durationSec, throttle)
+                    activeClip.hookFlashes.find { it.id == flashId }?.let { flash ->
+                        triggerFlashPeakPreview(flash.colorArgb, flash.intensity)
+                    }
                 },
                 onDeleteFlash = { flashId ->
                     viewModel.removeClipHookFlash(activeClip.id, flashId)
                     if (selectedFlashId == flashId) {
                         selectedFlashId = null
                     }
-                }
+                },
+                lastFlashColorArgb = lastFlashColorArgb
             )
 
             // Section: Video Fade
@@ -1136,6 +1207,40 @@ fun HookScreen(viewModel: MainViewModel) {
             onDismiss = { showTextColorPicker = false }
         )
     }
+
+    if (showFlashColorPicker) {
+        val targetId = flashColorPickerTargetId
+        val initialFlashColor = if (targetId != null) {
+            activeClip.hookFlashes.find { it.id == targetId }?.colorArgb ?: lastFlashColorArgb
+        } else {
+            lastFlashColorArgb
+        }
+        FullColorPickerDialog(
+            title = "Flash Color",
+            initialColor = initialFlashColor,
+            preserveAlpha = false,
+            onColorSelected = { picked ->
+                val opaque = picked or 0xFF000000L
+                lastFlashColorArgb = opaque
+                if (targetId != null) {
+                    viewModel.updateClipHookFlashColor(activeClip.id, targetId, opaque)
+                    activeClip.hookFlashes.find { it.id == targetId }?.let { flash ->
+                        triggerFlashPeakPreview(opaque, flash.intensity)
+                    }
+                } else {
+                    val maxStart = ((clipDurationMs / 1000f) - FLASH_DURATION_SEC).coerceAtLeast(0f)
+                    val startAtPlayhead = (previewTimeMs / 1000f).coerceIn(0f, maxStart)
+                    val newId = viewModel.addClipHookFlash(activeClip.id, opaque, startAtPlayhead)
+                    if (newId != null) {
+                        selectedFlashId = newId
+                        triggerFlashPeakPreview(opaque, FLASH_DEFAULT_INTENSITY)
+                    }
+                }
+                showFlashColorPicker = false
+            },
+            onDismiss = { showFlashColorPicker = false }
+        )
+    }
 }
 
 @Composable
@@ -1179,6 +1284,9 @@ private fun HookInteractivePreview(
     resolvedPosY: Float,
     sampledLuminance: Float?,
     onSampledLuminance: (Float?) -> Unit,
+    colorAdjustments: ColorAdjustments = ColorAdjustments(),
+    colorCompareOff: Boolean = false,
+    flashPreviewOverride: Pair<Long, Float>? = null,
     onPreviewSizeChanged: (IntSize) -> Unit,
     isExpanded: Boolean,
     onExpand: () -> Unit,
@@ -1216,6 +1324,11 @@ private fun HookInteractivePreview(
             captionPosX = resolvedPosX,
             captionPosY = resolvedPosY,
             onSampledLuminance = onSampledLuminance,
+            colorAdjustments = colorAdjustments,
+            colorCompareOff = colorCompareOff,
+            flashes = activeClip.hookFlashes,
+            previewEditedTimeMs = previewTimeMs,
+            flashPreviewOverride = flashPreviewOverride,
             modifier = Modifier.fillMaxSize()
         )
 
@@ -1491,8 +1604,13 @@ private fun flashVisualBoundsPx(
     minFlashVisualPx: Float
 ): Pair<Float, Float> {
     val safeDur = clipDurSec.coerceAtLeast(0.1f)
+    val ownDur = if (flash.durationSec.isFinite()) {
+        flash.durationSec.coerceIn(FLASH_MIN_DURATION_SEC, FLASH_MAX_DURATION_SEC)
+    } else {
+        FLASH_DURATION_SEC
+    }
     val rawLeft = ((flash.startSec / safeDur) * trackW).coerceIn(0f, trackW)
-    val rawRight = (((flash.startSec + FLASH_DURATION_SEC) / safeDur) * trackW).coerceIn(rawLeft, trackW)
+    val rawRight = (((flash.startSec + ownDur) / safeDur) * trackW).coerceIn(rawLeft, trackW)
     val visualW = maxOf(minFlashVisualPx, rawRight - rawLeft).coerceAtMost(trackW)
     val left = rawLeft.coerceAtMost((trackW - visualW).coerceAtLeast(0f))
     val right = (left + visualW).coerceAtMost(trackW)
@@ -1514,8 +1632,12 @@ private fun HookTimingCard(
     onSelectFlash: (String?) -> Unit,
     onAddFlash: (Long, Float) -> Unit,
     onMoveFlash: (String, Float, Boolean) -> Unit,
+    onUpdateFlashColor: (String, Long) -> Unit,
+    onOpenFlashColorPicker: (String?) -> Unit,
     onUpdateFlashIntensity: (String, Float, Boolean) -> Unit,
-    onDeleteFlash: (String) -> Unit
+    onUpdateFlashDuration: (String, Float, Boolean) -> Unit,
+    onDeleteFlash: (String) -> Unit,
+    lastFlashColorArgb: Long
 ) {
     val density = LocalDensity.current
     val clipDurSec = (clipDurationMs / 1000f).coerceAtLeast(0.1f)
@@ -1826,7 +1948,11 @@ private fun HookTimingCard(
                                         val totalMovePx = change.position.x - downX
                                         if (dragFlashMoved || abs(totalMovePx) > touchSlop * 0.4f) {
                                             dragFlashMoved = true
-                                            val maxFlashStart = (totalDur - FLASH_DURATION_SEC).coerceAtLeast(0f)
+                                            val draggedDur = latestFlashes.find { it.id == fid }?.durationSec
+                                                ?.takeIf { it.isFinite() }
+                                                ?.coerceIn(FLASH_MIN_DURATION_SEC, FLASH_MAX_DURATION_SEC)
+                                                ?: FLASH_DURATION_SEC
+                                            val maxFlashStart = (totalDur - draggedDur).coerceAtLeast(0f)
                                             val targetStart = (dragFlashOriginStart + (totalMovePx / trackW) * totalDur)
                                                 .coerceIn(0f, maxFlashStart)
                                             if (abs(targetStart - dragFlashCurrentStart) > 0.001f) {
@@ -2008,7 +2134,7 @@ private fun HookTimingCard(
             )
         }
 
-        // Flash controls row on the same card: Add flash (Red / Green) + selected Delete
+        // Flash controls row: Add flash (defaults to last picked color + menu for 10 presets & Custom)
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -2028,13 +2154,21 @@ private fun HookTimingCard(
                         .defaultMinSize(minHeight = 48.dp)
                         .testTag("add_flash_button")
                 ) {
+                    Box(
+                        modifier = Modifier
+                            .size(10.dp)
+                            .clip(CircleShape)
+                            .background(Color(lastFlashColorArgb))
+                            .border(0.75.dp, TextPrimary.copy(alpha = 0.45f), CircleShape)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
                     Icon(
                         imageVector = Icons.Default.Bolt,
                         contentDescription = null,
                         tint = Accent,
                         modifier = Modifier.size(16.dp)
                     )
-                    Spacer(modifier = Modifier.width(6.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
                     Text(
                         text = "Add flash",
                         fontSize = 12.sp,
@@ -2076,12 +2210,41 @@ private fun HookTimingCard(
                             modifier = Modifier.testTag("add_flash_choice_${option.id}")
                         )
                     }
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = "Custom...",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Accent
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Default.Palette,
+                                contentDescription = null,
+                                tint = Accent,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        },
+                        onClick = {
+                            showAddFlashMenu = false
+                            onOpenFlashColorPicker(null)
+                        },
+                        modifier = Modifier.testTag("add_flash_choice_custom")
+                    )
                 }
             }
 
             if (selectedFlash != null) {
-                val colorLabel = FLASH_COLOR_OPTIONS.find { it.argb == selectedFlash.colorArgb }?.label ?: "Flash"
-                val flashEndSec = (selectedFlash.startSec + FLASH_DURATION_SEC).coerceAtMost(clipDurSec)
+                val colorLabel = FLASH_COLOR_OPTIONS.find { it.argb == selectedFlash.colorArgb }?.label
+                    ?: String.format(Locale.US, "#%06X", selectedFlash.colorArgb and 0xFFFFFFL)
+                val ownDur = if (selectedFlash.durationSec.isFinite()) {
+                    selectedFlash.durationSec.coerceIn(FLASH_MIN_DURATION_SEC, FLASH_MAX_DURATION_SEC)
+                } else {
+                    FLASH_DURATION_SEC
+                }
+                val flashEndSec = (selectedFlash.startSec + ownDur).coerceAtMost(clipDurSec)
                 Row(
                     modifier = Modifier.weight(1f),
                     verticalAlignment = Alignment.CenterVertically,
@@ -2092,6 +2255,7 @@ private fun HookTimingCard(
                             .size(10.dp)
                             .clip(CircleShape)
                             .background(Color(selectedFlash.colorArgb))
+                            .border(0.75.dp, DividerColor, CircleShape)
                     )
                     Text(
                         text = String.format(Locale.US, "%s · %.1fs-%.1fs", colorLabel, selectedFlash.startSec, flashEndSec),
@@ -2102,7 +2266,121 @@ private fun HookTimingCard(
                         modifier = Modifier.testTag("selected_flash_info")
                     )
                 }
+            } else if (flashes.isNotEmpty()) {
+                Text(
+                    text = "Tap a flash block to edit color, opacity, duration or delete.",
+                    fontSize = 11.sp,
+                    color = TextSecondary,
+                    maxLines = 2,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
 
+        if (selectedFlash != null) {
+            // 1. Color swatches (10 presets + Custom picker)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                FLASH_COLOR_OPTIONS.forEach { option ->
+                    val isSelectedColor = (selectedFlash.colorArgb or 0xFF000000L) == option.argb
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .clickable { onUpdateFlashColor(selectedFlash.id, option.argb) }
+                            .testTag("flash_color_swatch_${option.id}")
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(if (isSelectedColor) 28.dp else 24.dp)
+                                .clip(CircleShape)
+                                .background(Color(option.argb))
+                                .border(
+                                    width = if (isSelectedColor) 2.5.dp else 1.dp,
+                                    color = if (isSelectedColor) Accent else DividerColor,
+                                    shape = CircleShape
+                                )
+                        )
+                    }
+                }
+                val isCustomSelected = FLASH_COLOR_OPTIONS.none { it.argb == (selectedFlash.colorArgb or 0xFF000000L) }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .clickable { onOpenFlashColorPicker(selectedFlash.id) }
+                        .testTag("flash_color_swatch_custom")
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(if (isCustomSelected) 28.dp else 24.dp)
+                            .clip(CircleShape)
+                            .background(if (isCustomSelected) Color(selectedFlash.colorArgb) else Raised)
+                            .border(
+                                width = if (isCustomSelected) 2.5.dp else 1.dp,
+                                color = if (isCustomSelected) Accent else DividerColor,
+                                shape = CircleShape
+                            )
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Palette,
+                            contentDescription = "Custom flash color",
+                            tint = if (isCustomSelected) TextPrimary else Accent,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
+                }
+            }
+
+            // 2. Opacity slider (0% to 100%)
+            val opacityPct = (selectedFlash.intensity.coerceIn(FLASH_MIN_INTENSITY, FLASH_MAX_INTENSITY) * 100f).roundToInt()
+            DesignSystemSlider(
+                label = "Opacity",
+                value = selectedFlash.intensity.coerceIn(FLASH_MIN_INTENSITY, FLASH_MAX_INTENSITY),
+                onValueChange = { raw ->
+                    val stepped = ((raw * 100f).roundToInt() / 100f).coerceIn(FLASH_MIN_INTENSITY, FLASH_MAX_INTENSITY)
+                    onUpdateFlashIntensity(selectedFlash.id, stepped, true)
+                },
+                onValueChangeFinished = {
+                    onUpdateFlashIntensity(selectedFlash.id, selectedFlash.intensity, false)
+                },
+                valueRange = FLASH_MIN_INTENSITY..FLASH_MAX_INTENSITY,
+                valueText = "$opacityPct%",
+                modifier = Modifier.testTag("hook_flash_opacity_slider")
+            )
+
+            // 3. Duration slider (0.2s to 2.0s, step 0.1s; shortens to fit clip end instead of moving)
+            val currentDurSec = (if (selectedFlash.durationSec.isFinite()) selectedFlash.durationSec else FLASH_DURATION_SEC)
+                .coerceIn(FLASH_MIN_DURATION_SEC, FLASH_MAX_DURATION_SEC)
+            DesignSystemSlider(
+                label = "Duration",
+                value = currentDurSec,
+                onValueChange = { raw ->
+                    val stepped = ((raw * 10f).roundToInt() / 10f).coerceIn(FLASH_MIN_DURATION_SEC, FLASH_MAX_DURATION_SEC)
+                    onUpdateFlashDuration(selectedFlash.id, stepped, true)
+                },
+                onValueChangeFinished = {
+                    val stepped = ((currentDurSec * 10f).roundToInt() / 10f).coerceIn(FLASH_MIN_DURATION_SEC, FLASH_MAX_DURATION_SEC)
+                    onUpdateFlashDuration(selectedFlash.id, stepped, false)
+                },
+                valueRange = FLASH_MIN_DURATION_SEC..FLASH_MAX_DURATION_SEC,
+                valueText = String.format(Locale.US, "%.1fs", currentDurSec),
+                modifier = Modifier.testTag("hook_flash_duration_slider")
+            )
+
+            // 4. Delete button
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End
+            ) {
                 OutlinedButton(
                     onClick = { onDeleteFlash(selectedFlash.id) },
                     shape = RoundedCornerShape(10.dp),
@@ -2129,33 +2407,7 @@ private fun HookTimingCard(
                         maxLines = 1
                     )
                 }
-            } else if (flashes.isNotEmpty()) {
-                Text(
-                    text = "Tap a flash block on the track to edit intensity or delete.",
-                    fontSize = 11.sp,
-                    color = TextSecondary,
-                    maxLines = 2,
-                    modifier = Modifier.weight(1f)
-                )
             }
-        }
-
-        if (selectedFlash != null) {
-            val intensityPct = (selectedFlash.intensity.coerceIn(FLASH_MIN_INTENSITY, FLASH_MAX_INTENSITY) * 100f).roundToInt()
-            DesignSystemSlider(
-                label = "Intensity",
-                value = selectedFlash.intensity.coerceIn(FLASH_MIN_INTENSITY, FLASH_MAX_INTENSITY),
-                onValueChange = { raw ->
-                    val stepped = ((raw * 100f).roundToInt() / 100f).coerceIn(FLASH_MIN_INTENSITY, FLASH_MAX_INTENSITY)
-                    onUpdateFlashIntensity(selectedFlash.id, stepped, true)
-                },
-                onValueChangeFinished = {
-                    onUpdateFlashIntensity(selectedFlash.id, selectedFlash.intensity, false)
-                },
-                valueRange = FLASH_MIN_INTENSITY..FLASH_MAX_INTENSITY,
-                valueText = "$intensityPct%",
-                modifier = Modifier.testTag("hook_flash_intensity_slider")
-            )
         }
 
         Text(

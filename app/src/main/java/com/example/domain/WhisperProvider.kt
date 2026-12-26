@@ -170,7 +170,8 @@ class WhisperProvider(
         clipAudioRange: ClipAudioRange,
         languageCode: String = TranscriptionLanguages.AUTO_DETECT_CODE,
         customWords: String = "",
-        onProgressUpdate: (TranscriptionProgressUpdate) -> Unit = {}
+        onProgressUpdate: (TranscriptionProgressUpdate) -> Unit = {},
+        overrideModelId: String? = null
     ): TranscriptionResult = withContext(Dispatchers.IO) {
         val clipDurationMs = (clipAudioRange.endMs - clipAudioRange.startMs).coerceAtLeast(100L)
         val totalAudioSec = (clipDurationMs / 1000f).coerceAtLeast(0.1f)
@@ -181,7 +182,9 @@ class WhisperProvider(
                 "On-device transcription engine not loaded: ${WhisperNative.loadError ?: "library clipfarm_whisper not found"}. Try Online transcription or retry."
             )
         }
-        val selectedModelId = modelManager?.selectedModelId?.value ?: "fast"
+        val selectedModelId = overrideModelId?.takeIf { it.isNotBlank() }
+            ?: modelManager?.selectedModelId?.value
+            ?: "fast"
         val modelFile: File? = modelManager?.getModelFile(selectedModelId)
         val isModelReady = modelManager != null && modelFile != null && modelManager.isModelFileValid(selectedModelId, modelFile)
         if (!isModelReady) {
@@ -260,76 +263,7 @@ class WhisperProvider(
             )
         )
         val validModelFile = requireNotNull(modelFile)
-        if (activeContextPtr == 0L || loadedModelPath != validModelFile.absolutePath) {
-            releaseModelContext()
-            var loadOom: OutOfMemoryError? = null
-            var loadThrowable: Throwable? = null
-            activeContextPtr = try {
-                initContextFn(validModelFile.absolutePath)
-            } catch (oom: OutOfMemoryError) {
-                loadOom = oom
-                0L
-            } catch (t: Throwable) {
-                loadThrowable = t
-                0L
-            }
-            if (activeContextPtr == 0L) {
-                val isMedium = selectedModelId == WhisperModelManager.MODEL_ID_MEDIUM
-                val availRamBytes = modelManager?.getAvailableRamBytes() ?: Long.MAX_VALUE
-                val isMemoryError = loadOom != null || (
-                    isMedium && (
-                        modelManager?.isLowMemoryDevice() == true ||
-                            availRamBytes in 1L until MEDIUM_MIN_AVAILABLE_RAM_BYTES ||
-                            hasValidGgmlHeader(validModelFile)
-                        )
-                    )
-                if (isMemoryError) {
-                    val causeDetail = loadOom?.localizedMessage?.takeIf { it.isNotBlank() }
-                        ?: "insufficient free memory"
-                    val fallbackId = WhisperModelManager.MODEL_ID_SMALL
-                    val targetModelName = modelManager?.findModel(selectedModelId)?.displayName ?: selectedModelId
-                    val errorMsg = if (isMedium) {
-                        "Not enough memory to load Medium model ($causeDetail). Switched back to Small."
-                    } else {
-                        "Not enough memory to load $targetModelName model ($causeDetail)."
-                    }
-                    modelManager?.recordModelError(selectedModelId, errorMsg, canRetry = true)
-                    if (isMedium) {
-                        modelManager?.selectModel(fallbackId, persist = true)
-                        throw WhisperModelMemoryException(
-                            modelId = selectedModelId,
-                            fallbackModelId = fallbackId,
-                            message = errorMsg,
-                            cause = loadOom
-                        )
-                    }
-                    val prevId = modelManager?.revertToPreviousModel(selectedModelId)
-                    if (prevId != null) {
-                        throw WhisperModelLoadException(selectedModelId, prevId, errorMsg, loadOom)
-                    }
-                    throw IllegalStateException(errorMsg, loadOom)
-                }
-                if (loadThrowable != null) {
-                    val realMsg = loadThrowable.localizedMessage?.takeIf { it.isNotBlank() }
-                        ?: loadThrowable.javaClass.simpleName
-                    modelManager?.recordModelError(selectedModelId, realMsg, canRetry = true)
-                    val prevId = modelManager?.revertToPreviousModel(selectedModelId)
-                    if (prevId != null) {
-                        throw WhisperModelLoadException(selectedModelId, prevId, realMsg, loadThrowable)
-                    }
-                    throw IllegalStateException(realMsg, loadThrowable)
-                }
-                validModelFile.delete()
-                modelManager?.markModelCorruptedAndRemoved(selectedModelId)
-                val corruptMsg = "Model file was corrupted and removed. Download it again."
-                val prevId = modelManager?.revertToPreviousModel(selectedModelId)
-                if (prevId != null) {
-                    throw WhisperModelLoadException(selectedModelId, prevId, corruptMsg)
-                }
-                throw IllegalStateException(corruptMsg)
-            }
-            loadedModelPath = validModelFile.absolutePath
-        }
+        loadModelContextOrThrow(selectedModelId, validModelFile)
         onProgressUpdate(
             TranscriptionProgressUpdate(
                 overallProgress = TranscriptionStage.LOAD_MODEL.stageToOverall(1.0f),
@@ -504,6 +438,267 @@ class WhisperProvider(
         )
     }
 
+    private fun loadModelContextOrThrow(selectedModelId: String, validModelFile: File) {
+        if (activeContextPtr != 0L && loadedModelPath == validModelFile.absolutePath) return
+        releaseModelContext()
+        var loadOom: OutOfMemoryError? = null
+        var loadThrowable: Throwable? = null
+        activeContextPtr = try {
+            initContextFn(validModelFile.absolutePath)
+        } catch (oom: OutOfMemoryError) {
+            loadOom = oom
+            0L
+        } catch (t: Throwable) {
+            loadThrowable = t
+            0L
+        }
+        if (activeContextPtr == 0L) {
+            val isMedium = selectedModelId == WhisperModelManager.MODEL_ID_MEDIUM
+            val availRamBytes = modelManager?.getAvailableRamBytes() ?: Long.MAX_VALUE
+            val isMemoryError = loadOom != null || (
+                isMedium && (
+                    modelManager?.isLowMemoryDevice() == true ||
+                        availRamBytes in 1L until MEDIUM_MIN_AVAILABLE_RAM_BYTES ||
+                        hasValidGgmlHeader(validModelFile)
+                    )
+                )
+            if (isMemoryError) {
+                val causeDetail = loadOom?.localizedMessage?.takeIf { it.isNotBlank() }
+                    ?: "insufficient free memory"
+                val fallbackId = WhisperModelManager.MODEL_ID_SMALL
+                val targetModelName = modelManager?.findModel(selectedModelId)?.displayName ?: selectedModelId
+                val errorMsg = if (isMedium) {
+                    "Not enough memory to load Medium model ($causeDetail). Switched back to Small."
+                } else {
+                    "Not enough memory to load $targetModelName model ($causeDetail)."
+                }
+                modelManager?.recordModelError(selectedModelId, errorMsg, canRetry = true)
+                if (isMedium) {
+                    modelManager?.selectModel(fallbackId, persist = true)
+                    throw WhisperModelMemoryException(
+                        modelId = selectedModelId,
+                        fallbackModelId = fallbackId,
+                        message = errorMsg,
+                        cause = loadOom
+                    )
+                }
+                val prevId = modelManager?.revertToPreviousModel(selectedModelId)
+                if (prevId != null) {
+                    throw WhisperModelLoadException(selectedModelId, prevId, errorMsg, loadOom)
+                }
+                throw IllegalStateException(errorMsg, loadOom)
+            }
+            if (loadThrowable != null) {
+                val realMsg = loadThrowable.localizedMessage?.takeIf { it.isNotBlank() }
+                    ?: loadThrowable.javaClass.simpleName
+                modelManager?.recordModelError(selectedModelId, realMsg, canRetry = true)
+                val prevId = modelManager?.revertToPreviousModel(selectedModelId)
+                if (prevId != null) {
+                    throw WhisperModelLoadException(selectedModelId, prevId, realMsg, loadThrowable)
+                }
+                throw IllegalStateException(realMsg, loadThrowable)
+            }
+            validModelFile.delete()
+            modelManager?.markModelCorruptedAndRemoved(selectedModelId)
+            val corruptMsg = "Model file was corrupted and removed. Download it again."
+            val prevId = modelManager?.revertToPreviousModel(selectedModelId)
+            if (prevId != null) {
+                throw WhisperModelLoadException(selectedModelId, prevId, corruptMsg)
+            }
+            throw IllegalStateException(corruptMsg)
+        }
+        loadedModelPath = validModelFile.absolutePath
+    }
+
+    /**
+     * Memory-bounded streaming transcription for long videos (> 30 min).
+     * Extracts and transcribes one 30 s window at a time with 2 s overlap (step = 28 s),
+     * freeing each window's PCM immediately so RAM stays low (~2 MB) on 4-6 GB tablets
+     * and word timestamps remain anchored to the true media timeline without drift.
+     */
+    suspend fun transcribeStreamingLongVideo(
+        clipAudioRange: ClipAudioRange,
+        languageCode: String = TranscriptionLanguages.AUTO_DETECT_CODE,
+        customWords: String = "",
+        overrideModelId: String? = null,
+        onProgressUpdate: (TranscriptionProgressUpdate) -> Unit = {}
+    ): TranscriptionResult = withContext(Dispatchers.IO) {
+        val totalDurationMs = (clipAudioRange.endMs - clipAudioRange.startMs).coerceAtLeast(100L)
+        val totalAudioSec = (totalDurationMs / 1000f).coerceAtLeast(0.1f)
+        val startTimeNs = System.nanoTime()
+
+        if (!nativeLoadedCheck()) {
+            throw IllegalStateException(
+                "On-device transcription engine not loaded: ${WhisperNative.loadError ?: "library clipfarm_whisper not found"}."
+            )
+        }
+        val selectedModelId = overrideModelId?.takeIf { it.isNotBlank() }
+            ?: modelManager?.selectedModelId?.value
+            ?: "fast"
+        val modelFile: File? = modelManager?.getModelFile(selectedModelId)
+        val isModelReady = modelManager != null && modelFile != null && modelManager.isModelFileValid(selectedModelId, modelFile)
+        if (!isModelReady) {
+            modelManager?.refreshDownloadedModels()
+            throw IllegalStateException("On-device model ($selectedModelId) is not downloaded.")
+        }
+        val appContext = context
+            ?: throw IllegalStateException("Application context is required for on-device audio extraction.")
+
+        val windows = planTimeWindows(
+            startMs = clipAudioRange.startMs,
+            endMs = clipAudioRange.endMs,
+            chunkSeconds = CHUNK_SECONDS,
+            overlapSeconds = OVERLAP_SECONDS
+        )
+        if (windows.isEmpty()) {
+            throw IllegalStateException("Video duration is empty.")
+        }
+
+        // Load model once before iterating windows
+        onProgressUpdate(
+            TranscriptionProgressUpdate(
+                overallProgress = 0.02f,
+                stage = TranscriptionStage.LOAD_MODEL,
+                transcribedAudioSec = 0f,
+                totalAudioSec = totalAudioSec,
+                isGranular = false
+            )
+        )
+        val validModelFile = requireNotNull(modelFile)
+        loadModelContextOrThrow(selectedModelId, validModelFile)
+        coroutineContext.ensureActive()
+
+        val numThreads = minOf(4, Runtime.getRuntime().availableProcessors()).coerceAtLeast(1)
+        val initialPrompt = CustomWordCorrector.parseCustomWords(customWords).joinToString(", ")
+        val requestedLang = TranscriptionLanguages.normalizeCode(languageCode)
+        val nativeLangCode = if (languageCode == TranscriptionLanguages.AUTO_DETECT_CODE ||
+            requestedLang == TranscriptionLanguages.AUTO_DETECT_CODE
+        ) {
+            "en"
+        } else {
+            requestedLang
+        }
+
+        val accumulatedWords = mutableListOf<Word>()
+        val detectedLangCounts = mutableMapOf<String, Int>()
+        var confidenceSum = 0.0
+        var confidenceSamples = 0
+        var lastBoundaryMs = 0L
+        var extractedAnyAudio = false
+
+        for ((index, window) in windows.withIndex()) {
+            coroutineContext.ensureActive()
+            val windowPcm = audioExtractorFn(
+                appContext,
+                clipAudioRange.sourceUri,
+                window.startMs,
+                window.endMs
+            ) { /* per-window extraction is fast (<= 30s) */ }
+
+            if (windowPcm.isNotEmpty()) {
+                extractedAnyAudio = true
+                val windowOffsetMs = (window.startMs - clipAudioRange.startMs).coerceAtLeast(0L)
+                if (AudioTimingRefiner.hasSpeechEnergy(windowPcm, 0, windowPcm.size)) {
+                    val jniResult = transcribeWindowFn(
+                        activeContextPtr,
+                        windowPcm,
+                        numThreads,
+                        nativeLangCode,
+                        initialPrompt
+                    )
+                    val localRaw = jniResult.words.map { nw ->
+                        Word(text = nw.text, startMs = nw.startMs, endMs = nw.endMs)
+                    }
+                    if (localRaw.isNotEmpty()) {
+                        val localSpeech = AudioTimingRefiner.filterWordsInSilence(localRaw, windowPcm, SAMPLE_RATE)
+                        val localNoHall = AudioTimingRefiner.filterHallucinations(localSpeech)
+                        val localClean = WordCleaner.cleanWords(localNoHall)
+                        val localRefined = AudioTimingRefiner.refineWordTimings(localClean, windowPcm, SAMPLE_RATE)
+                        val globalWords = localRefined.map { w ->
+                            w.copy(startMs = windowOffsetMs + w.startMs, endMs = windowOffsetMs + w.endMs)
+                        }
+                        if (globalWords.isNotEmpty()) {
+                            mergeChunkWordsInto(
+                                accumulated = accumulatedWords,
+                                incoming = globalWords,
+                                overlapBoundaryMs = lastBoundaryMs
+                            )
+                            val normLang = TranscriptionLanguages.normalizeCode(jniResult.detectedLanguageCode)
+                            if (normLang != TranscriptionLanguages.AUTO_DETECT_CODE) {
+                                detectedLangCounts[normLang] = (detectedLangCounts[normLang] ?: 0) + globalWords.size
+                                confidenceSum += jniResult.languageConfidence.toDouble() * globalWords.size
+                                confidenceSamples += globalWords.size
+                            }
+                        }
+                    }
+                }
+            }
+
+            lastBoundaryMs = (window.endMs - clipAudioRange.startMs).coerceAtLeast(0L)
+            val completedSec = (lastBoundaryMs / 1000f).coerceIn(0f, totalAudioSec)
+            val overall = (0.04f + 0.94f * ((index + 1).toFloat() / windows.size.toFloat())).coerceIn(0.04f, 0.98f)
+            onProgressUpdate(
+                TranscriptionProgressUpdate(
+                    overallProgress = overall,
+                    stage = TranscriptionStage.TRANSCRIBE,
+                    transcribedAudioSec = completedSec,
+                    totalAudioSec = totalAudioSec,
+                    isGranular = true
+                )
+            )
+        }
+
+        if (!extractedAnyAudio) {
+            throw IllegalStateException("No audio samples could be decoded for this video.")
+        }
+
+        val finalWords = CustomWordCorrector.applyToWords(accumulatedWords, customWords)
+        val finalDetectedLang = if (requestedLang != TranscriptionLanguages.AUTO_DETECT_CODE) {
+            requestedLang
+        } else {
+            detectedLangCounts.maxByOrNull { it.value }?.key
+        }
+        val finalConfidence = if (requestedLang != TranscriptionLanguages.AUTO_DETECT_CODE) {
+            1.0f
+        } else if (confidenceSamples > 0) {
+            (confidenceSum / confidenceSamples).toFloat().coerceIn(0f, 1f)
+        } else {
+            null
+        }
+
+        onProgressUpdate(
+            TranscriptionProgressUpdate(
+                overallProgress = 1.0f,
+                stage = TranscriptionStage.BUILD_CAPTIONS,
+                transcribedAudioSec = totalAudioSec,
+                totalAudioSec = totalAudioSec,
+                isGranular = true,
+                partialWords = finalWords
+            )
+        )
+
+        val elapsedSec = ((System.nanoTime() - startTimeNs) / 1_000_000_000.0).coerceAtLeast(0.05)
+        val peakMemMb = (Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) / (1024 * 1024)
+        lastDiagnostics = TranscriptionDiagnostics(
+            speedRatio = (totalAudioSec / elapsedSec).toFloat(),
+            modelUsed = validModelFile.nameWithoutExtension,
+            peakMemoryMb = peakMemMb,
+            wordCount = finalWords.size,
+            detectedLanguageCode = finalDetectedLang,
+            languageConfidence = finalConfidence
+        )
+
+        AppErrorReporter.resolve("WhisperProvider")
+        AppErrorReporter.resolve("WhisperModelManager")
+        AppErrorReporter.resolve("AudioExtractor")
+        AppErrorReporter.resolve("WhisperNative")
+        TranscriptionResult(
+            words = finalWords,
+            detectedLanguageCode = finalDetectedLang,
+            languageConfidence = finalConfidence
+        )
+    }
+
     fun releaseModelContext() {
         if (activeContextPtr != 0L) {
             freeContext(activeContextPtr)
@@ -519,6 +714,11 @@ class WhisperProvider(
     data class ChunkSampleWindow(
         val startSample: Int,
         val endSample: Int
+    )
+
+    data class TimeChunkWindow(
+        val startMs: Long,
+        val endMs: Long
     )
 
     companion object {
@@ -568,6 +768,31 @@ class WhisperProvider(
                 windows.add(ChunkSampleWindow(start, end))
                 if (end >= totalSamples) break
                 start += stepSamples
+            }
+            return windows
+        }
+
+        fun planTimeWindows(
+            startMs: Long,
+            endMs: Long,
+            chunkSeconds: Int = CHUNK_SECONDS,
+            overlapSeconds: Int = OVERLAP_SECONDS
+        ): List<TimeChunkWindow> {
+            val safeStart = startMs.coerceAtLeast(0L)
+            val safeEnd = endMs.coerceAtLeast(safeStart)
+            if (safeEnd <= safeStart) return emptyList()
+            val windowMs = chunkSeconds.coerceAtLeast(1) * 1000L
+            val stepMs = (chunkSeconds - overlapSeconds).coerceAtLeast(1) * 1000L
+            if (safeEnd - safeStart <= windowMs) {
+                return listOf(TimeChunkWindow(safeStart, safeEnd))
+            }
+            val windows = mutableListOf<TimeChunkWindow>()
+            var cursor = safeStart
+            while (cursor < safeEnd) {
+                val windowEnd = minOf(cursor + windowMs, safeEnd)
+                windows.add(TimeChunkWindow(cursor, windowEnd))
+                if (windowEnd >= safeEnd) break
+                cursor += stepMs
             }
             return windows
         }

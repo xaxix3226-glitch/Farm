@@ -425,8 +425,7 @@ data class Job(
     val recipes: List<Recipe> = emptyList(),
     val sourceFindClipsJobId: String? = null,
     val sourceFindClipsMomentId: String? = null,
-    val isBatch: Boolean = false,
-    val mode: String = ProjectMode.STREAM
+    val isBatch: Boolean = false
 )
 
 fun computeClipSettingsHash(clip: Clip, settings: JobSettings): String {
@@ -442,7 +441,7 @@ fun computeClipSettingsHash(clip: Clip, settings: JobSettings): String {
     val effectiveAudio = clip.audioOverride ?: settings.audioSettings
     val audioSummary = effectiveAudio.resolvedSummary()
     val hook = clip.hookTitle
-    val flashesSummary = clip.hookFlashes.joinToString(",") { "${it.id}:${it.startSec}:${it.colorArgb}:${it.intensity}" }
+    val flashesSummary = clip.hookFlashes.joinToString(",") { "${it.id}:${it.startSec}:${it.colorArgb}:${it.intensity}:${it.durationSec}" }
     val hookSummary = "${hook.enabled}:${hook.text}:${hook.style}:${hook.durationMode}:${hook.durationSec}:${hook.startSec}:${hook.positionX}:${hook.positionY}:${hook.positionPreset}:${hook.fontId}:${hook.textColor}:${hook.textGradientEndColor}:${hook.highlightColor}:${hook.sizeScale}:${hook.opacity}:${hook.boxEnabled}:${hook.boxColor}:${hook.boxGradientEndColor}:${hook.boxCornerRadiusDp}:${hook.entranceAnimation}:${hook.useCustomStyling}:${hook.rotationDeg}:${effectiveAudio.effectiveVideoFadeInSec}:${effectiveAudio.effectiveVideoFadeOutSec}:$flashesSummary"
     val resolvedTemplateId = clip.captionStyleOverrides?.templateId ?: settings.captionSettings.templateId
     val resolvedBehavior = settings.captionSettings.resolveBehavior(
@@ -1122,27 +1121,17 @@ data class JobSettings(
     val useHevc: Boolean = false,
     val performanceMode: PerformanceMode = PerformanceMode.AUTO,
     val basicFramingSafe: Boolean = false,
-    val preserveSourceAspect: Boolean = false
+    val preserveSourceAspect: Boolean = false,
+    val pauseSensitivity: String = "BALANCED"
 )
-
-object ProjectMode {
-    const val STREAM = "stream"
-    const val PODCAST = "podcast"
-}
 
 enum class WizardStep(val id: String, val title: String) {
     IMPORT("import", "Import"),
     CUT("cut", "Cut"),
-    PODCAST_AUTO_LOCK("podcast_auto_lock", "Auto Lock"),
     CAPTIONS("captions", "Captions"),
-    PODCAST_TEMPLATE("podcast_template", "Template"),
-    PODCAST_STILL_IMAGES("podcast_still_images", "Still Images"),
     LAYOUT("layout", "Layout"),
     HOOK("hook", "Hook"),
-    EXPORT("export", "Export");
-
-    fun titleForMode(mode: String?): String =
-        if (mode == ProjectMode.PODCAST && this == CAPTIONS) "Transcribe" else title
+    EXPORT("export", "Export")
 }
 
 val wizardSteps = listOf(
@@ -1153,16 +1142,3 @@ val wizardSteps = listOf(
     WizardStep.HOOK,
     WizardStep.EXPORT
 )
-
-val podcastSteps = listOf(
-    WizardStep.IMPORT,
-    WizardStep.CUT,
-    WizardStep.PODCAST_AUTO_LOCK,
-    WizardStep.CAPTIONS,
-    WizardStep.PODCAST_TEMPLATE,
-    WizardStep.PODCAST_STILL_IMAGES,
-    WizardStep.EXPORT
-)
-
-fun stepsForMode(mode: String?): List<WizardStep> =
-    if (mode == ProjectMode.PODCAST) podcastSteps else wizardSteps

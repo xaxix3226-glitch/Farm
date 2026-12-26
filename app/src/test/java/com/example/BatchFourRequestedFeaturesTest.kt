@@ -356,11 +356,11 @@ class BatchFourRequestedFeaturesTest {
         vm.updateActiveColorAdjustments { customColor }
         composeTestRule.waitForIdle()
 
-        // Preview effects applied on ClipPlayer using ONE Media3 RgbMatrix effect
-        val effects = vm.clipPlayer.activeVideoEffects.value
-        assertEquals(1, effects.size)
-        assertTrue(effects[0] is RgbMatrix)
-        assertEquals(effects.size, ColorEffectFactory.buildVideoEffects(customColor).size)
+        // Preview uses TextureView hardware layer ColorMatrix (no ExoPlayer color effect); export factory uses ONE RgbMatrix
+        assertTrue(vm.clipPlayer.activeVideoEffects.value.isEmpty())
+        val exportEffects = ColorEffectFactory.buildVideoEffects(customColor)
+        assertEquals(1, exportEffects.size)
+        assertTrue(exportEffects[0] is RgbMatrix)
         assertTrue(ColorEffectFactory.buildVideoEffects(ColorAdjustments()).isEmpty())
 
         // Check persistence in JobRepository

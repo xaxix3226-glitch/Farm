@@ -179,4 +179,61 @@ object OutputPictureVerifier {
         if (variances.isEmpty()) return false
         return variances.all { it < COLLAPSED_VARIANCE_THRESHOLD }
     }
+
+    /**
+     * Optional non-blocking post-export diagnostic check: samples one frame near the strongest
+     * flash's peak hold and reports its average RGB vs the target flash color.
+     */
+    fun verifyFlashPeakColor(
+        outputFile: File,
+        flashes: List<com.example.domain.model.HookFlash>,
+        expectedDurationMs: Long
+    ): String? {
+        val strongest = flashes.filter { it.intensity > 0.05f }.maxByOrNull { it.intensity } ?: return null
+        if (!outputFile.exists() || outputFile.length() == 0L) return null
+        var retriever: MediaMetadataRetriever? = null
+        return try {
+            val durMs = expectedDurationMs.coerceAtLeast(100L)
+            val flashDurMs = (strongest.durationSec.coerceIn(0.2f, 2.0f) * 1000f).toLong()
+            val peakMs = ((strongest.startSec.coerceAtLeast(0f) * 1000f).toLong() + (flashDurMs * 0.22f).toLong())
+                .coerceIn(0L, (durMs - 16L).coerceAtLeast(0L))
+            retriever = MediaMetadataRetriever()
+            retriever.setDataSource(outputFile.absolutePath)
+            val raw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                retriever.getScaledFrameAtTime(peakMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST, 24, 24)
+            } else {
+                retriever.getFrameAtTime(peakMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST)
+            } ?: return "flash_check=no_frame_at_${peakMs}ms"
+            val scaled = if (raw.width == 24 && raw.height == 24) raw else Bitmap.createScaledBitmap(raw, 24, 24, false)
+            val pixels = IntArray(24 * 24)
+            scaled.getPixels(pixels, 0, 24, 0, 0, 24, 24)
+            var sumR = 0L; var sumG = 0L; var sumB = 0L
+            for (px in pixels) {
+                sumR += (px shr 16) and 0xFF
+                sumG += (px shr 8) and 0xFF
+                sumB += px and 0xFF
+            }
+            val n = pixels.size.toDouble().coerceAtLeast(1.0)
+            val avgR = (sumR / n).toInt()
+            val avgG = (sumG / n).toInt()
+            val avgB = (sumB / n).toInt()
+            val tgtR = ((strongest.colorArgb shr 16) and 0xFFL).toInt()
+            val tgtG = ((strongest.colorArgb shr 8) and 0xFFL).toInt()
+            val tgtB = (strongest.colorArgb and 0xFFL).toInt()
+            val dist = kotlin.math.sqrt(
+                ((avgR - tgtR) * (avgR - tgtR) + (avgG - tgtG) * (avgG - tgtG) + (avgB - tgtB) * (avgB - tgtB)).toDouble()
+            )
+            if (scaled !== raw) scaled.recycle()
+            raw.recycle()
+            "flash_check peakMs=${peakMs}ms opacity=${(strongest.intensity * 100).toInt()}% avgRgb=($avgR,$avgG,$avgB) targetRgb=($tgtR,$tgtG,$tgtB) dist=${"%.1f".format(java.util.Locale.US, dist)}"
+        } catch (t: Throwable) {
+            Log.w(TAG, "Optional flash verification skipped: ${t.message}")
+            null
+        } finally {
+            try {
+                retriever?.release()
+            } catch (_: Throwable) {
+            }
+        }
+    }
 }

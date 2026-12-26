@@ -140,14 +140,28 @@ data class FlashColorOption(
 
 val FLASH_COLOR_OPTIONS: List<FlashColorOption> = listOf(
     FlashColorOption(id = "red", label = "Red", argb = 0xFFFF2020L),
-    FlashColorOption(id = "green", label = "Green", argb = 0xFF20FF50L)
+    FlashColorOption(id = "green", label = "Green", argb = 0xFF20FF50L),
+    FlashColorOption(id = "white", label = "White", argb = 0xFFFFFFFFL),
+    FlashColorOption(id = "black", label = "Black", argb = 0xFF000000L),
+    FlashColorOption(id = "gray", label = "Gray", argb = 0xFF808080L),
+    FlashColorOption(id = "pink", label = "Pink", argb = 0xFFFF4DA6L),
+    FlashColorOption(id = "yellow", label = "Yellow", argb = 0xFFFFE600L),
+    FlashColorOption(id = "blue", label = "Blue", argb = 0xFF2070FFL),
+    FlashColorOption(id = "cyan", label = "Cyan", argb = 0xFF00E5FFL),
+    FlashColorOption(id = "orange", label = "Orange", argb = 0xFFFF7A00L)
 )
 
 const val FLASH_DURATION_SEC: Float = 0.6f
-const val FLASH_RISE_SEC: Float = 0.13f
-const val FLASH_FALL_SEC: Float = 0.45f
-const val FLASH_DEFAULT_INTENSITY: Float = 0.45f
-const val FLASH_MIN_INTENSITY: Float = 0.10f
+const val FLASH_MIN_DURATION_SEC: Float = 0.2f
+const val FLASH_MAX_DURATION_SEC: Float = 2.0f
+const val FLASH_RISE_RATIO: Float = 0.133f
+const val FLASH_HOLD_RATIO: Float = 0.200f
+const val FLASH_FALL_RATIO: Float = 0.667f
+const val FLASH_RISE_SEC: Float = 0.08f
+const val FLASH_HOLD_SEC: Float = 0.12f
+const val FLASH_FALL_SEC: Float = 0.40f
+const val FLASH_DEFAULT_INTENSITY: Float = 0.80f
+const val FLASH_MIN_INTENSITY: Float = 0.00f
 const val FLASH_MAX_INTENSITY: Float = 1.00f
 
 @Serializable
@@ -155,6 +169,7 @@ data class HookFlash(
     val id: String = java.util.UUID.randomUUID().toString(),
     val startSec: Float = 0f,
     val colorArgb: Long = 0xFFFF2020L,
-    val intensity: Float = FLASH_DEFAULT_INTENSITY
+    val intensity: Float = FLASH_DEFAULT_INTENSITY,
+    val durationSec: Float = FLASH_DURATION_SEC
 )
 

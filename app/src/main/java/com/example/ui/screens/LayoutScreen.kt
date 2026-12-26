@@ -82,6 +82,7 @@ import com.example.domain.model.Background
 import com.example.domain.model.ColorPreset
 import com.example.domain.model.VideoWindow
 import com.example.domain.model.toCanvasLayout
+import com.example.domain.transcription.PauseDetector
 import com.example.ui.MainViewModel
 import com.example.ui.components.AspectRatioPreviewContainer
 import com.example.ui.components.AspectRatioSelector
@@ -480,6 +481,15 @@ fun LayoutScreen(
                     captionPosX = resolvedPosX,
                     captionPosY = resolvedPosY,
                     onSampledLuminance = { sampledLuminance = it },
+                    colorAdjustments = activeColor,
+                    colorCompareOff = isHoldToCompare,
+                    flashes = activeClip?.hookFlashes.orEmpty(),
+                    previewEditedTimeMs = if (activeClip != null) {
+                        PauseDetector.sourceRelToEditedMs(
+                            sourceRelMs = (currentPositionMs - activeClip.startMs).coerceAtLeast(0L),
+                            cuts = activeClip.pauseCuts
+                        )
+                    } else 0L,
                     modifier = Modifier.fillMaxSize()
                 ) {
                     // Captions & Hook overlay

@@ -439,6 +439,24 @@ object PauseDetector {
         return (sourceRelMs - removedBefore).coerceAtLeast(0L)
     }
 
+    /**
+     * Inverse of [sourceRelToEditedMs]: maps an edited clip-relative timestamp back
+     * into clip-relative source time accounting for [cuts].
+     */
+    fun editedRelToSourceMs(editedRelMs: Long, cuts: List<PauseCutEdit>): Long {
+        if (cuts.isEmpty()) return editedRelMs.coerceAtLeast(0L)
+        val sorted = normalizeCuts(cuts)
+        var src = editedRelMs.coerceAtLeast(0L)
+        for (cut in sorted) {
+            if (src >= cut.startMs) {
+                src += cut.durationMs
+            } else {
+                break
+            }
+        }
+        return src
+    }
+
     fun normalizeCuts(cuts: List<PauseCutEdit>): List<PauseCutEdit> {
         if (cuts.isEmpty()) return emptyList()
         val sorted = cuts.filter { it.endMs > it.startMs }.sortedBy { it.startMs }

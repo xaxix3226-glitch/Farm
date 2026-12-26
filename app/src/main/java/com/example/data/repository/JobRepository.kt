@@ -8,7 +8,6 @@ import com.example.domain.model.ClipStatus
 import com.example.domain.model.Job
 import com.example.domain.model.JobSettings
 import com.example.domain.model.Layout
-import com.example.domain.model.ProjectMode
 import com.example.domain.model.TranscriptionMode
 import com.example.domain.model.WizardStep
 import com.example.util.AppErrorReporter
@@ -530,8 +529,7 @@ class JobRepository(private val context: Context) {
         sourceBitrateBps: Long = 0L,
         sourceRotationDeg: Int = 0,
         defaultTranscriptionMode: TranscriptionMode = TranscriptionMode.ONLINE_CLOUD,
-        defaultWhisperModelId: String = "fast",
-        mode: String = ProjectMode.STREAM
+        defaultWhisperModelId: String = "fast"
     ): Job {
         val initialClip = Clip(
             id = "clip_1",
@@ -540,33 +538,12 @@ class JobRepository(private val context: Context) {
             endMs = durationMs.coerceAtLeast(1_000L)
         )
         val projectName = sourceName.substringBeforeLast(".").ifBlank { "Untitled Project" }
-        val isPodcast = mode == ProjectMode.PODCAST
-        val effWidth = if (sourceRotationDeg == 90 || sourceRotationDeg == 270) sourceHeight else sourceWidth
-        val effHeight = if (sourceRotationDeg == 90 || sourceRotationDeg == 270) sourceWidth else sourceHeight
-        val podcastAspect = if (effWidth > 0 && effHeight > 0) {
-            AspectRatio.fromDimensions(effWidth, effHeight)
-        } else {
-            AspectRatio.SIXTEEN_NINE
-        }
-        val settings = if (isPodcast) {
-            JobSettings(
-                aspect = podcastAspect,
-                aspectRatio = podcastAspect.shortLabel,
-                preserveSourceAspect = true,
-                layout = Layout.Canvas(),
-                captionSettings = CaptionSettings(
-                    mode = defaultTranscriptionMode,
-                    quality = defaultWhisperModelId
-                )
+        val settings = JobSettings(
+            captionSettings = CaptionSettings(
+                mode = defaultTranscriptionMode,
+                quality = defaultWhisperModelId
             )
-        } else {
-            JobSettings(
-                captionSettings = CaptionSettings(
-                    mode = defaultTranscriptionMode,
-                    quality = defaultWhisperModelId
-                )
-            )
-        }
+        )
         val newJob = Job(
             name = projectName,
             lastEditedAt = System.currentTimeMillis(),
@@ -581,8 +558,7 @@ class JobRepository(private val context: Context) {
             clips = listOf(initialClip),
             settings = settings,
             currentStepId = WizardStep.CUT.id,
-            activeClipId = initialClip.id,
-            mode = mode
+            activeClipId = initialClip.id
         )
         updateJob(newJob)
         return newJob

@@ -9,8 +9,13 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.GlEffect
 import androidx.media3.effect.GlShaderProgram
 import androidx.media3.effect.SingleFrameGlShaderProgram
+import com.example.domain.model.FLASH_DURATION_SEC
+import com.example.domain.model.FLASH_HOLD_RATIO
+import com.example.domain.model.FLASH_MAX_DURATION_SEC
 import com.example.domain.model.FLASH_MAX_INTENSITY
+import com.example.domain.model.FLASH_MIN_DURATION_SEC
 import com.example.domain.model.FLASH_MIN_INTENSITY
+import com.example.domain.model.FLASH_RISE_RATIO
 import com.example.domain.model.HookFlash
 import com.example.util.AppErrorReporter
 import com.example.util.AppErrorSeverity
@@ -46,12 +51,14 @@ class FlashVideoEffect(
 
     companion object {
         const val TOTAL_DURATION_MS: Long = 600L
-        const val RISE_DURATION_MS: Long = 130L
-        const val FALL_DURATION_MS: Long = 450L
-        const val END_ACTIVE_MS: Long = RISE_DURATION_MS + FALL_DURATION_MS
+        const val RISE_DURATION_MS: Long = 80L
+        const val HOLD_DURATION_MS: Long = 120L
+        const val FALL_DURATION_MS: Long = 400L
+        const val HOLD_END_MS: Long = RISE_DURATION_MS + HOLD_DURATION_MS
+        const val END_ACTIVE_MS: Long = HOLD_END_MS + FALL_DURATION_MS
 
         /**
-         * Pure shared envelope & overlap math used by both GPU preview and GPU export.
+         * Pure shared envelope & overlap math used by both Compose preview and GPU export.
          * Returns Pair(colorArgb, alpha) for the strongest active flash at [timeMs],
          * or (0L, 0f) when no flash is active.
          */
@@ -70,17 +77,41 @@ class FlashVideoEffect(
             return if (bestAlpha > 0f) bestColor to bestAlpha else 0L to 0f
         }
 
+        fun resolvedDurationSec(flash: HookFlash): Float {
+            return if (flash.durationSec.isFinite()) {
+                flash.durationSec.coerceIn(FLASH_MIN_DURATION_SEC, FLASH_MAX_DURATION_SEC)
+            } else {
+                FLASH_DURATION_SEC
+            }
+        }
+
+        fun resolvedDurationMs(flash: HookFlash): Long {
+            return (resolvedDurationSec(flash) * 1000f).roundToLong().coerceAtLeast(1L)
+        }
+
         fun singleFlashAlphaAt(timeMs: Long, flash: HookFlash): Float {
             if (!flash.startSec.isFinite() || !flash.intensity.isFinite()) return 0f
+            val totalMs = resolvedDurationMs(flash)
+            val riseMs = (totalMs * FLASH_RISE_RATIO).roundToLong().coerceAtLeast(1L)
+            val holdMs = (totalMs * FLASH_HOLD_RATIO).roundToLong().coerceAtLeast(0L)
+            val holdEndMs = (riseMs + holdMs).coerceAtMost(totalMs)
+            val fallMs = (totalMs - holdEndMs).coerceAtLeast(1L)
+
             val startMs = (flash.startSec.coerceAtLeast(0f) * 1000f).roundToLong()
             val dtMs = timeMs - startMs
-            if (dtMs < 0L || dtMs >= TOTAL_DURATION_MS) return 0f
+            if (dtMs < 0L || dtMs >= totalMs) return 0f
             val peak = flash.intensity.coerceIn(FLASH_MIN_INTENSITY, FLASH_MAX_INTENSITY)
+            if (peak <= 0f) return 0f
             return when {
-                dtMs < RISE_DURATION_MS -> (dtMs.toFloat() / RISE_DURATION_MS.toFloat()) * peak
-                dtMs < END_ACTIVE_MS -> (1f - (dtMs - RISE_DURATION_MS).toFloat() / FALL_DURATION_MS.toFloat()) * peak
+                dtMs < riseMs -> (dtMs.toFloat() / riseMs.toFloat()) * peak
+                dtMs < holdEndMs -> peak
+                dtMs < totalMs -> {
+                    val t = ((dtMs - holdEndMs).toFloat() / fallMs.toFloat()).coerceIn(0f, 1f)
+                    val inv = 1f - t
+                    peak * inv * inv
+                }
                 else -> 0f
-            }.coerceIn(0f, 1f)
+            }.coerceIn(0f, peak)
         }
     }
 }

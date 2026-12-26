@@ -14,10 +14,18 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -43,14 +51,14 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
-import com.example.domain.model.ProjectMode
 import com.example.domain.model.WizardStep
-import com.example.domain.model.stepsForMode
 import com.example.domain.model.wizardSteps
 import com.example.export.ExportState
 import com.example.ui.components.ErrorBannerHost
+import com.example.ui.components.SaveVideoTemplateDialog
 import com.example.ui.components.WizardNavBottomBar
 import com.example.ui.components.WizardStepBar
+import com.example.ui.theme.Raised
 import com.example.ui.screens.BatchScreen
 import com.example.ui.screens.CaptionsScreen
 import com.example.ui.screens.ClipScreen
@@ -64,14 +72,12 @@ import com.example.ui.screens.ImportScreen
 import com.example.ui.screens.LayoutScreen
 import com.example.ui.screens.MyExportsScreen
 import com.example.ui.screens.OutputScreen
-import com.example.ui.screens.PodcastAutoLockScreen
-import com.example.ui.screens.PodcastStillImagesScreen
-import com.example.ui.screens.PodcastTemplateScreen
 import com.example.ui.screens.QueueScreen
 import com.example.ui.screens.SelfTestScreen
 import com.example.ui.screens.SettingsDiagnosticsScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.TightenPausesScreen
+import com.example.ui.screens.TranscriptPdfScreen
 import com.example.ui.theme.Accent
 import com.example.ui.theme.AppMotion
 import com.example.ui.theme.DividerColor
@@ -100,6 +106,7 @@ fun ClipFarmApp(
     val isMyExportsOpen by viewModel.isMyExportsOpen.collectAsState()
     val isSettingsDiagnosticsOpen by viewModel.isSettingsDiagnosticsOpen.collectAsState()
     val isSettingsOpen by viewModel.isSettingsOpen.collectAsState()
+    val isTranscriptPdfOpen by viewModel.isTranscriptPdfOpen.collectAsState()
     val isFindClipsStartOpen by viewModel.isFindClipsStartOpen.collectAsState()
     val isFindClipsWorkingOpen by viewModel.isFindClipsWorkingOpen.collectAsState()
     val isFindClipsResultsOpen by viewModel.isFindClipsResultsOpen.collectAsState()
@@ -113,7 +120,6 @@ fun ClipFarmApp(
     val tightenPausesState by viewModel.tightenPausesState.collectAsState()
     val isPlayerPlaying by viewModel.clipPlayer.isPlaying.collectAsState()
     val developerMode by viewModel.developerMode.collectAsState()
-    val activeProjectMode by viewModel.activeProjectMode.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
     val animationsEnabled = AppMotion.rememberAnimationsEnabled()
     var lastExportToastKey by remember { mutableStateOf("IDLE") }
@@ -213,6 +219,11 @@ fun ClipFarmApp(
                     SettingsScreen(viewModel = viewModel)
                 }
 
+                isTranscriptPdfOpen -> {
+                    BackHandler { viewModel.closeTranscriptPdf() }
+                    TranscriptPdfScreen(viewModel = viewModel)
+                }
+
                 isFindClipsMomentPreviewOpen -> {
                     BackHandler { viewModel.closeFindClipsMomentPreview() }
                     FindClipsMomentPreviewScreen(viewModel = viewModel)
@@ -244,10 +255,7 @@ fun ClipFarmApp(
 
                 else -> {
                     val isBatchClipEdit = job?.isBatch == true && isEditingBatchClip
-                    val currentMode = job?.mode ?: activeProjectMode
-                    val isPodcastMode = currentMode == ProjectMode.PODCAST && !isBatchClipEdit
-                    val activeSteps = stepsForMode(currentMode)
-                    val totalSteps = if (isBatchClipEdit) 3 else activeSteps.size.coerceAtLeast(1)
+                    val totalSteps = if (isBatchClipEdit) 3 else wizardSteps.size.coerceAtLeast(1)
                     val stepNumber = if (isBatchClipEdit) {
                         when (currentStep) {
                             WizardStep.CAPTIONS -> 1
@@ -256,7 +264,7 @@ fun ClipFarmApp(
                             else -> 1
                         }
                     } else {
-                        (activeSteps.indexOf(currentStep).takeIf { it >= 0 } ?: 0) + 1
+                        (wizardSteps.indexOf(currentStep).takeIf { it >= 0 } ?: 0) + 1
                     }
 
                     var lastStepNumber by remember { mutableIntStateOf(stepNumber) }
@@ -266,7 +274,7 @@ fun ClipFarmApp(
                         navController.enableOnBackPressed(false)
                     }
 
-                    LaunchedEffect(currentStep, currentMode) {
+                    LaunchedEffect(currentStep) {
                         lastStepNumber = stepNumber
                         val backStackEntry = navController.currentBackStackEntry ?: return@LaunchedEffect
                         val currentRoute = backStackEntry.destination.route
@@ -283,11 +291,16 @@ fun ClipFarmApp(
 
                     var showLeaveProjectDialog by remember { mutableStateOf(false) }
                     var showConfirmDiscardDialog by remember { mutableStateOf(false) }
+                    var showEditorOverflowMenu by remember { mutableStateOf(false) }
+                    var showSaveTemplateDialog by remember { mutableStateOf(false) }
+                    val videoTemplates by viewModel.videoTemplates.collectAsState()
 
                     LaunchedEffect(job?.id) {
                         if (job == null) {
                             showLeaveProjectDialog = false
                             showConfirmDiscardDialog = false
+                            showEditorOverflowMenu = false
+                            showSaveTemplateDialog = false
                         }
                     }
 
@@ -302,20 +315,13 @@ fun ClipFarmApp(
                     val isNextEnabled = when (currentStep) {
                         WizardStep.IMPORT -> selectedImportVideo != null || (job != null && job?.sourceUri?.isNotBlank() == true)
                         WizardStep.CUT -> job?.clips?.isNotEmpty() == true && canContinueFromClip
-                        WizardStep.PODCAST_AUTO_LOCK -> true
                         WizardStep.CAPTIONS -> true
-                        WizardStep.PODCAST_TEMPLATE -> true
-                        WizardStep.PODCAST_STILL_IMAGES -> true
                         WizardStep.LAYOUT -> true
                         WizardStep.HOOK -> true
                         WizardStep.EXPORT -> true
                     }
 
-                    val isPodcastPlaceholderStep = currentStep == WizardStep.PODCAST_AUTO_LOCK ||
-                        currentStep == WizardStep.PODCAST_TEMPLATE ||
-                        currentStep == WizardStep.PODCAST_STILL_IMAGES
                     val showWizardBottomBar = currentStep != WizardStep.EXPORT &&
-                        !isPodcastPlaceholderStep &&
                         !(currentStep == WizardStep.LAYOUT && layoutGestureHudActive)
 
                     Scaffold(
@@ -323,12 +329,9 @@ fun ClipFarmApp(
                         snackbarHost = { SnackbarHost(snackbarHostState) },
                         topBar = {
                             WizardStepBar(
-                                title = currentStep.titleForMode(currentMode),
+                                title = currentStep.title,
                                 stepIndex = stepNumber,
                                 totalSteps = totalSteps,
-                                stepLabels = if (isPodcastMode) {
-                                    activeSteps.mapIndexed { idx, step -> "${idx + 1} ${step.titleForMode(currentMode)}" }
-                                } else null,
                                 onBack = {
                                     if (currentStep == WizardStep.LAYOUT && layoutGestureHudActive) {
                                         viewModel.setLayoutGestureHudActive(false)
@@ -341,26 +344,74 @@ fun ClipFarmApp(
                                     }
                                 },
                                 onClose = if (isBatchClipEdit) null else requestLeaveWizard,
-                                rightContent = if (isBatchClipEdit) {
-                                    {
-                                        OutlinedButton(
-                                            onClick = { viewModel.returnToBatchScreen() },
-                                            shape = RoundedCornerShape(10.dp),
-                                            border = BorderStroke(1.dp, Accent.copy(alpha = 0.7f)),
-                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                            modifier = Modifier
-                                                .defaultMinSize(minHeight = 48.dp)
-                                                .testTag("wizard_back_to_batch_button")
-                                        ) {
+                                rightContent = {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        if (isBatchClipEdit) {
+                                            OutlinedButton(
+                                                onClick = { viewModel.returnToBatchScreen() },
+                                                shape = RoundedCornerShape(10.dp),
+                                                border = BorderStroke(1.dp, Accent.copy(alpha = 0.7f)),
+                                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                                modifier = Modifier
+                                                    .defaultMinSize(minHeight = 48.dp)
+                                                    .testTag("wizard_back_to_batch_button")
+                                            ) {
+                                                Text(
+                                                    text = "Back to batch",
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = Accent
+                                                )
+                                            }
+                                        } else {
                                             Text(
-                                                text = "Back to batch",
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = Accent
+                                                text = "$stepNumber / $totalSteps",
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = TextSecondary,
+                                                modifier = Modifier.testTag("wizard_step_counter")
                                             )
                                         }
+                                        if (currentStep != WizardStep.IMPORT && job != null) {
+                                            Box {
+                                                IconButton(
+                                                    onClick = { showEditorOverflowMenu = true },
+                                                    modifier = Modifier
+                                                        .size(48.dp)
+                                                        .testTag("editor_overflow_menu_button")
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.MoreVert,
+                                                        contentDescription = "Editor menu",
+                                                        tint = TextPrimary
+                                                    )
+                                                }
+                                                DropdownMenu(
+                                                    expanded = showEditorOverflowMenu,
+                                                    onDismissRequest = { showEditorOverflowMenu = false },
+                                                    containerColor = Raised
+                                                ) {
+                                                    DropdownMenuItem(
+                                                        text = {
+                                                            Text(
+                                                                text = "Save as template",
+                                                                color = TextPrimary
+                                                            )
+                                                        },
+                                                        onClick = {
+                                                            showEditorOverflowMenu = false
+                                                            showSaveTemplateDialog = true
+                                                        },
+                                                        modifier = Modifier.testTag("editor_save_as_template_item")
+                                                    )
+                                                }
+                                            }
+                                        }
                                     }
-                                } else null,
+                                },
                                 onTitleClick = if (developerMode) {
                                     { viewModel.openSelfTest() }
                                 } else null,
@@ -427,26 +478,8 @@ fun ClipFarmApp(
                                 composable(WizardStep.CUT.id) {
                                     ClipScreen(viewModel = viewModel)
                                 }
-                                composable(WizardStep.PODCAST_AUTO_LOCK.id) {
-                                    PodcastAutoLockScreen(
-                                        onBack = { viewModel.prevStep() },
-                                        onNext = { viewModel.nextStep() }
-                                    )
-                                }
                                 composable(WizardStep.CAPTIONS.id) {
                                     CaptionsScreen(viewModel = viewModel)
-                                }
-                                composable(WizardStep.PODCAST_TEMPLATE.id) {
-                                    PodcastTemplateScreen(
-                                        onBack = { viewModel.prevStep() },
-                                        onNext = { viewModel.nextStep() }
-                                    )
-                                }
-                                composable(WizardStep.PODCAST_STILL_IMAGES.id) {
-                                    PodcastStillImagesScreen(
-                                        onBack = { viewModel.prevStep() },
-                                        onNext = { viewModel.nextStep() }
-                                    )
                                 }
                                 composable(WizardStep.LAYOUT.id) {
                                     LayoutScreen(viewModel = viewModel)
@@ -587,6 +620,17 @@ fun ClipFarmApp(
                                 }
                             },
                             modifier = Modifier.testTag("confirm_discard_dialog")
+                        )
+                    }
+
+                    if (showSaveTemplateDialog && activeOpenJob != null) {
+                        SaveVideoTemplateDialog(
+                            defaultName = "Template ${videoTemplates.size + 1}",
+                            onDismiss = { showSaveTemplateDialog = false },
+                            onSave = { name ->
+                                showSaveTemplateDialog = false
+                                viewModel.saveCurrentClipAsVideoTemplate(name)
+                            }
                         )
                     }
                 }

@@ -95,7 +95,7 @@ import com.example.domain.caption.CaptionSafeZones
 import com.example.domain.caption.HookTitleRenderer
 import com.example.domain.model.AspectRatio
 import com.example.domain.model.GeminiAnalysisStatus
-import com.example.domain.model.ProjectMode
+import com.example.domain.model.Layout
 import com.example.domain.model.TranscriptionMode
 import com.example.domain.transcription.PauseDetector
 import com.example.ui.MainViewModel
@@ -158,6 +158,7 @@ fun CaptionsScreen(
     val pendingModeSwitchTarget by viewModel.pendingModeSwitchTarget.collectAsState()
     val canUndoPauseCuts by viewModel.canUndoPauseCuts.collectAsState()
     val lastAppliedPauseCutCount by viewModel.lastAppliedPauseCutCount.collectAsState()
+    val isColorHoldToCompare by viewModel.isColorHoldToCompare.collectAsState()
 
     val currentJob = job ?: return
     val activeClip = currentJob.clips.find { it.id == currentJob.activeClipId }
@@ -168,6 +169,11 @@ fun CaptionsScreen(
         ?: currentJob.captionStyleOverrides
         ?: currentJob.settings.captionStyleOverrides
     val activeLayout = activeClip.layoutOverride ?: currentJob.settings.layout
+    val activeColor = if (currentJob.layoutApplyToAllClips) {
+        currentJob.settings.colorAdjustments
+    } else {
+        activeClip.colorOverride ?: currentJob.settings.colorAdjustments
+    }
     val activeTemplateId = activeOverrides.templateId ?: settings.templateId
     val activeTemplate = remember(activeTemplateId) { BuiltInTemplates.getById(activeTemplateId) }
     val hasTranscriptionKey = remember(transcriptionKeyStatus, settings.mode) {
@@ -558,17 +564,8 @@ fun CaptionsScreen(
                             .weight(1f)
                             .fillMaxWidth()
                     ) {
-                        val previewAspect = if (currentJob.mode == ProjectMode.PODCAST) {
-                            if (currentJob.sourceWidth > 0 && currentJob.sourceHeight > 0) {
-                                AspectRatio.fromDimensions(currentJob.sourceWidth, currentJob.sourceHeight)
-                            } else {
-                                currentJob.settings.aspect
-                            }
-                        } else {
-                            AspectRatio.NINE_SIXTEEN
-                        }
                         AspectRatioPreviewContainer(
-                            aspect = previewAspect,
+                            aspect = AspectRatio.NINE_SIXTEEN,
                             modifier = Modifier
                                 .fillMaxSize()
                                 .padding(horizontal = 16.dp, vertical = 4.dp),
@@ -596,6 +593,10 @@ fun CaptionsScreen(
                                 captionPosX = resolvedPosX,
                                 captionPosY = resolvedPosY,
                                 onSampledLuminance = { sampledLuminance = it },
+                                colorAdjustments = activeColor,
+                                colorCompareOff = isColorHoldToCompare,
+                                flashes = activeClip.hookFlashes,
+                                previewEditedTimeMs = previewTimeMs,
                                 modifier = Modifier.fillMaxSize()
                             )
 

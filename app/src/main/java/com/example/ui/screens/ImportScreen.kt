@@ -41,6 +41,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -58,6 +59,8 @@ import com.example.data.model.DeviceVideo
 import com.example.player.ClipPlayer
 import com.example.ui.MainViewModel
 import com.example.ui.components.VideoPlayerView
+import com.example.ui.components.VideoTemplatePickerSheet
+import com.example.ui.components.VideoTemplateRow
 import com.example.ui.theme.Accent
 import com.example.ui.theme.Amber
 import com.example.ui.theme.DividerColor
@@ -86,8 +89,12 @@ fun ImportScreen(
     val isLoading by viewModel.isLoadingVideos.collectAsState()
     val selectedVideo by viewModel.selectedImportVideo.collectAsState()
     val loadedSourceUri by viewModel.clipPlayer.loadedSourceUri.collectAsState()
+    val videoTemplates by viewModel.videoTemplates.collectAsState()
+    val selectedTemplateId by viewModel.selectedVideoTemplateId.collectAsState()
+    val currentJob by viewModel.currentJob.collectAsState()
 
     var sourceTabIndex by remember { mutableIntStateOf(0) } // 0 = Gallery, 1 = Files
+    var showTemplateSheet by remember { mutableStateOf(false) }
 
     val longVideos = remember(videos) {
         val overOneMin = videos.filter { it.durationMs >= LONG_VIDEO_THRESHOLD_MS }
@@ -313,6 +320,17 @@ fun ImportScreen(
             }
         }
 
+        // 3b. SINGLE VIDEO TEMPLATE ROW
+        item {
+            val selectedName = remember(videoTemplates, selectedTemplateId) {
+                selectedTemplateId?.let { id -> videoTemplates.firstOrNull { it.id == id }?.name }
+            }
+            VideoTemplateRow(
+                selectedTemplateName = selectedName,
+                onClick = { showTemplateSheet = true }
+            )
+        }
+
         // 4. LONG VIDEOS (1 MIN+) LIST HEADER
         item {
             Row(
@@ -384,6 +402,20 @@ fun ImportScreen(
                 }
             }
         }
+    }
+
+    if (showTemplateSheet) {
+        VideoTemplatePickerSheet(
+            templates = videoTemplates,
+            selectedTemplateId = selectedTemplateId,
+            hasActiveClip = currentJob != null,
+            onSelectTemplate = { viewModel.selectAndApplyVideoTemplate(it, applyToAllClips = true) },
+            onRenameTemplate = { id, newName -> viewModel.renameVideoTemplate(id, newName) },
+            onDeleteTemplate = { id -> viewModel.deleteVideoTemplate(id) },
+            onUpdateTemplateFromClip = { id -> viewModel.updateVideoTemplateFromCurrentClip(id) },
+            onToggleGroup = { id, group, enabled -> viewModel.setVideoTemplateGroupEnabled(id, group, enabled) },
+            onDismiss = { showTemplateSheet = false }
+        )
     }
 }
 

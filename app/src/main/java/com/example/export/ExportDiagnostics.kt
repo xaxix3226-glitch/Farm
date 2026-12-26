@@ -10,7 +10,16 @@ import java.util.Locale
 class ExportDiagnostics {
 
     private val samples = mutableListOf<ExportDiagnosticSample>()
+    private val flashCheckNotes = mutableListOf<String>()
     private var frameCounter: Long = 0L
+
+    @Synchronized
+    fun recordFlashCheck(note: String) {
+        flashCheckNotes.add(note)
+    }
+
+    @Synchronized
+    fun flashChecks(): List<String> = flashCheckNotes.toList()
 
     @Synchronized
     fun nextFrameIndex(): Long {

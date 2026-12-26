@@ -454,11 +454,13 @@ class ClipRenderEngine(
         var configuredSrcH = 0
         var glFallbackUsed = false
 
+        val effectNames = mutableListOf<String>()
         val videoEffects = mutableListOf<Effect>()
         val activeColor = clip.colorOverride ?: settings.colorAdjustments
-        videoEffects.addAll(ColorEffectFactory.buildVideoEffects(activeColor))
-        if (clip.hookFlashes.isNotEmpty()) {
-            videoEffects.add(FlashVideoEffect(clip.hookFlashes))
+        val colorEffects = ColorEffectFactory.buildVideoEffects(activeColor)
+        if (colorEffects.isNotEmpty()) {
+            videoEffects.addAll(colorEffects)
+            effectNames.add("ColorRgbMatrix")
         }
         if (useBasicFraming) {
             Log.i(TAG, "Configuring render path '$renderPathLabel' using Media3 Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP (${outW}x${outH})")
@@ -469,6 +471,7 @@ class ClipRenderEngine(
                     Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP
                 )
             )
+            effectNames.add("Presentation")
         } else {
             Log.i(TAG, "Configuring render path '$renderPathLabel' using LayoutGlEffect (${outW}x${outH})")
             videoEffects.add(
@@ -496,6 +499,14 @@ class ClipRenderEngine(
                     }
                 )
             )
+            effectNames.add("LayoutGl")
+        }
+
+        // Flash sits AFTER layout so it fills the entire output frame (including Fit background bars),
+        // and BEFORE FadeVideoEffect and caption OverlayEffect so hook text & captions stay untinted.
+        if (clip.hookFlashes.isNotEmpty()) {
+            videoEffects.add(FlashVideoEffect(clip.hookFlashes))
+            effectNames.add("Flash(${clip.hookFlashes.size})")
         }
 
         val fadeInSec = audioSettings.effectiveVideoFadeInSec
@@ -508,6 +519,7 @@ class ClipRenderEngine(
                     fadeOutSec = fadeOutSec
                 )
             )
+            effectNames.add("Fade")
         }
 
         val hasOverlay = (settings.captionSettings.enabled && (clip.words.any { !it.outsideClip } || clip.textCards.any { it.enabled })) ||
@@ -539,7 +551,10 @@ class ClipRenderEngine(
 
         if (captionOverlay != null) {
             videoEffects.add(OverlayEffect(listOf(captionOverlay)))
+            effectNames.add("Overlay")
         }
+
+        Log.i(TAG, "Effect chain [$renderPathLabel]: ${effectNames.joinToString(", ")}")
 
         try {
             val sourceUri = Uri.parse(sourceUriString)
@@ -618,6 +633,20 @@ class ClipRenderEngine(
             if (!useBasicFraming && verification.isCollapsed) {
                 Log.w(TAG, "Collapsed picture detected after '$renderPathLabel'; switching to Media3 basic framing fallback")
                 throw CollapsedPictureException(diagnostics.lastSamples(5))
+            }
+
+            if (clip.hookFlashes.isNotEmpty()) {
+                withContext(Dispatchers.IO) {
+                    val flashNote = OutputPictureVerifier.verifyFlashPeakColor(
+                        outputFile = finalCacheFile,
+                        flashes = clip.hookFlashes,
+                        expectedDurationMs = durationMs
+                    )
+                    if (flashNote != null) {
+                        diagnostics.recordFlashCheck(flashNote)
+                        Log.i(TAG, "Post-export flash check [$renderPathLabel]: $flashNote")
+                    }
+                }
             }
 
             val actualSrcW = if (configuredSrcW > 0) configuredSrcW else sourceWidth.coerceAtLeast(1)

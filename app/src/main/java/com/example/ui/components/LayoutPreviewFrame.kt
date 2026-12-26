@@ -2,8 +2,13 @@ package com.example.ui.components
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Paint
 import android.net.Uri
 import android.view.TextureView
+import android.view.View
+import androidx.annotation.OptIn
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -57,6 +62,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.graphics.ColorUtils
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.defaultMinSize
@@ -64,10 +70,14 @@ import com.example.data.repository.ThumbnailRepository
 import com.example.domain.caption.CaptionSafeZones
 import com.example.domain.model.AspectRatio
 import com.example.domain.model.Background
+import com.example.domain.model.ColorAdjustments
+import com.example.domain.model.HookFlash
 import com.example.domain.model.Layout
 import com.example.domain.model.VideoWindow
 import com.example.domain.model.toCanvasLayout
 import com.example.export.CaptionBitmapOverlay
+import com.example.export.ColorEffectFactory
+import com.example.export.FlashVideoEffect
 import com.example.ui.theme.Accent
 import com.example.ui.theme.AccentYellow
 import com.example.ui.theme.DividerColor
@@ -119,6 +129,11 @@ fun LayoutPreviewFrame(
     captionPosX: Float = 0.5f,
     captionPosY: Float = CaptionSafeZones.DEFAULT_SAFE_CAPTION_Y,
     onSampledLuminance: ((Float) -> Unit)? = null,
+    colorAdjustments: ColorAdjustments = ColorAdjustments(),
+    colorCompareOff: Boolean = false,
+    flashes: List<HookFlash> = emptyList(),
+    previewEditedTimeMs: Long = 0L,
+    flashPreviewOverride: Pair<Long, Float>? = null,
     overlayContent: @Composable BoxScope.() -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -423,17 +438,36 @@ fun LayoutPreviewFrame(
                         rotationZ = placement.rotationDeg.toFloat()
                     }
             ) {
+                val colorLayerPaint = remember(colorAdjustments, colorCompareOff) {
+                    if (colorCompareOff || colorAdjustments.isDefault) {
+                        null
+                    } else {
+                        val m = ColorEffectFactory.buildRgbMatrix(colorAdjustments)
+                        val matrix = ColorMatrix(
+                            floatArrayOf(
+                                m[0], m[4], m[8],  0f, m[12] * 255f,
+                                m[1], m[5], m[9],  0f, m[13] * 255f,
+                                m[2], m[6], m[10], 0f, m[14] * 255f,
+                                0f,   0f,   0f,    1f, 0f
+                            )
+                        )
+                        Paint().apply { colorFilter = ColorMatrixColorFilter(matrix) }
+                    }
+                }
                 AndroidView(
                     factory = { ctx ->
                         TextureView(ctx).also { tv ->
                             textureViewRef = tv
+                            tv.setLayerType(View.LAYER_TYPE_HARDWARE, colorLayerPaint)
                             exoPlayer.setVideoTextureView(tv)
                         }
                     },
                     update = { tv ->
                         textureViewRef = tv
+                        tv.setLayerType(View.LAYER_TYPE_HARDWARE, colorLayerPaint)
                     },
                     onRelease = { tv ->
+                        tv.setLayerType(View.LAYER_TYPE_HARDWARE, null)
                         exoPlayer.clearVideoTextureView(tv)
                         if (textureViewRef === tv) {
                             textureViewRef = null
@@ -443,6 +477,13 @@ fun LayoutPreviewFrame(
                 )
             }
         }
+
+        // 2b. FULL-FRAME FLASH OVERLAY (covers entire output canvas including background bars, below hook text & captions)
+        PreviewFlashOverlay(
+            flashes = flashes,
+            previewEditedTimeMs = previewEditedTimeMs,
+            flashPreviewOverride = flashPreviewOverride
+        )
 
         // 3. SAFE ZONES OVERLAY
         if (showSafeZones) {
@@ -708,5 +749,30 @@ fun LayoutPreviewFrame(
 
         // 6. EXTRA OVERLAY CONTENT (Captions Canvas, Badges, etc.)
         overlayContent()
+    }
+}
+
+@OptIn(UnstableApi::class)
+@Composable
+private fun PreviewFlashOverlay(
+    flashes: List<HookFlash>,
+    previewEditedTimeMs: Long,
+    flashPreviewOverride: Pair<Long, Float>?
+) {
+    val (colorArgb, alpha) = if (flashPreviewOverride != null) {
+        flashPreviewOverride
+    } else if (flashes.isEmpty()) {
+        0L to 0f
+    } else {
+        FlashVideoEffect.flashOverlayAt(previewEditedTimeMs, flashes)
+    }
+    val safeAlpha = if (alpha.isFinite()) alpha.coerceIn(0f, 1f) else 0f
+    if (safeAlpha > 0f) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color(colorArgb).copy(alpha = safeAlpha))
+                .testTag("layout_preview_flash_overlay")
+        )
     }
 }

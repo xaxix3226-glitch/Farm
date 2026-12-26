@@ -15,6 +15,7 @@ import com.example.data.repository.JobRepository
 import com.example.data.repository.MediaDeleteOutcome
 import com.example.data.repository.ThumbnailRepository
 import com.example.data.repository.VideoRepository
+import com.example.data.repository.VideoTemplateRepository
 import com.example.data.repository.WaveformExtractor
 import com.example.util.AppErrorReporter
 import com.example.util.AppErrorSeverity
@@ -53,9 +54,13 @@ import com.example.domain.caption.HookTitleSuggester
 import com.example.domain.caption.PostTextOutcome
 import com.example.domain.caption.PostTextResult
 import com.example.domain.caption.TranscriptSuggestionRemapper
+import android.graphics.Bitmap
+import com.example.ui.transcriptpdf.TranscriptPdfController
 import com.example.domain.job.JobDependencyMap
 import com.example.domain.model.AspectRatio
 import com.example.domain.model.AudioSettings
+import com.example.domain.model.ScalerQuality
+import com.example.domain.model.SharpeningMode
 import com.example.domain.model.Background
 import com.example.domain.model.BackgroundMode
 import com.example.domain.model.BoxOverride
@@ -71,7 +76,9 @@ import com.example.domain.model.GeminiAnalysisStatus
 import com.example.domain.model.GeminiClipAnalysis
 import com.example.domain.model.FLASH_DEFAULT_INTENSITY
 import com.example.domain.model.FLASH_DURATION_SEC
+import com.example.domain.model.FLASH_MAX_DURATION_SEC
 import com.example.domain.model.FLASH_MAX_INTENSITY
+import com.example.domain.model.FLASH_MIN_DURATION_SEC
 import com.example.domain.model.FLASH_MIN_INTENSITY
 import com.example.domain.model.HookFlash
 import com.example.domain.model.HighlightTransitionMode
@@ -86,14 +93,14 @@ import com.example.domain.model.Recipe
 import com.example.domain.model.SuggestedEmoji
 import com.example.domain.model.TemplateVariantPair
 import com.example.domain.model.UserSavedTemplate
+import com.example.domain.model.VideoTemplate
+import com.example.domain.model.VideoTemplateGroup
+import com.example.domain.model.VideoTemplateMapper
 import com.example.domain.model.VideoWindow
-import com.example.domain.model.ProjectMode
 import com.example.domain.model.WizardStep
 import com.example.domain.model.Word
 import com.example.domain.model.WordStyle
 import com.example.domain.model.TranscriptionMode
-import com.example.domain.model.podcastSteps
-import com.example.domain.model.stepsForMode
 import com.example.domain.model.wizardSteps
 import com.example.domain.transcription.AudioRmsAnalysis
 import com.example.domain.transcription.ClipAudioRange
@@ -114,12 +121,10 @@ import com.example.domain.transcription.WhisperModelManager
 import com.example.domain.transcription.WhisperProvider
 import com.example.domain.layout.SharpnessMeter
 import com.example.export.BatteryOptimizationHelper
-import com.example.export.ColorEffectFactory
 import com.example.export.ExportManager
 import com.example.export.ExportQueueItem
 import com.example.export.ExportQueueRepository
 import com.example.export.ExportState
-import com.example.export.FlashVideoEffect
 import com.example.export.QueueItemStatus
 import com.example.player.ClipPlayer
 import com.example.ui.components.ClipTimelineMath
@@ -210,13 +215,16 @@ class MainViewModel internal constructor(
     private val _savedRecipes = MutableStateFlow<List<Recipe>>(loadRecipesFromDisk())
     val savedRecipes: StateFlow<List<Recipe>> = _savedRecipes.asStateFlow()
 
+    private val videoTemplateRepository = VideoTemplateRepository(File(application.filesDir, "video_templates.json"))
+    val videoTemplates: StateFlow<List<VideoTemplate>> = videoTemplateRepository.templates
+    private val _selectedVideoTemplateId = MutableStateFlow<String?>(null)
+    val selectedVideoTemplateId: StateFlow<String?> = _selectedVideoTemplateId.asStateFlow()
+    private var lastPauseSensitivity: PauseSensitivity = PauseSensitivity.BALANCED
+
     val currentJob: StateFlow<Job?> = jobRepository.currentJob
 
     private val _currentStep = MutableStateFlow(WizardStep.IMPORT)
     val currentStep: StateFlow<WizardStep> = _currentStep.asStateFlow()
-
-    private val _activeProjectMode = MutableStateFlow(ProjectMode.STREAM)
-    val activeProjectMode: StateFlow<String> = _activeProjectMode.asStateFlow()
 
     private val _deviceVideos = MutableStateFlow<List<DeviceVideo>>(emptyList())
     val deviceVideos: StateFlow<List<DeviceVideo>> = _deviceVideos.asStateFlow()
@@ -399,11 +407,6 @@ class MainViewModel internal constructor(
 
     private var lastColorPreviewUpdateMs: Long = 0L
     private var colorPreviewThrottleJob: CoroutineJob? = null
-    private val previewFlashesRef = java.util.concurrent.atomic.AtomicReference<List<HookFlash>>(emptyList())
-    @Volatile
-    private var previewHasFlashEffectAttached: Boolean = false
-    private var lastFlashPreviewSeekMs: Long = 0L
-    private var flashPreviewSeekThrottleJob: CoroutineJob? = null
 
     private val autoTranscriptionJob: CoroutineJob?
         get() = currentJob.value?.let { transcriptionJobsByProject[it.id] }
@@ -568,6 +571,18 @@ class MainViewModel internal constructor(
 
     private val _isSettingsOpen = MutableStateFlow(false)
     val isSettingsOpen: StateFlow<Boolean> = _isSettingsOpen.asStateFlow()
+
+    private val _isTranscriptPdfOpen = MutableStateFlow(false)
+    val isTranscriptPdfOpen: StateFlow<Boolean> = _isTranscriptPdfOpen.asStateFlow()
+
+    val transcriptPdfController by lazy {
+        TranscriptPdfController(
+            application = getApplication(),
+            scope = viewModelScope,
+            videoRepository = videoRepository,
+            modelManager = whisperModelManager
+        )
+    }
 
     enum class CutOnlyRatioOption(val label: String) {
         ORIGINAL("Original"),
@@ -794,8 +809,7 @@ class MainViewModel internal constructor(
         currentJob.value?.let { job ->
             if (job.sourceUri.isNotBlank()) {
                 clipPlayer.setSource(job.sourceUri)
-                _activeProjectMode.value = job.mode
-                val restoredStep = stepsForMode(job.mode).find { it.id == job.currentStepId } ?: WizardStep.CUT
+                val restoredStep = wizardSteps.find { it.id == job.currentStepId } ?: WizardStep.CUT
                 _currentStep.value = restoredStep
 
                 // Apply active clip bounds if available
@@ -906,27 +920,6 @@ class MainViewModel internal constructor(
     }
 
     fun startNewVideoFromHome() {
-        startNewFlowFromHome(ProjectMode.STREAM)
-    }
-
-    fun startNewPodcastFromHome() {
-        try {
-            startNewFlowFromHome(ProjectMode.PODCAST)
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            AppErrorReporter.report(
-                source = "MainViewModel.startNewPodcastFromHome",
-                throwable = t,
-                userMessage = "Could not open Podcast mode.",
-                severity = AppErrorSeverity.ERROR,
-                showBanner = false
-            )
-            _paritySavedMessage.value = "Could not open Podcast mode. Please try again."
-        }
-    }
-
-    private fun startNewFlowFromHome(mode: String) {
         detachForegroundTranscriptionForProjectSwitch()
         clearAllTranscriptUndoRedo()
         clearAllPauseState()
@@ -937,11 +930,12 @@ class MainViewModel internal constructor(
         _layoutGestureHudActive.value = false
         _homeConfirmationMessage.value = null
         _selectedImportVideo.value = null
+        _selectedVideoTemplateId.value = null
+        lastPauseSensitivity = PauseSensitivity.BALANCED
         releaseClipTimelineResources()
         clipPlayer.stopAndClear()
         jobRepository.clearJob()
         exportManager.resetExportState()
-        _activeProjectMode.value = mode
         _currentStep.value = WizardStep.IMPORT
         _isQueueOpen.value = false
         _isMyExportsOpen.value = false
@@ -983,8 +977,7 @@ class MainViewModel internal constructor(
         _isHomeOpen.value = false
         exportManager.resetExportState()
 
-        _activeProjectMode.value = resumed.mode
-        val step = stepsForMode(resumed.mode).find { it.id == resumed.currentStepId } ?: WizardStep.IMPORT
+        val step = wizardSteps.find { it.id == resumed.currentStepId } ?: WizardStep.IMPORT
         _currentStep.value = step
 
         if (resumed.sourceUri.isNotBlank()) {
@@ -1313,6 +1306,7 @@ class MainViewModel internal constructor(
         _isQueueOpen.value = false
         _isSettingsDiagnosticsOpen.value = false
         _isSettingsOpen.value = false
+        _isTranscriptPdfOpen.value = false
         _isFindClipsStartOpen.value = false
         _isFindClipsWorkingOpen.value = false
         _isFindClipsResultsOpen.value = false
@@ -1328,11 +1322,32 @@ class MainViewModel internal constructor(
         refreshMyExportsAndStorage()
     }
 
+    fun openTranscriptPdf() {
+        _isHomeOpen.value = false
+        _isQueueOpen.value = false
+        _isMyExportsOpen.value = false
+        _isSettingsDiagnosticsOpen.value = false
+        _isSettingsOpen.value = false
+        _isFindClipsStartOpen.value = false
+        _isFindClipsWorkingOpen.value = false
+        _isFindClipsResultsOpen.value = false
+        _isFindClipsMomentPreviewOpen.value = false
+        _isFontCheckOpen.value = false
+        _isTranscriptPdfOpen.value = true
+        transcriptPdfController.onScreenOpened()
+    }
+
+    fun closeTranscriptPdf() {
+        _isTranscriptPdfOpen.value = false
+        _isHomeOpen.value = true
+    }
+
     fun openSettingsDiagnostics() {
         _isHomeOpen.value = false
         _isQueueOpen.value = false
         _isMyExportsOpen.value = false
         _isSettingsOpen.value = false
+        _isTranscriptPdfOpen.value = false
         _isFindClipsStartOpen.value = false
         _isFindClipsWorkingOpen.value = false
         _isFindClipsResultsOpen.value = false
@@ -1356,6 +1371,7 @@ class MainViewModel internal constructor(
         _isQueueOpen.value = false
         _isMyExportsOpen.value = false
         _isSettingsDiagnosticsOpen.value = false
+        _isTranscriptPdfOpen.value = false
         _isFindClipsStartOpen.value = false
         _isFindClipsWorkingOpen.value = false
         _isFindClipsResultsOpen.value = false
@@ -1940,9 +1956,8 @@ class MainViewModel internal constructor(
     fun openSelectedVideoInEditor() {
         val video = _selectedImportVideo.value ?: return
         try {
-            val activeMode = _activeProjectMode.value
             val existingJob = currentJob.value
-            if (existingJob != null && existingJob.sourceUri == video.uri && existingJob.mode == activeMode) {
+            if (existingJob != null && existingJob.sourceUri == video.uri) {
                 _isHomeOpen.value = false
                 goToStep(WizardStep.CUT)
                 return
@@ -1959,7 +1974,7 @@ class MainViewModel internal constructor(
             colorPreviewThrottleJob?.cancel()
             _isHomeOpen.value = false
             exportManager.resetExportState()
-            val job = jobRepository.createNewJob(
+            val createdJob = jobRepository.createNewJob(
                 sourceUri = video.uri,
                 sourceName = video.title,
                 durationMs = video.durationMs,
@@ -1969,14 +1984,26 @@ class MainViewModel internal constructor(
                 sourceBitrateBps = video.bitrateBps,
                 sourceRotationDeg = video.rotationDeg,
                 defaultTranscriptionMode = _defaultTranscriptionMode.value,
-                defaultWhisperModelId = whisperModelManager.selectedModelId.value,
-                mode = activeMode
+                defaultWhisperModelId = whisperModelManager.selectedModelId.value
             )
+            val chosenTemplate = videoTemplateRepository.getById(_selectedVideoTemplateId.value)
+            val job = if (chosenTemplate != null) {
+                applyVideoTemplateToJob(
+                    job = createdJob,
+                    template = chosenTemplate,
+                    targetClipId = createdJob.activeClipId.ifBlank { createdJob.clips.firstOrNull()?.id },
+                    applyToAllClips = true,
+                    persistImmediately = true
+                )
+            } else {
+                createdJob
+            }
             clipPlayer.setSource(video.uri)
             initClipTimelineFromJob(job, resetHistory = true)
             job.clips.firstOrNull()?.let {
                 clipPlayer.setClipBounds(it.startMs, it.endMs)
             }
+            applyCurrentLayoutEffect()
             _currentStep.value = WizardStep.CUT
         } catch (ce: CancellationException) {
             throw ce
@@ -2013,9 +2040,7 @@ class MainViewModel internal constructor(
     fun goToStep(step: WizardStep) {
         try {
             val prevStep = _currentStep.value
-            val currentMode = currentJob.value?.mode ?: _activeProjectMode.value
-            val allowedSteps = stepsForMode(currentMode)
-            val resolvedStep = if (step in allowedSteps) step else allowedSteps.firstOrNull() ?: WizardStep.IMPORT
+            val resolvedStep = if (step in wizardSteps) step else WizardStep.IMPORT
             _currentStep.value = resolvedStep
             currentJob.value?.let { job ->
                 jobRepository.updateJob(job.copy(currentStepId = resolvedStep.id))
@@ -2062,10 +2087,7 @@ class MainViewModel internal constructor(
                         clipPlayer.seekTo(activeClip.startMs)
                     }
                 }
-                WizardStep.PODCAST_AUTO_LOCK,
                 WizardStep.CAPTIONS,
-                WizardStep.PODCAST_TEMPLATE,
-                WizardStep.PODCAST_STILL_IMAGES,
                 WizardStep.LAYOUT,
                 WizardStep.HOOK,
                 WizardStep.EXPORT -> {
@@ -2095,20 +2117,12 @@ class MainViewModel internal constructor(
                 }
             }
 
-            if (currentMode == ProjectMode.PODCAST) {
-                if (resolvedStep == WizardStep.CAPTIONS) {
-                    val boundsDirty = clipRangeDirtyInClipStep
-                    clipRangeDirtyInClipStep = false
-                    autoGenerateCaptionsIfNeeded(forceRestart = boundsDirty)
-                }
-            } else {
-                val leftClipAfterBoundsChange = prevStep == WizardStep.CUT && resolvedStep != WizardStep.CUT && clipRangeDirtyInClipStep
-                if (leftClipAfterBoundsChange) {
-                    clipRangeDirtyInClipStep = false
-                }
-                if (resolvedStep == WizardStep.CAPTIONS || leftClipAfterBoundsChange) {
-                    autoGenerateCaptionsIfNeeded(forceRestart = leftClipAfterBoundsChange)
-                }
+            val leftClipAfterBoundsChange = prevStep == WizardStep.CUT && resolvedStep != WizardStep.CUT && clipRangeDirtyInClipStep
+            if (leftClipAfterBoundsChange) {
+                clipRangeDirtyInClipStep = false
+            }
+            if (resolvedStep == WizardStep.CAPTIONS || leftClipAfterBoundsChange) {
+                autoGenerateCaptionsIfNeeded(forceRestart = leftClipAfterBoundsChange)
             }
         } catch (ce: CancellationException) {
             throw ce
@@ -2125,18 +2139,16 @@ class MainViewModel internal constructor(
     }
 
     fun nextStep() {
-        val activeSteps = stepsForMode(currentJob.value?.mode ?: _activeProjectMode.value)
-        val currentIndex = activeSteps.indexOf(_currentStep.value)
-        if (currentIndex in 0 until activeSteps.lastIndex) {
-            goToStep(activeSteps[currentIndex + 1])
+        val currentIndex = wizardSteps.indexOf(_currentStep.value)
+        if (currentIndex in 0 until wizardSteps.lastIndex) {
+            goToStep(wizardSteps[currentIndex + 1])
         }
     }
 
     fun prevStep() {
-        val activeSteps = stepsForMode(currentJob.value?.mode ?: _activeProjectMode.value)
-        val currentIndex = activeSteps.indexOf(_currentStep.value)
+        val currentIndex = wizardSteps.indexOf(_currentStep.value)
         if (currentIndex > 0) {
-            goToStep(activeSteps[currentIndex - 1])
+            goToStep(wizardSteps[currentIndex - 1])
         }
     }
 
@@ -6106,49 +6118,27 @@ class MainViewModel internal constructor(
             val updated = if (job.layoutApplyToAllClips || targetClipId.isBlank()) {
                 job.copy(
                     settings = job.settings.copy(colorAdjustments = nextColor),
-                    clips = job.clips.map { if (it.colorOverride != null) it.copy(colorOverride = null) else it }
+                    clips = job.clips.map {
+                        if (it.colorOverride != null) {
+                            it.copy(colorOverride = null, renderedSettingsHash = null)
+                        } else {
+                            it.copy(renderedSettingsHash = null)
+                        }
+                    }
                 )
             } else {
                 val updatedClips = job.clips.map { clip ->
-                    if (clip.id == targetClipId) clip.copy(colorOverride = nextColor) else clip
+                    if (clip.id == targetClipId) {
+                        clip.copy(colorOverride = nextColor, renderedSettingsHash = null)
+                    } else {
+                        clip
+                    }
                 }
                 job.copy(clips = updatedClips)
             }
             jobRepository.updateJob(updated)
-            if (_isColorHoldToCompare.value) return
-            if (!throttlePreview) {
-                colorPreviewThrottleJob?.cancel()
-                lastColorPreviewUpdateMs = SystemClock.elapsedRealtime()
-                applyActiveColorPreviewOnly(nextColor)
-                return
-            }
-            val nowMs = SystemClock.elapsedRealtime()
-            val elapsed = nowMs - lastColorPreviewUpdateMs
-            if (lastColorPreviewUpdateMs == 0L || elapsed >= COLOR_PREVIEW_THROTTLE_MS) {
-                colorPreviewThrottleJob?.cancel()
-                lastColorPreviewUpdateMs = nowMs
-                applyActiveColorPreviewOnly(nextColor)
-            } else {
-                colorPreviewThrottleJob?.cancel()
-                val remaining = COLOR_PREVIEW_THROTTLE_MS - elapsed
-                colorPreviewThrottleJob = viewModelScope.launch {
-                    delay(remaining)
-                    lastColorPreviewUpdateMs = SystemClock.elapsedRealtime()
-                    val latestJob = currentJob.value ?: return@launch
-                    val latestClipId = _selectedLayoutClipId.value
-                        ?.takeIf { id -> latestJob.clips.any { it.id == id } }
-                        ?: latestJob.activeClipId.ifBlank { latestJob.clips.firstOrNull()?.id.orEmpty() }
-                    val latestClip = latestJob.clips.find { it.id == latestClipId } ?: latestJob.clips.firstOrNull()
-                    val latestColor = if (latestJob.layoutApplyToAllClips) {
-                        latestJob.settings.colorAdjustments
-                    } else {
-                        latestClip?.colorOverride ?: latestJob.settings.colorAdjustments
-                    }
-                    if (!_isColorHoldToCompare.value) {
-                        applyActiveColorPreviewOnly(latestColor)
-                    }
-                }
-            }
+            colorPreviewThrottleJob?.cancel()
+            lastColorPreviewUpdateMs = SystemClock.elapsedRealtime()
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Throwable) {
@@ -6162,27 +6152,8 @@ class MainViewModel internal constructor(
         if (value.isFinite()) value.coerceIn(-1f, 1f) else 0f
 
     fun flushColorAdjustmentsPreview() {
-        try {
-            colorPreviewThrottleJob?.cancel()
-            lastColorPreviewUpdateMs = SystemClock.elapsedRealtime()
-            if (!_isColorHoldToCompare.value) {
-                val job = currentJob.value ?: return
-                val clipId = _selectedLayoutClipId.value ?: job.activeClipId
-                val clip = job.clips.find { it.id == clipId } ?: job.clips.firstOrNull()
-                val colorAdjustments = if (job.layoutApplyToAllClips) {
-                    job.settings.colorAdjustments
-                } else {
-                    clip?.colorOverride ?: job.settings.colorAdjustments
-                }
-                applyActiveColorPreviewOnly(colorAdjustments)
-            }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (e: Throwable) {
-            val msg = "Preview refresh failed: ${e.localizedMessage ?: e.javaClass.simpleName}"
-            AppErrorReporter.report("MainViewModel.flushColor", e, msg, AppErrorSeverity.WARNING, showBanner = true)
-            _layoutFallbackMessage.value = msg
-        }
+        colorPreviewThrottleJob?.cancel()
+        lastColorPreviewUpdateMs = SystemClock.elapsedRealtime()
     }
 
     fun applyColorPreset(preset: ColorPreset) {
@@ -6190,31 +6161,10 @@ class MainViewModel internal constructor(
     }
 
     fun setColorHoldToCompare(comparing: Boolean) {
-        try {
-            if (_isColorHoldToCompare.value == comparing) return
-            _isColorHoldToCompare.value = comparing
-            if (comparing) {
-                colorPreviewThrottleJob?.cancel()
-                previewHasFlashEffectAttached = false
-                clipPlayer.clearVideoEffects()
-                clipPlayer.videoEffectsError.value?.let { _layoutFallbackMessage.value = it }
-            } else {
-                val job = currentJob.value ?: return
-                val clipId = _selectedLayoutClipId.value ?: job.activeClipId
-                val clip = job.clips.find { it.id == clipId } ?: job.clips.firstOrNull()
-                val colorAdjustments = if (job.layoutApplyToAllClips) {
-                    job.settings.colorAdjustments
-                } else {
-                    clip?.colorOverride ?: job.settings.colorAdjustments
-                }
-                applyActiveColorPreviewOnly(colorAdjustments)
-            }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (e: Throwable) {
-            val msg = "Compare failed: ${e.localizedMessage ?: e.javaClass.simpleName}"
-            AppErrorReporter.report("MainViewModel.holdCompare", e, msg, AppErrorSeverity.WARNING, showBanner = true)
-            _layoutFallbackMessage.value = msg
+        if (_isColorHoldToCompare.value == comparing) return
+        _isColorHoldToCompare.value = comparing
+        if (comparing) {
+            colorPreviewThrottleJob?.cancel()
         }
     }
 
@@ -6341,6 +6291,187 @@ class MainViewModel internal constructor(
         saveRecipesToDisk(globalUpdated)
     }
 
+    private fun resolveActiveStyleClipId(job: Job): String? {
+        return _selectedLayoutClipId.value
+            ?.takeIf { id -> job.clips.any { it.id == id } }
+            ?: job.activeClipId.takeIf { id -> job.clips.any { it.id == id } }
+            ?: job.clips.firstOrNull()?.id
+    }
+
+    private fun applyVideoTemplateToJob(
+        job: Job,
+        template: VideoTemplate,
+        targetClipId: String?,
+        applyToAllClips: Boolean,
+        persistImmediately: Boolean
+    ): Job {
+        val applyBackground = template.isGroupEnabled(VideoTemplateGroup.BACKGROUND) &&
+            template.settings.background != null
+        val resolvedBg = if (applyBackground) {
+            val (bg, notice) = com.example.util.BackgroundStorageHelper.resolveBackground(
+                getApplication(),
+                template.settings.background!!
+            )
+            if (notice != null) {
+                _paritySavedMessage.value = notice
+            }
+            bg
+        } else {
+            null
+        }
+        val updatedJob = VideoTemplateMapper.applyVideoTemplate(
+            job = job,
+            template = template,
+            targetClipId = targetClipId,
+            applyToAllClips = applyToAllClips,
+            resolvedBackgroundOverride = resolvedBg
+        )
+        if (template.isGroupEnabled(VideoTemplateGroup.AUDIO) && template.settings.audio != null) {
+            lastPauseSensitivity = VideoTemplateMapper.parsePauseSensitivity(template.settings.audio.pauseSensitivity)
+        }
+        if (template.isGroupEnabled(VideoTemplateGroup.EXPORT) && template.settings.export != null) {
+            val modelId = template.settings.export.whisperModelQuality
+            if (whisperModelManager.isModelDownloaded(modelId)) {
+                whisperModelManager.selectModel(modelId, persist = false)
+            }
+        }
+        if (persistImmediately) {
+            jobRepository.updateJobAndPersistImmediately(updatedJob)
+        } else {
+            jobRepository.updateJob(updatedJob)
+        }
+        return updatedJob
+    }
+
+    fun saveCurrentClipAsVideoTemplate(name: String) {
+        val job = currentJob.value ?: return
+        try {
+            val targetClipId = resolveActiveStyleClipId(job)
+            val effectiveSensitivity = VideoTemplateMapper.parsePauseSensitivity(
+                job.settings.pauseSensitivity.ifBlank { lastPauseSensitivity.name }
+            )
+            val result = videoTemplateRepository.saveFromJob(
+                name = name,
+                job = job,
+                clipId = targetClipId,
+                pauseSensitivity = effectiveSensitivity
+            )
+            result.onSuccess { saved ->
+                _selectedVideoTemplateId.value = saved.id
+                _paritySavedMessage.value = "Saved template: ${saved.name}"
+            }.onFailure { err ->
+                AppErrorReporter.report(
+                    source = "MainViewModel.saveCurrentClipAsVideoTemplate",
+                    throwable = err,
+                    userMessage = "Could not save template.",
+                    severity = AppErrorSeverity.ERROR,
+                    showBanner = false
+                )
+                _paritySavedMessage.value = "Couldn't save template. Try again."
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            AppErrorReporter.report(
+                source = "MainViewModel.saveCurrentClipAsVideoTemplate",
+                throwable = t,
+                userMessage = "Could not save template.",
+                severity = AppErrorSeverity.ERROR,
+                showBanner = false
+            )
+            _paritySavedMessage.value = "Couldn't save template. Try again."
+        }
+    }
+
+    fun selectAndApplyVideoTemplate(
+        templateId: String?,
+        applyToAllClips: Boolean = true
+    ) {
+        try {
+            if (templateId.isNullOrBlank()) {
+                _selectedVideoTemplateId.value = null
+                return
+            }
+            val template = videoTemplateRepository.getById(templateId) ?: run {
+                _selectedVideoTemplateId.value = null
+                return
+            }
+            _selectedVideoTemplateId.value = template.id
+            val job = currentJob.value ?: return
+            val targetClipId = resolveActiveStyleClipId(job)
+            applyVideoTemplateToJob(
+                job = job,
+                template = template,
+                targetClipId = targetClipId,
+                applyToAllClips = applyToAllClips || job.isBatch || job.clips.size <= 1,
+                persistImmediately = true
+            )
+            applyCurrentLayoutEffect()
+            _paritySavedMessage.value = "Applied template: ${template.name}"
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            AppErrorReporter.report(
+                source = "MainViewModel.selectAndApplyVideoTemplate",
+                throwable = t,
+                userMessage = "Could not apply template.",
+                severity = AppErrorSeverity.ERROR,
+                showBanner = false
+            )
+            _paritySavedMessage.value = "Couldn't apply template. Try again."
+        }
+    }
+
+    fun renameVideoTemplate(templateId: String, newName: String) {
+        val ok = videoTemplateRepository.rename(templateId, newName)
+        if (!ok) {
+            _paritySavedMessage.value = "Couldn't rename template."
+        }
+    }
+
+    fun deleteVideoTemplate(templateId: String) {
+        val ok = videoTemplateRepository.delete(templateId)
+        if (ok) {
+            if (_selectedVideoTemplateId.value == templateId) {
+                _selectedVideoTemplateId.value = null
+            }
+            _paritySavedMessage.value = "Template deleted"
+        } else {
+            _paritySavedMessage.value = "Couldn't delete template."
+        }
+    }
+
+    fun updateVideoTemplateFromCurrentClip(templateId: String) {
+        val job = currentJob.value ?: run {
+            _paritySavedMessage.value = "Open a clip first to update this template."
+            return
+        }
+        val targetClipId = resolveActiveStyleClipId(job)
+        val effectiveSensitivity = VideoTemplateMapper.parsePauseSensitivity(
+            job.settings.pauseSensitivity.ifBlank { lastPauseSensitivity.name }
+        )
+        val ok = videoTemplateRepository.updateFromJob(
+            id = templateId,
+            job = job,
+            clipId = targetClipId,
+            pauseSensitivity = effectiveSensitivity
+        )
+        if (ok) {
+            val tplName = videoTemplateRepository.getById(templateId)?.name ?: "template"
+            _paritySavedMessage.value = "Updated $tplName"
+        } else {
+            _paritySavedMessage.value = "Couldn't update template."
+        }
+    }
+
+    fun setVideoTemplateGroupEnabled(
+        templateId: String,
+        group: VideoTemplateGroup,
+        enabled: Boolean
+    ) {
+        videoTemplateRepository.setGroupEnabled(templateId, group, enabled)
+    }
+
     fun clearLayoutFallbackMessage() {
         _layoutFallbackMessage.value = null
         clipPlayer.clearVideoEffectsError()
@@ -6359,34 +6490,13 @@ class MainViewModel internal constructor(
         return editedMs / 1000f
     }
 
-    private fun currentPreviewEditedTimeMs(): Long {
-        val clip = activeEffectClip() ?: return 0L
-        val posMs = clipPlayer.currentPositionMs.value
-        return PauseDetector.sourceRelToEditedMs(
-            sourceRelMs = (posMs - clip.startMs).coerceAtLeast(0L),
-            cuts = clip.pauseCuts
-        )
-    }
-
     private fun buildPreviewVideoEffects(
-        colorAdjustments: ColorAdjustments,
-        clip: Clip?
+        @Suppress("UNUSED_PARAMETER") colorAdjustments: ColorAdjustments,
+        @Suppress("UNUSED_PARAMETER") clip: Clip?
     ): List<androidx.media3.common.Effect> {
-        val effects = ColorEffectFactory.buildVideoEffects(colorAdjustments).toMutableList()
-        val flashes = clip?.hookFlashes.orEmpty()
-        previewFlashesRef.set(flashes)
-        if (flashes.isNotEmpty()) {
-            effects.add(
-                FlashVideoEffect(
-                    flashesProvider = { previewFlashesRef.get() },
-                    previewTimeMsProvider = { currentPreviewEditedTimeMs() }
-                )
-            )
-            previewHasFlashEffectAttached = true
-        } else {
-            previewHasFlashEffectAttached = false
-        }
-        return effects
+        // Color adjustments are applied via TextureView hardware layer ColorMatrixColorFilter,
+        // and hook flashes are drawn via Compose overlay inside LayoutPreviewFrame.
+        return emptyList()
     }
 
     private fun applyActiveColorPreviewOnly(colorAdjustments: ColorAdjustments) {
@@ -6406,18 +6516,12 @@ class MainViewModel internal constructor(
         val clipId = _selectedLayoutClipId.value ?: job.activeClipId
         val clip = job.clips.find { it.id == clipId } ?: job.clips.firstOrNull()
         try {
-            if (_isColorHoldToCompare.value) {
-                previewHasFlashEffectAttached = false
-                clipPlayer.clearVideoEffects()
-                clipPlayer.videoEffectsError.value?.let { _layoutFallbackMessage.value = it }
+            val colorAdjustments = if (job.layoutApplyToAllClips) {
+                job.settings.colorAdjustments
             } else {
-                val colorAdjustments = if (job.layoutApplyToAllClips) {
-                    job.settings.colorAdjustments
-                } else {
-                    clip?.colorOverride ?: job.settings.colorAdjustments
-                }
-                applyActiveColorPreviewOnly(colorAdjustments)
+                clip?.colorOverride ?: job.settings.colorAdjustments
             }
+            applyActiveColorPreviewOnly(colorAdjustments)
             val audioSettings = clip?.audioOverride ?: job.settings.audioSettings
             clipPlayer.setAudioPreview(audioSettings.volumePct, audioSettings.muted)
         } catch (ce: CancellationException) {
@@ -6973,53 +7077,26 @@ class MainViewModel internal constructor(
         updateClipHookTitle(clipId) { it.copy(enabled = false) }
     }
 
-    private fun refreshFlashPreviewIfPaused(throttle: Boolean) {
-        if (!throttle) {
-            flashPreviewSeekThrottleJob?.cancel()
-            lastFlashPreviewSeekMs = SystemClock.elapsedRealtime()
-            clipPlayer.refreshCurrentFrameIfPaused()
-            clipPlayer.videoEffectsError.value?.let { _layoutFallbackMessage.value = it }
-            return
-        }
-        val nowMs = SystemClock.elapsedRealtime()
-        val elapsed = nowMs - lastFlashPreviewSeekMs
-        if (lastFlashPreviewSeekMs == 0L || elapsed >= 35L) {
-            flashPreviewSeekThrottleJob?.cancel()
-            lastFlashPreviewSeekMs = nowMs
-            clipPlayer.refreshCurrentFrameIfPaused()
-        } else if (flashPreviewSeekThrottleJob?.isActive != true) {
-            val waitMs = (35L - elapsed).coerceIn(10L, 35L)
-            flashPreviewSeekThrottleJob = viewModelScope.launch {
-                delay(waitMs)
-                lastFlashPreviewSeekMs = SystemClock.elapsedRealtime()
-                clipPlayer.refreshCurrentFrameIfPaused()
-            }
-        }
-    }
-
     fun addClipHookFlash(clipId: String, colorArgb: Long, startSec: Float): String? {
         return try {
             val job = currentJob.value ?: return null
             val clip = job.clips.find { it.id == clipId } ?: return null
             val clipDurSec = editedClipDurationSec(clip)
-            val maxStart = (clipDurSec - FLASH_DURATION_SEC).coerceAtLeast(0f)
+            val initDur = FLASH_DURATION_SEC.coerceAtMost(clipDurSec.coerceAtLeast(FLASH_MIN_DURATION_SEC))
+                .coerceIn(FLASH_MIN_DURATION_SEC, FLASH_MAX_DURATION_SEC)
+            val maxStart = (clipDurSec - initDur).coerceAtLeast(0f)
             val safeStart = if (startSec.isFinite()) startSec.coerceIn(0f, maxStart) else 0f
             val newFlash = HookFlash(
                 startSec = safeStart,
-                colorArgb = colorArgb,
-                intensity = FLASH_DEFAULT_INTENSITY
+                colorArgb = colorArgb or 0xFF000000L,
+                intensity = FLASH_DEFAULT_INTENSITY,
+                durationSec = initDur
             )
             val updatedFlashes = clip.hookFlashes + newFlash
             val updatedClips = job.clips.map {
                 if (it.id == clipId) it.copy(hookFlashes = updatedFlashes, renderedSettingsHash = null) else it
             }
             jobRepository.updateJob(job.copy(clips = updatedClips))
-            previewFlashesRef.set(updatedFlashes)
-            if (!previewHasFlashEffectAttached) {
-                applyCurrentLayoutEffect()
-            } else {
-                refreshFlashPreviewIfPaused(throttle = false)
-            }
             newFlash.id
         } catch (ce: CancellationException) {
             throw ce
@@ -7031,26 +7108,29 @@ class MainViewModel internal constructor(
         }
     }
 
-    fun moveClipHookFlash(clipId: String, flashId: String, newStartSec: Float, throttlePreview: Boolean = true) {
+    fun moveClipHookFlash(clipId: String, flashId: String, newStartSec: Float, @Suppress("UNUSED_PARAMETER") throttlePreview: Boolean = true) {
         try {
             val job = currentJob.value ?: return
             val clip = job.clips.find { it.id == clipId } ?: return
             val clipDurSec = editedClipDurationSec(clip)
-            val maxStart = (clipDurSec - FLASH_DURATION_SEC).coerceAtLeast(0f)
-            val safeStart = if (newStartSec.isFinite()) newStartSec.coerceIn(0f, maxStart) else 0f
             val updatedFlashes = clip.hookFlashes.map { flash ->
-                if (flash.id == flashId) flash.copy(startSec = safeStart) else flash
+                if (flash.id == flashId) {
+                    val ownDur = if (flash.durationSec.isFinite()) {
+                        flash.durationSec.coerceIn(FLASH_MIN_DURATION_SEC, FLASH_MAX_DURATION_SEC)
+                    } else {
+                        FLASH_DURATION_SEC
+                    }
+                    val maxStart = (clipDurSec - ownDur).coerceAtLeast(0f)
+                    val safeStart = if (newStartSec.isFinite()) newStartSec.coerceIn(0f, maxStart) else 0f
+                    flash.copy(startSec = safeStart)
+                } else {
+                    flash
+                }
             }
             val updatedClips = job.clips.map {
                 if (it.id == clipId) it.copy(hookFlashes = updatedFlashes, renderedSettingsHash = null) else it
             }
             jobRepository.updateJob(job.copy(clips = updatedClips))
-            previewFlashesRef.set(updatedFlashes)
-            if (!previewHasFlashEffectAttached && updatedFlashes.isNotEmpty()) {
-                applyCurrentLayoutEffect()
-            } else {
-                refreshFlashPreviewIfPaused(throttle = throttlePreview)
-            }
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Throwable) {
@@ -7064,7 +7144,7 @@ class MainViewModel internal constructor(
         clipId: String,
         flashId: String,
         intensity: Float,
-        throttlePreview: Boolean = true
+        @Suppress("UNUSED_PARAMETER") throttlePreview: Boolean = true
     ) {
         try {
             val job = currentJob.value ?: return
@@ -7081,17 +7161,73 @@ class MainViewModel internal constructor(
                 if (it.id == clipId) it.copy(hookFlashes = updatedFlashes, renderedSettingsHash = null) else it
             }
             jobRepository.updateJob(job.copy(clips = updatedClips))
-            previewFlashesRef.set(updatedFlashes)
-            if (!previewHasFlashEffectAttached && updatedFlashes.isNotEmpty()) {
-                applyCurrentLayoutEffect()
-            } else {
-                refreshFlashPreviewIfPaused(throttle = throttlePreview)
-            }
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Throwable) {
-            val msg = "Flash intensity update failed: ${e.localizedMessage ?: e.javaClass.simpleName}"
+            val msg = "Flash opacity update failed: ${e.localizedMessage ?: e.javaClass.simpleName}"
             AppErrorReporter.report("MainViewModel.updateClipHookFlashIntensity", e, msg, AppErrorSeverity.WARNING, showBanner = true)
+            _layoutFallbackMessage.value = msg
+        }
+    }
+
+    fun updateClipHookFlashColor(
+        clipId: String,
+        flashId: String,
+        colorArgb: Long
+    ) {
+        try {
+            val job = currentJob.value ?: return
+            val clip = job.clips.find { it.id == clipId } ?: return
+            val opaqueColor = colorArgb or 0xFF000000L
+            val updatedFlashes = clip.hookFlashes.map { flash ->
+                if (flash.id == flashId) flash.copy(colorArgb = opaqueColor) else flash
+            }
+            val updatedClips = job.clips.map {
+                if (it.id == clipId) it.copy(hookFlashes = updatedFlashes, renderedSettingsHash = null) else it
+            }
+            jobRepository.updateJob(job.copy(clips = updatedClips))
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Throwable) {
+            val msg = "Flash color update failed: ${e.localizedMessage ?: e.javaClass.simpleName}"
+            AppErrorReporter.report("MainViewModel.updateClipHookFlashColor", e, msg, AppErrorSeverity.WARNING, showBanner = true)
+            _layoutFallbackMessage.value = msg
+        }
+    }
+
+    fun updateClipHookFlashDuration(
+        clipId: String,
+        flashId: String,
+        durationSec: Float,
+        @Suppress("UNUSED_PARAMETER") throttlePreview: Boolean = true
+    ) {
+        try {
+            val job = currentJob.value ?: return
+            val clip = job.clips.find { it.id == clipId } ?: return
+            val clipDurSec = editedClipDurationSec(clip)
+            val updatedFlashes = clip.hookFlashes.map { flash ->
+                if (flash.id == flashId) {
+                    val safeStart = if (flash.startSec.isFinite()) flash.startSec.coerceAtLeast(0f) else 0f
+                    val maxAllowedDur = (clipDurSec - safeStart).coerceIn(FLASH_MIN_DURATION_SEC, FLASH_MAX_DURATION_SEC)
+                    val safeDur = if (durationSec.isFinite()) {
+                        durationSec.coerceIn(FLASH_MIN_DURATION_SEC, maxAllowedDur)
+                    } else {
+                        FLASH_DURATION_SEC.coerceIn(FLASH_MIN_DURATION_SEC, maxAllowedDur)
+                    }
+                    flash.copy(durationSec = safeDur)
+                } else {
+                    flash
+                }
+            }
+            val updatedClips = job.clips.map {
+                if (it.id == clipId) it.copy(hookFlashes = updatedFlashes, renderedSettingsHash = null) else it
+            }
+            jobRepository.updateJob(job.copy(clips = updatedClips))
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Throwable) {
+            val msg = "Flash duration update failed: ${e.localizedMessage ?: e.javaClass.simpleName}"
+            AppErrorReporter.report("MainViewModel.updateClipHookFlashDuration", e, msg, AppErrorSeverity.WARNING, showBanner = true)
             _layoutFallbackMessage.value = msg
         }
     }
@@ -7105,12 +7241,6 @@ class MainViewModel internal constructor(
                 if (it.id == clipId) it.copy(hookFlashes = updatedFlashes, renderedSettingsHash = null) else it
             }
             jobRepository.updateJob(job.copy(clips = updatedClips))
-            previewFlashesRef.set(updatedFlashes)
-            if (updatedFlashes.isEmpty()) {
-                applyCurrentLayoutEffect()
-            } else {
-                refreshFlashPreviewIfPaused(throttle = false)
-            }
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Throwable) {
@@ -7321,8 +7451,10 @@ class MainViewModel internal constructor(
             ?.takeIf { it.first == cacheKey }
             ?.second
 
+        val initialSensitivity = VideoTemplateMapper.parsePauseSensitivity(job.settings.pauseSensitivity)
+        lastPauseSensitivity = initialSensitivity
         if (cached != null) {
-            emitReadyTightenPausesState(targetClip, cached, PauseSensitivity.BALANCED)
+            emitReadyTightenPausesState(targetClip, cached, initialSensitivity)
             return
         }
 
@@ -7346,7 +7478,7 @@ class MainViewModel internal constructor(
                 )
                 cachedPauseAudioAnalysisByClip[targetClip.id] = cacheKey to analysis
                 val latestClip = currentJob.value?.clips?.find { it.id == targetClip.id } ?: targetClip
-                emitReadyTightenPausesState(latestClip, analysis, PauseSensitivity.BALANCED)
+                emitReadyTightenPausesState(latestClip, analysis, initialSensitivity)
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Exception) {
@@ -7396,6 +7528,12 @@ class MainViewModel internal constructor(
             clipPlayer.pause()
             clipPlayer.restorePreviousBoundsIfTemporary()
             syncPlayerPauseSkipsForActiveClip()
+        }
+        lastPauseSensitivity = sensitivity
+        if (job.settings.pauseSensitivity != sensitivity.name) {
+            jobRepository.updateJob(
+                job.copy(settings = job.settings.copy(pauseSensitivity = sensitivity.name))
+            )
         }
         emitReadyTightenPausesState(clip, analysis, sensitivity)
     }
@@ -7953,7 +8091,6 @@ class MainViewModel internal constructor(
             val effAudio = newJob.settings.audioSettings
             clipPlayer.setAudioPreview(effAudio.volumePct, effAudio.muted)
 
-            _activeProjectMode.value = ProjectMode.STREAM
             _currentStep.value = WizardStep.CUT
             _isEditingBatchClip.value = false
             _isFindClipsMomentPreviewOpen.value = false
@@ -8056,7 +8193,6 @@ class MainViewModel internal constructor(
             val effAudio = newJob.settings.audioSettings
             clipPlayer.setAudioPreview(effAudio.volumePct, effAudio.muted)
 
-            _activeProjectMode.value = ProjectMode.STREAM
             _currentStep.value = WizardStep.CAPTIONS
             _isEditingBatchClip.value = false
             _isFindClipsMomentPreviewOpen.value = false
@@ -8592,6 +8728,7 @@ class MainViewModel internal constructor(
             }
         }
         geminiQuotaWaitJobsByClip.values.forEach { it.cancel() }
+        transcriptPdfController.release()
         geminiQuotaWaitJobsByClip.clear()
         if (isOnDeviceTranscriptionActive() || activeOnDeviceWorkByProject.isNotEmpty()) {
             transcriptionJobsByProject.keys.toList().forEach { pid ->

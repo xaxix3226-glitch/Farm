@@ -268,39 +268,40 @@ class BatchAndRequestedFeaturesTest {
         assertTrue(vm.clipPlayer.activeVideoEffects.value.isEmpty())
         assertTrue(ColorEffectFactory.buildVideoEffects(ColorAdjustments()).isEmpty())
 
-        // Black & White sets Saturation to -100 and produces ONE RgbMatrix effect
+        // Black & White sets Saturation to -100, produces ONE export RgbMatrix effect, and keeps preview ExoPlayer effects empty
         composeTestRule.onNodeWithTag("color_preset_black_and_white").performScrollTo().performClick()
         composeTestRule.waitForIdle()
         val bwColor = vm.currentJob.value!!.settings.colorAdjustments
         assertEquals(-1f, bwColor.saturation, 0.001f)
         assertEquals(0f, bwColor.brightness, 0.001f)
-        assertEquals(1, vm.clipPlayer.activeVideoEffects.value.size)
-        val bwEffect = vm.clipPlayer.activeVideoEffects.value.single()
-        assertTrue(bwEffect is RgbMatrix)
+        assertTrue(vm.clipPlayer.activeVideoEffects.value.isEmpty())
+        val bwExportEffects = ColorEffectFactory.buildVideoEffects(bwColor)
+        assertEquals(1, bwExportEffects.size)
+        assertTrue(bwExportEffects.single() is RgbMatrix)
         // User can still adjust Brightness afterward
         vm.updateActiveColorAdjustments { it.copy(brightness = 0.25f) }
         composeTestRule.waitForIdle()
         assertEquals(0.25f, vm.currentJob.value!!.settings.colorAdjustments.brightness, 0.001f)
         assertEquals(-1f, vm.currentJob.value!!.settings.colorAdjustments.saturation, 0.001f)
 
-        // Hold to compare clears effects while held and restores on release
+        // Hold to compare toggles flag immediately (preview layer clears filter while held)
         composeTestRule.onNodeWithTag("layout_hold_to_compare_button").assertIsDisplayed()
         vm.setColorHoldToCompare(true)
+        assertTrue(vm.isColorHoldToCompare.value)
         assertTrue(vm.clipPlayer.activeVideoEffects.value.isEmpty())
         vm.setColorHoldToCompare(false)
-        assertEquals(1, vm.clipPlayer.activeVideoEffects.value.size)
+        assertFalse(vm.isColorHoldToCompare.value)
 
-        // 50ms drag throttle: rapid updates within 50ms keep the previous effect until elapsed/flush
+        // Immediate updates with no throttling: state updates right away for TextureView layer
         ShadowSystemClock.advanceBy(Duration.ofMillis(100))
         vm.updateActiveColorAdjustments(throttlePreview = true) { ColorAdjustments(brightness = 0.1f) }
-        val firstEffect = vm.clipPlayer.activeVideoEffects.value.single()
+        assertEquals(0.1f, vm.currentJob.value!!.settings.colorAdjustments.brightness, 0.001f)
         ShadowSystemClock.advanceBy(Duration.ofMillis(10))
         vm.updateActiveColorAdjustments(throttlePreview = true) { ColorAdjustments(brightness = 0.5f) }
-        // Within 10ms (< 50ms), preview effect has not yet been re-pushed
-        assertEquals(firstEffect, vm.clipPlayer.activeVideoEffects.value.single())
+        assertEquals(0.5f, vm.currentJob.value!!.settings.colorAdjustments.brightness, 0.001f)
         vm.flushColorAdjustmentsPreview()
-        val flushedMatrix = (vm.clipPlayer.activeVideoEffects.value.single() as RgbMatrix).getMatrix(0L, false)
-        assertEquals(0.5f, flushedMatrix[12], 0.01f)
+        val exportMatrix = (ColorEffectFactory.buildVideoEffects(vm.currentJob.value!!.settings.colorAdjustments).single() as RgbMatrix).getMatrix(0L, false)
+        assertEquals(0.5f, exportMatrix[12], 0.01f)
     }
 
     @Test

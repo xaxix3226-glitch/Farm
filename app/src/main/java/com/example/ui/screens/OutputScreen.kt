@@ -84,10 +84,10 @@ import com.example.domain.model.Background
 import com.example.domain.model.EncodingQualityPreset
 import com.example.domain.model.Layout
 import com.example.domain.model.PerformanceMode
-import com.example.domain.model.ProjectMode
 import com.example.domain.model.ScalerQuality
 import com.example.domain.model.SharpeningMode
 import com.example.domain.model.VideoWindow
+import com.example.domain.transcription.PauseDetector
 import com.example.export.EncodingConfigHelper
 import com.example.export.ExportState
 import com.example.export.QueueItemStatus
@@ -134,6 +134,7 @@ fun OutputScreen(
     val exportState by viewModel.exportState.collectAsState()
     val queueItems by viewModel.queueItems.collectAsState()
     val pendingDelete by viewModel.pendingMediaDelete.collectAsState()
+    val isColorHoldToCompare by viewModel.isColorHoldToCompare.collectAsState()
 
     val isExporting = exportState is ExportState.Progress
     DisposableEffect(isExporting, context, view) {
@@ -276,13 +277,8 @@ fun OutputScreen(
         )
 
         // 1. COMPACT CENTERED PREVIEW (~36% height)
-        val outputPreviewAspect = if (currentJob.mode == ProjectMode.PODCAST && currentJob.sourceWidth > 0 && currentJob.sourceHeight > 0) {
-            AspectRatio.fromDimensions(currentJob.sourceWidth, currentJob.sourceHeight)
-        } else {
-            settings.aspect
-        }
         AspectRatioPreviewContainer(
-            aspect = outputPreviewAspect,
+            aspect = settings.aspect,
             modifier = Modifier
                 .weight(0.36f)
                 .fillMaxWidth()
@@ -298,6 +294,11 @@ fun OutputScreen(
             val resolvedPosX = activeOverrides.positionX ?: settings.captionSettings.positionX
             val resolvedPosY = activeOverrides.positionY ?: captionTemplate.defaultPositionY ?: settings.captionSettings.positionY
 
+            val activeColor = if (currentJob.layoutApplyToAllClips) {
+                settings.colorAdjustments
+            } else {
+                activeClip?.colorOverride ?: settings.colorAdjustments
+            }
             LayoutPreviewFrame(
                 exoPlayer = viewModel.clipPlayer.exoPlayer,
                 sourceUri = currentJob.sourceUri,
@@ -313,6 +314,15 @@ fun OutputScreen(
                 captionPosX = resolvedPosX,
                 captionPosY = resolvedPosY,
                 onSampledLuminance = { sampledLuminance = it },
+                colorAdjustments = activeColor,
+                colorCompareOff = isColorHoldToCompare,
+                flashes = activeClip?.hookFlashes.orEmpty(),
+                previewEditedTimeMs = if (activeClip != null) {
+                    PauseDetector.sourceRelToEditedMs(
+                        sourceRelMs = (currentPositionMs - activeClip.startMs).coerceAtLeast(0L),
+                        cuts = activeClip.pauseCuts
+                    )
+                } else 0L,
                 modifier = Modifier.fillMaxSize()
             )
 
@@ -371,57 +381,30 @@ fun OutputScreen(
                 val layoutLabel = "${settings.aspect.label} | ${activeLayout.javaClass.simpleName.replace("Canvas", "Fill").replace("Fit", "Blur")}"
                 val cleanAudioLabel = settings.audioSettings.cleanAudioMode.ifBlank { if (settings.audioSettings.cleanAudio) "Light" else "Off" }
 
-                if (currentJob.mode == ProjectMode.PODCAST) {
-                    ExportSummaryRow(
-                        label = "Cut",
-                        value = cutLabel,
-                        onClick = { viewModel.goToStep(com.example.domain.model.WizardStep.CUT) },
-                        testTag = "summary_row_cut"
-                    )
-                    ExportSummaryRow(
-                        label = "Transcribe",
-                        value = captionsLabel,
-                        onClick = { viewModel.goToStep(com.example.domain.model.WizardStep.CAPTIONS) },
-                        testTag = "summary_row_captions"
-                    )
-                    ExportSummaryRow(
-                        label = "Template",
-                        value = "Original wide (uncropped)",
-                        onClick = { viewModel.goToStep(com.example.domain.model.WizardStep.PODCAST_TEMPLATE) },
-                        testTag = "summary_row_layout"
-                    )
-                    ExportSummaryRow(
-                        label = "Clean audio",
-                        value = cleanAudioLabel,
-                        onClick = { viewModel.goToStep(com.example.domain.model.WizardStep.CUT) },
-                        testTag = "summary_row_clean_audio"
-                    )
-                } else {
-                    ExportSummaryRow(
-                        label = "Cut",
-                        value = cutLabel,
-                        onClick = { viewModel.goToStep(com.example.domain.model.WizardStep.CUT) },
-                        testTag = "summary_row_cut"
-                    )
-                    ExportSummaryRow(
-                        label = "Captions",
-                        value = captionsLabel,
-                        onClick = { viewModel.goToStep(com.example.domain.model.WizardStep.CAPTIONS) },
-                        testTag = "summary_row_captions"
-                    )
-                    ExportSummaryRow(
-                        label = "Layout",
-                        value = layoutLabel,
-                        onClick = { viewModel.goToStep(com.example.domain.model.WizardStep.LAYOUT) },
-                        testTag = "summary_row_layout"
-                    )
-                    ExportSummaryRow(
-                        label = "Clean audio",
-                        value = cleanAudioLabel,
-                        onClick = { viewModel.goToStep(com.example.domain.model.WizardStep.CUT) },
-                        testTag = "summary_row_clean_audio"
-                    )
-                }
+                ExportSummaryRow(
+                    label = "Cut",
+                    value = cutLabel,
+                    onClick = { viewModel.goToStep(com.example.domain.model.WizardStep.CUT) },
+                    testTag = "summary_row_cut"
+                )
+                ExportSummaryRow(
+                    label = "Captions",
+                    value = captionsLabel,
+                    onClick = { viewModel.goToStep(com.example.domain.model.WizardStep.CAPTIONS) },
+                    testTag = "summary_row_captions"
+                )
+                ExportSummaryRow(
+                    label = "Layout",
+                    value = layoutLabel,
+                    onClick = { viewModel.goToStep(com.example.domain.model.WizardStep.LAYOUT) },
+                    testTag = "summary_row_layout"
+                )
+                ExportSummaryRow(
+                    label = "Clean audio",
+                    value = cleanAudioLabel,
+                    onClick = { viewModel.goToStep(com.example.domain.model.WizardStep.CUT) },
+                    testTag = "summary_row_clean_audio"
+                )
             }
             if (sourceMinDim in 1 until 720 && settings.aspect.height > settings.aspect.width) {
                 Row(
@@ -646,12 +629,10 @@ fun OutputScreen(
                             .padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        if (currentJob.mode != ProjectMode.PODCAST) {
-                            AspectRatioSelector(
-                                selectedAspect = settings.aspect,
-                                onSelectAspect = { chosen -> viewModel.updateAspect(chosen) }
-                            )
-                        }
+                        AspectRatioSelector(
+                            selectedAspect = settings.aspect,
+                            onSelectAspect = { chosen -> viewModel.updateAspect(chosen) }
+                        )
 
                         if (showScalerBanner) {
                             Row(

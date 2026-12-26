@@ -17,11 +17,11 @@ class CombinedColorRgbMatrix(
 @OptIn(UnstableApi::class)
 object ColorEffectFactory {
     private const val EPSILON = 0.001f
-    private const val TEMP_RED_DELTA = 0.32f
-    private const val TEMP_GREEN_DELTA = 0.06f
-    private const val TEMP_BLUE_DELTA = 0.35f
-    private const val TINT_RB_DELTA = 0.16f
-    private const val TINT_GREEN_DELTA = 0.24f
+    private const val TEMP_RED_DELTA = 0.50f
+    private const val TEMP_GREEN_DELTA = 0.05f
+    private const val TEMP_BLUE_DELTA = 0.50f
+    private const val TINT_RB_DELTA = 0.15f
+    private const val TINT_GREEN_DELTA = 0.40f
 
     fun buildVideoEffects(color: ColorAdjustments): List<Effect> {
         val b = safeUnit(color.brightness)

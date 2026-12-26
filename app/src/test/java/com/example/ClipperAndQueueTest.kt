@@ -286,12 +286,61 @@ class ClipperAndQueueTest {
     }
 
     @Test
-    fun flashColorOptions_containsOnlyRedAndGreenForNow() {
-        assertEquals(2, FLASH_COLOR_OPTIONS.size)
-        assertEquals("Red", FLASH_COLOR_OPTIONS[0].label)
+    fun flashColorOptions_containsAllTenPresets() {
+        val expectedLabels = listOf(
+            "Red", "Green", "White", "Black", "Gray",
+            "Pink", "Yellow", "Blue", "Cyan", "Orange"
+        )
+        assertEquals(10, FLASH_COLOR_OPTIONS.size)
+        assertEquals(expectedLabels, FLASH_COLOR_OPTIONS.map { it.label })
         assertEquals(0xFFFF2020L, FLASH_COLOR_OPTIONS[0].argb)
-        assertEquals("Green", FLASH_COLOR_OPTIONS[1].label)
         assertEquals(0xFF20FF50L, FLASH_COLOR_OPTIONS[1].argb)
+        assertEquals(0xFFFFFFFFL, FLASH_COLOR_OPTIONS[2].argb)
+        assertEquals(0xFF000000L, FLASH_COLOR_OPTIONS[3].argb)
+    }
+
+    @Test
+    fun flashVideoEffect_scalesProportionallyAcrossOpacitiesAndDurations() {
+        val opacities = listOf(0f, 0.5f, 1.0f)
+        val durations = listOf(0.2f, 0.6f, 2.0f)
+        val startMs = 1000L
+
+        for (opacity in opacities) {
+            for (durationSec in durations) {
+                val flash = HookFlash(
+                    id = "f_${opacity}_${durationSec}",
+                    startSec = 1.0f,
+                    colorArgb = 0xFFFFFFFFL,
+                    intensity = opacity,
+                    durationSec = durationSec
+                )
+                val durationMs = FlashVideoEffect.resolvedDurationMs(flash)
+                assertEquals((durationSec * 1000f).toLong(), durationMs)
+
+                // Zero before start and at/after end
+                assertEquals(0f, FlashVideoEffect.singleFlashAlphaAt(startMs - 1L, flash), 0.0001f)
+                assertEquals(0f, FlashVideoEffect.singleFlashAlphaAt(startMs + durationMs, flash), 0.0001f)
+                assertEquals(0f, FlashVideoEffect.singleFlashAlphaAt(startMs + durationMs + 100L, flash), 0.0001f)
+
+                // Hold midpoint equals exact opacity
+                val holdMidMs = startMs + (durationMs * 0.22f).toLong()
+                assertEquals(
+                    "Hold alpha mismatch for opacity=$opacity duration=$durationSec",
+                    opacity,
+                    FlashVideoEffect.singleFlashAlphaAt(holdMidMs, flash),
+                    0.001f
+                )
+
+                // Never exceeds opacity anywhere in the interval
+                var t = startMs
+                while (t <= startMs + durationMs) {
+                    val a = FlashVideoEffect.singleFlashAlphaAt(t, flash)
+                    assertTrue("Alpha $a exceeded opacity $opacity at t=$t", a <= opacity + 0.0001f)
+                    assertTrue("Alpha $a was negative at t=$t", a >= 0f)
+                    t += (durationMs / 20L).coerceAtLeast(1L)
+                }
+            }
+        }
     }
 
     @Test
@@ -300,7 +349,7 @@ class ClipperAndQueueTest {
             id = "f1",
             startSec = 1.0f,
             colorArgb = 0xFFFF2020L,
-            intensity = FLASH_DEFAULT_INTENSITY // 0.45f
+            intensity = FLASH_DEFAULT_INTENSITY // 0.80f
         )
         val flashes = listOf(flash)
 
@@ -308,18 +357,25 @@ class ClipperAndQueueTest {
         assertEquals(0f, FlashVideoEffect.flashOverlayAt(999L, flashes).second, 0.001f)
         // At start (0%)
         assertEquals(0f, FlashVideoEffect.flashOverlayAt(1000L, flashes).second, 0.001f)
-        // Halfway up rise (65ms of 130ms)
-        assertEquals(0.225f, FlashVideoEffect.flashOverlayAt(1065L, flashes).second, 0.005f)
-        // Peak at +0.13s (1130ms)
-        val (peakColor, peakAlpha) = FlashVideoEffect.flashOverlayAt(1130L, flashes)
+        // Halfway up rise (40ms of 80ms)
+        assertEquals(0.40f, FlashVideoEffect.flashOverlayAt(1040L, flashes).second, 0.005f)
+        // Hold at peak across +80ms .. +199ms
+        val (peakColor, peakAlpha) = FlashVideoEffect.flashOverlayAt(1080L, flashes)
         assertEquals(0xFFFF2020L, peakColor)
-        assertEquals(0.45f, peakAlpha, 0.001f)
-        // Halfway down fall (+130 + 225 = 1355ms)
-        assertEquals(0.225f, FlashVideoEffect.flashOverlayAt(1355L, flashes).second, 0.005f)
-        // Back to 0% after 0.45s decay (1580ms) and through 0.6s end (1600ms)
-        assertEquals(0f, FlashVideoEffect.flashOverlayAt(1580L, flashes).second, 0.001f)
-        assertEquals(0f, FlashVideoEffect.flashOverlayAt(1599L, flashes).second, 0.001f)
+        assertEquals(0.80f, peakAlpha, 0.001f)
+        assertEquals(0.80f, FlashVideoEffect.flashOverlayAt(1150L, flashes).second, 0.001f)
+        assertEquals(0.80f, FlashVideoEffect.flashOverlayAt(1199L, flashes).second, 0.001f)
+        // Ease-out fall: alpha = peak * (1 - t)^2 across 400ms (1200..1600ms)
+        assertEquals(0.80f, FlashVideoEffect.flashOverlayAt(1200L, flashes).second, 0.001f)
+        assertEquals(0.20f, FlashVideoEffect.flashOverlayAt(1400L, flashes).second, 0.005f)
+        assertEquals(0.05f, FlashVideoEffect.flashOverlayAt(1500L, flashes).second, 0.005f)
+        // Back to 0% at 0.6s end (1600ms)
         assertEquals(0f, FlashVideoEffect.flashOverlayAt(1600L, flashes).second, 0.001f)
+
+        // Intensity 0% draws nothing, 50% peaks at 0.50, 100% fills solid 1.00 during hold
+        assertEquals(0f, FlashVideoEffect.flashOverlayAt(1120L, listOf(flash.copy(intensity = 0f))).second, 0.001f)
+        assertEquals(0.50f, FlashVideoEffect.flashOverlayAt(1120L, listOf(flash.copy(intensity = 0.5f))).second, 0.001f)
+        assertEquals(1.00f, FlashVideoEffect.flashOverlayAt(1120L, listOf(flash.copy(intensity = 1.0f))).second, 0.001f)
     }
 
     @Test
@@ -338,20 +394,20 @@ class ClipperAndQueueTest {
         )
         val flashes = listOf(red, green)
 
-        // At 1130ms: Red is at peak 0.80, Green has not started
-        val at1130 = FlashVideoEffect.flashOverlayAt(1130L, flashes)
-        assertEquals(0xFFFF2020L, at1130.first)
-        assertEquals(0.80f, at1130.second, 0.001f)
+        // At 1150ms: Red is in hold at 0.80, Green has not started
+        val at1150 = FlashVideoEffect.flashOverlayAt(1150L, flashes)
+        assertEquals(0xFFFF2020L, at1150.first)
+        assertEquals(0.80f, at1150.second, 0.001f)
 
-        // At 1310ms: Red fading (180ms into 450ms -> 0.80 * 270/450 = 0.48), Green rising (10ms/130ms * 0.50 = 0.038)
+        // At 1310ms: Red fading (110ms into 400ms -> 0.80 * (1 - 0.275)^2 = 0.4205), Green rising (10/80 * 0.50 = 0.0625)
         val at1310 = FlashVideoEffect.flashOverlayAt(1310L, flashes)
         assertEquals(0xFFFF2020L, at1310.first)
-        assertEquals(0.48f, at1310.second, 0.01f)
+        assertEquals(0.4205f, at1310.second, 0.01f)
 
-        // At 1430ms: Red fading (300ms into 450ms -> 0.80 * 150/450 = 0.267), Green at peak (0.50) -> Green wins
-        val at1430 = FlashVideoEffect.flashOverlayAt(1430L, flashes)
-        assertEquals(0xFF20FF50L, at1430.first)
-        assertEquals(0.50f, at1430.second, 0.001f)
+        // At 1400ms: Red fading (200ms into 400ms -> 0.80 * 0.25 = 0.20), Green in hold (0.50) -> Green wins
+        val at1400 = FlashVideoEffect.flashOverlayAt(1400L, flashes)
+        assertEquals(0xFF20FF50L, at1400.first)
+        assertEquals(0.50f, at1400.second, 0.001f)
     }
 
     @Test
@@ -360,7 +416,13 @@ class ClipperAndQueueTest {
         val settings = JobSettings()
         val h0 = computeClipSettingsHash(baseClip, settings)
 
-        val flash = HookFlash(id = "f1", startSec = 2.0f, colorArgb = 0xFF20FF50L, intensity = 0.45f)
+        val flash = HookFlash(
+            id = "f1",
+            startSec = 2.0f,
+            colorArgb = 0xFF20FF50L,
+            intensity = 0.45f,
+            durationSec = 0.6f
+        )
         val withFlash = baseClip.copy(hookFlashes = listOf(flash))
         val h1 = computeClipSettingsHash(withFlash, settings)
         assertNotEquals("Adding a flash must invalidate settings cache hash", h0, h1)
@@ -371,13 +433,66 @@ class ClipperAndQueueTest {
 
         val brighterFlash = withFlash.copy(hookFlashes = listOf(flash.copy(intensity = 0.90f)))
         val h3 = computeClipSettingsHash(brighterFlash, settings)
-        assertNotEquals("Changing flash intensity must invalidate settings cache hash", h1, h3)
+        assertNotEquals("Changing flash opacity must invalidate settings cache hash", h1, h3)
+
+        val recoloredFlash = withFlash.copy(hookFlashes = listOf(flash.copy(colorArgb = 0xFFFFFFFFL)))
+        val h4 = computeClipSettingsHash(recoloredFlash, settings)
+        assertNotEquals("Changing flash color must invalidate settings cache hash", h1, h4)
+
+        val resizedFlash = withFlash.copy(hookFlashes = listOf(flash.copy(durationSec = 1.4f)))
+        val h5 = computeClipSettingsHash(resizedFlash, settings)
+        assertNotEquals("Changing flash duration must invalidate settings cache hash", h1, h5)
 
         val json = Json { ignoreUnknownKeys = true }
         val encoded = json.encodeToString(withFlash)
         val decoded = json.decodeFromString<Clip>(encoded)
         assertEquals(1, decoded.hookFlashes.size)
         assertEquals(flash, decoded.hookFlashes.first())
+    }
+
+    @Test
+    fun hookFlashLegacyJsonWithoutDurationSec_defaultsTo06Sec() {
+        val json = Json { ignoreUnknownKeys = true }
+        val legacyJson = """{"id":"legacy1","startSec":1.25,"colorArgb":4294909984,"intensity":0.75}"""
+        val decoded = json.decodeFromString<HookFlash>(legacyJson)
+        assertEquals("legacy1", decoded.id)
+        assertEquals(1.25f, decoded.startSec, 0.0001f)
+        assertEquals(0.75f, decoded.intensity, 0.0001f)
+        assertEquals(0.6f, decoded.durationSec, 0.0001f)
+    }
+
+    @Test
+    fun jobCacheKey_changesForEachOfTheFiveColorSliders() {
+        val baseClip = Clip(id = "c1", title = "Clip", startMs = 0L, endMs = 8000L)
+        val baseSettings = JobSettings()
+        val baseHash = computeClipSettingsHash(baseClip, baseSettings)
+        val baseColor = baseSettings.colorAdjustments
+
+        assertNotEquals(
+            "Brightness must invalidate hash",
+            baseHash,
+            computeClipSettingsHash(baseClip, baseSettings.copy(colorAdjustments = baseColor.copy(brightness = 0.2f)))
+        )
+        assertNotEquals(
+            "Contrast must invalidate hash",
+            baseHash,
+            computeClipSettingsHash(baseClip, baseSettings.copy(colorAdjustments = baseColor.copy(contrast = -0.3f)))
+        )
+        assertNotEquals(
+            "Saturation must invalidate hash",
+            baseHash,
+            computeClipSettingsHash(baseClip, baseSettings.copy(colorAdjustments = baseColor.copy(saturation = 0.4f)))
+        )
+        assertNotEquals(
+            "Warmth/Temperature must invalidate hash",
+            baseHash,
+            computeClipSettingsHash(baseClip, baseSettings.copy(colorAdjustments = baseColor.copy(warmth = -0.5f)))
+        )
+        assertNotEquals(
+            "Tint must invalidate hash",
+            baseHash,
+            computeClipSettingsHash(baseClip, baseSettings.copy(colorAdjustments = baseColor.copy(tint = 0.6f)))
+        )
     }
 
     @Test
