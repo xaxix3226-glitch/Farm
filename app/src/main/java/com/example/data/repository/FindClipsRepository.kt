@@ -121,7 +121,10 @@ class FindClipsRepository(context: Context) {
 
     fun markCompleted(
         jobId: String,
-        candidates: List<FoundClipCandidate>
+        candidates: List<FoundClipCandidate>,
+        targetClipCount: Int = 0,
+        shortfallReasons: List<String> = emptyList(),
+        followUpError: String? = null
     ) {
         synchronized(stateLock) {
             val current = sharedState.value
@@ -141,6 +144,9 @@ class FindClipsRepository(context: Context) {
                 errorMessage = null,
                 isKeyError = false,
                 candidates = candidates,
+                targetClipCount = targetClipCount,
+                shortfallReasons = shortfallReasons,
+                followUpError = followUpError,
                 updatedAtMs = System.currentTimeMillis()
             )
             sharedState.value = next

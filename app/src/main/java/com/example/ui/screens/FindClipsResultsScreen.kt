@@ -69,10 +69,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
+import com.example.domain.findclips.FindClipsMomentAnalyzer
 import com.example.domain.findclips.FoundClipCandidate
 import com.example.domain.findclips.FoundMomentStatus
 import com.example.ui.MainViewModel
 import com.example.ui.theme.Accent
+import com.example.ui.theme.Amber
 import com.example.ui.theme.DividerColor
 import com.example.ui.theme.ErrorRed
 import com.example.ui.theme.Ground
@@ -102,6 +104,8 @@ fun FindClipsResultsScreen(
 
     val candidates = record.candidates
     val count = candidates.size
+    val targetCount = record.targetClipCount
+    val isShortfall = targetCount > 0 && count < targetCount
     var selectedMomentIds by remember(record.jobId) { mutableStateOf(emptySet<String>()) }
     val validSelectedIds = remember(candidates, selectedMomentIds) {
         val activeIds = candidates
@@ -180,7 +184,11 @@ fun FindClipsResultsScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = "$count moment${if (count == 1) "" else "s"} found",
+                            text = if (isShortfall) {
+                                "Found $count of $targetCount"
+                            } else {
+                                "$count moment${if (count == 1) "" else "s"} found"
+                            },
                             fontSize = 20.sp,
                             fontWeight = FontWeight.Bold,
                             color = TextPrimary,
@@ -220,6 +228,47 @@ fun FindClipsResultsScreen(
                         .testTag("find_clips_results_new_scan_button")
                 ) {
                     Text("New scan", color = Accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+
+            // Shortfall summary ("Found X of N" with reasons and follow-up error if any)
+            if (isShortfall) {
+                val followUpErr = record.followUpError?.takeIf { it.isNotBlank() }
+                val generalReasons = record.shortfallReasons.filterNot {
+                    followUpErr != null && it.contains(followUpErr)
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Surface)
+                        .border(1.dp, Amber.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
+                        .padding(12.dp)
+                        .testTag("find_clips_shortfall_banner"),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = "Why fewer clips were found",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Amber
+                    )
+                    generalReasons.forEach { reasonText ->
+                        Text(
+                            text = "• $reasonText",
+                            fontSize = 12.sp,
+                            color = TextSecondary
+                        )
+                    }
+                    if (followUpErr != null) {
+                        Text(
+                            text = "• Couldn't fetch more moments: $followUpErr",
+                            fontSize = 12.sp,
+                            color = ErrorRed,
+                            modifier = Modifier.testTag("find_clips_follow_up_error")
+                        )
+                    }
                 }
             }
 
@@ -531,6 +580,7 @@ private fun MomentResultCard(
                     .clickable(onClick = onOpenPreview),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
+                val isLowerScore = candidate.score < FindClipsMomentAnalyzer.LOWER_SCORE_THRESHOLD
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -546,7 +596,11 @@ private fun MomentResultCard(
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
                             .background(Raised)
-                            .border(1.dp, Accent.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+                            .border(
+                                1.dp,
+                                if (isLowerScore) Amber.copy(alpha = 0.65f) else Accent.copy(alpha = 0.5f),
+                                RoundedCornerShape(8.dp)
+                            )
                             .padding(horizontal = 7.dp, vertical = 3.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -555,7 +609,7 @@ private fun MomentResultCard(
                             text = "${candidate.score}",
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
-                            color = Accent
+                            color = if (isLowerScore) Amber else Accent
                         )
                         Text(
                             text = "score",
@@ -565,19 +619,41 @@ private fun MomentResultCard(
                     }
                 }
 
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(Raised)
-                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Text(
-                        text = "HOOK",
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = TextSecondary,
-                        letterSpacing = 0.8.sp
-                    )
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(Raised)
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            text = "HOOK",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = TextSecondary,
+                            letterSpacing = 0.8.sp
+                        )
+                    }
+                    if (isLowerScore) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(Amber.copy(alpha = 0.16f))
+                                .border(1.dp, Amber.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                .testTag("find_clips_result_lower_score_${candidate.id}")
+                        ) {
+                            Text(
+                                text = "Lower score",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Amber
+                            )
+                        }
+                    }
                 }
 
                 Text(

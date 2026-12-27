@@ -84,6 +84,7 @@ import com.example.ui.theme.DividerColor
 import com.example.ui.theme.ErrorRed
 import com.example.ui.theme.Ground
 import com.example.ui.theme.OnAccent
+import com.example.ui.theme.OnError
 import com.example.ui.theme.Raised
 import com.example.ui.theme.Surface
 import com.example.ui.theme.TextPrimary
@@ -281,7 +282,7 @@ fun MyExportsScreen(
 
                 Button(
                     onClick = { showDeleteSelectedConfirm = true },
-                    colors = ButtonDefaults.buttonColors(containerColor = ErrorRed, contentColor = TextPrimary),
+                    colors = ButtonDefaults.buttonColors(containerColor = ErrorRed, contentColor = OnError),
                     shape = RoundedCornerShape(10.dp),
                     modifier = Modifier.weight(1f).height(48.dp).testTag("my_exports_delete_selected_button")
                 ) {
@@ -370,7 +371,7 @@ fun MyExportsScreen(
                         viewModel.deleteExportedVideos(targets)
                         selectedUris = emptySet()
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = ErrorRed, contentColor = TextPrimary),
+                    colors = ButtonDefaults.buttonColors(containerColor = ErrorRed, contentColor = OnError),
                     shape = RoundedCornerShape(10.dp),
                     modifier = Modifier.height(48.dp)
                 ) {
@@ -405,7 +406,7 @@ fun MyExportsScreen(
                         selectedUris = emptySet()
                         viewModel.deleteAllExportedVideos()
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = ErrorRed, contentColor = TextPrimary),
+                    colors = ButtonDefaults.buttonColors(containerColor = ErrorRed, contentColor = OnError),
                     shape = RoundedCornerShape(10.dp),
                     modifier = Modifier.height(48.dp).testTag("confirm_delete_all_exports_button")
                 ) {
@@ -675,7 +676,7 @@ fun InAppExportPlayerDialog(
                         player.pause()
                         onDelete()
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = ErrorRed, contentColor = TextPrimary),
+                    colors = ButtonDefaults.buttonColors(containerColor = ErrorRed, contentColor = OnError),
                     shape = RoundedCornerShape(10.dp),
                     modifier = Modifier.weight(1f).height(48.dp)
                 ) {

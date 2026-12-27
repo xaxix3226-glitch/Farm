@@ -81,16 +81,43 @@ fun normalizeQuarterRotation(rotationDeg: Int): Int {
     return ((mod + 45) / 90 % 4) * 90
 }
 
+data class CanvasPanBounds(
+    val minCx: Float,
+    val maxCx: Float,
+    val minCy: Float,
+    val maxCy: Float
+)
+
+/**
+ * Valid center range keeping at least 10% of the frame's width and height covered by video.
+ */
+fun computeCanvasPanBounds(
+    vidW: Float,
+    vidH: Float,
+    dstW: Float,
+    dstH: Float
+): CanvasPanBounds {
+    val safeDstW = dstW.coerceAtLeast(1f)
+    val safeDstH = dstH.coerceAtLeast(1f)
+    val safeVidW = vidW.coerceAtLeast(1f)
+    val safeVidH = vidH.coerceAtLeast(1f)
+    val minOverlapX = minOf(safeDstW * 0.10f, safeVidW)
+    val minOverlapY = minOf(safeDstH * 0.10f, safeVidH)
+    return CanvasPanBounds(
+        minCx = minOverlapX - safeVidW * 0.5f,
+        maxCx = (safeDstW - minOverlapX) + safeVidW * 0.5f,
+        minCy = minOverlapY - safeVidH * 0.5f,
+        maxCy = (safeDstH - minOverlapY) + safeVidH * 0.5f
+    )
+}
+
 /**
  * Computes exact CapCut-style canvas placement inside [dstW] x [dstH] for a video of size
  * [srcW] x [srcH]:
  * - [scale] == 1.0f means fitted cleanly at native (post-rotation) aspect ratio inside the frame.
- * - [scale] can pinch up to [coverScale] (where the video fully covers the frame).
- * - When larger than the frame on an axis, pan is interpreted as position along the overflow:
- *   0 = video top/left edge aligned with frame top/left; 1 = video bottom/right edge aligned with
- *   frame bottom/right (`centre = maxC + (minC - maxC) * pan`).
- * - When smaller than or equal to the frame on an axis, it moves freely with centre = pan * dstSize.
- * - [clampedCenterNormX]/[clampedCenterNormY] is returned in the exact same pan space per axis.
+ * - [scale] has no upper limit (minimum 1.0f); [coverScale] is kept as the reference zoom that covers the frame.
+ * - [panX]/[panY] represent the video center normalized to frame dimensions (0.5f = centered).
+ * - The video may extend outside the frame, but at least 10% of the frame's width and height must show video.
  */
 fun computeCanvasPlacement(
     window: VideoWindow,
@@ -123,41 +150,18 @@ fun computeCanvasPlacement(
     }
 
     val coverScale = maxOf(safeDstW / fitW, safeDstH / fitH, 1.0f)
-    val clampedScale = window.scale.coerceIn(1.0f, coverScale)
+    val safeScale = if (window.scale.isFinite()) window.scale else 1.0f
+    val clampedScale = safeScale.coerceAtLeast(1.0f)
     val vidW = fitW * clampedScale
     val vidH = fitH * clampedScale
 
-    val rawPanX = window.panX.coerceIn(0f, 1f)
-    val overflowW = vidW - safeDstW
-    val cx: Float
-    val clampedNormX: Float
-    if (overflowW > 0.01f) {
-        val minCx = safeDstW - vidW * 0.5f
-        val maxCx = vidW * 0.5f
-        cx = maxCx + (minCx - maxCx) * rawPanX
-        clampedNormX = ((maxCx - cx) / (maxCx - minCx)).coerceIn(0f, 1f)
-    } else {
-        val minCx = vidW * 0.5f
-        val maxCx = safeDstW - vidW * 0.5f
-        cx = (rawPanX * safeDstW).coerceIn(minCx, maxCx)
-        clampedNormX = (cx / safeDstW).coerceIn(0f, 1f)
-    }
-
-    val rawPanY = window.panY.coerceIn(0f, 1f)
-    val overflowH = vidH - safeDstH
-    val cy: Float
-    val clampedNormY: Float
-    if (overflowH > 0.01f) {
-        val minCy = safeDstH - vidH * 0.5f
-        val maxCy = vidH * 0.5f
-        cy = maxCy + (minCy - maxCy) * rawPanY
-        clampedNormY = ((maxCy - cy) / (maxCy - minCy)).coerceIn(0f, 1f)
-    } else {
-        val minCy = vidH * 0.5f
-        val maxCy = safeDstH - vidH * 0.5f
-        cy = (rawPanY * safeDstH).coerceIn(minCy, maxCy)
-        clampedNormY = (cy / safeDstH).coerceIn(0f, 1f)
-    }
+    val bounds = computeCanvasPanBounds(vidW = vidW, vidH = vidH, dstW = safeDstW, dstH = safeDstH)
+    val rawPanX = if (window.panX.isFinite()) window.panX else 0.5f
+    val rawPanY = if (window.panY.isFinite()) window.panY else 0.5f
+    val cx = (rawPanX * safeDstW).coerceIn(bounds.minCx, bounds.maxCx)
+    val cy = (rawPanY * safeDstH).coerceIn(bounds.minCy, bounds.maxCy)
+    val clampedNormX = cx / safeDstW
+    val clampedNormY = cy / safeDstH
 
     val cornerRadiusDp = window.cornerRadiusDp.coerceIn(0f, 40f)
     val cornerRadiusPx = cornerRadiusDp * (minOf(safeDstW, safeDstH) / 360f)

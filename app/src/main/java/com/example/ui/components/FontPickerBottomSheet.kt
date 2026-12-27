@@ -73,10 +73,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.ui.theme.Accent
 import com.example.ui.theme.AccentYellow
 import com.example.ui.theme.BackgroundDark
 import com.example.ui.theme.DividerColor
 import com.example.ui.theme.ErrorRed
+import com.example.ui.theme.OnAccent
+import com.example.ui.theme.OnError
 import com.example.ui.theme.SurfaceDark
 import com.example.ui.theme.SurfaceVariantDark
 import com.example.ui.theme.TextPrimary
@@ -240,7 +243,7 @@ fun FontPickerBottomSheet(
                             containerColor = SurfaceDark,
                             labelColor = TextSecondary,
                             selectedContainerColor = AccentYellow,
-                            selectedLabelColor = Color.Black
+                            selectedLabelColor = OnAccent
                         ),
                         border = FilterChipDefaults.filterChipBorder(
                             borderColor = if (isSelected) AccentYellow else DividerColor,
@@ -339,7 +342,7 @@ fun FontPickerBottomSheet(
                         FontRepository.hideFont(context, font.id)
                         fontToConfirmHide = null
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = AccentYellow, contentColor = Color.Black)
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentYellow, contentColor = OnAccent)
                 ) {
                     Text("Hide Font")
                 }
@@ -371,7 +374,7 @@ fun FontPickerBottomSheet(
                         FontRepository.deleteImportedFont(context, font.id)
                         fontToConfirmDelete = null
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = ErrorRed, contentColor = Color.White)
+                    colors = ButtonDefaults.buttonColors(containerColor = ErrorRed, contentColor = OnError)
                 ) {
                     Text("Delete")
                 }
@@ -483,7 +486,7 @@ fun FontListItem(
                     Icon(
                         imageVector = Icons.Default.Check,
                         contentDescription = "Selected",
-                        tint = Color.Black,
+                        tint = OnAccent,
                         modifier = Modifier.size(16.dp)
                     )
                 }
@@ -569,7 +572,7 @@ fun FontManagerDialog(
                                     // Launch file picker accepting font files or all binary
                                     fontPickerLauncher.launch("*/*")
                                 },
-                                colors = ButtonDefaults.buttonColors(containerColor = PrimaryBlue),
+                                colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = OnAccent),
                                 shape = RoundedCornerShape(6.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()

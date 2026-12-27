@@ -128,6 +128,7 @@ class FindClipsWorker(
         const val KEY_CLIP_LENGTH = "fc_clip_length"
         const val KEY_CLIP_LENGTHS = "fc_clip_lengths"
         const val KEY_LOOK_FOR_QUERY = "fc_look_for_query"
+        const val KEY_VIDEO_DESCRIPTION = "fc_video_description"
         const val KEY_WHISPER_MODEL_ID = "fc_whisper_model_id"
 
         const val KEY_STEP = "fc_step"
@@ -282,6 +283,7 @@ class FindClipsWorker(
                 KEY_CLIP_LENGTH to resolvedLengths.first().name,
                 KEY_CLIP_LENGTHS to resolvedLengths.joinToString(",") { it.name },
                 KEY_LOOK_FOR_QUERY to record.lookForQuery,
+                KEY_VIDEO_DESCRIPTION to record.videoDescription.take(FindClipsJobRecord.MAX_VIDEO_DESCRIPTION_LENGTH),
                 KEY_WHISPER_MODEL_ID to record.whisperModelId
             )
             val request = OneTimeWorkRequestBuilder<FindClipsWorker>()
@@ -323,6 +325,7 @@ class FindClipsWorker(
                 .toSet()
                 .ifEmpty { setOf(clipLength) }
             val lookForQuery = inputData.getString(KEY_LOOK_FOR_QUERY).orEmpty()
+            val rawVideoDescription = inputData.getString(KEY_VIDEO_DESCRIPTION)
             val whisperModelId = inputData.getString(KEY_WHISPER_MODEL_ID)?.takeIf { it.isNotBlank() } ?: "fast"
 
             val repo = FindClipsRepository(appContext)
@@ -333,6 +336,10 @@ class FindClipsWorker(
 
             // Ensure repository has a RUNNING record even if worker started fresh after process death
             val existing = repo.currentRecord()
+            val videoDescription = (
+                rawVideoDescription
+                    ?: if (existing.jobId == jobId) existing.videoDescription else ""
+                ).take(FindClipsJobRecord.MAX_VIDEO_DESCRIPTION_LENGTH)
             if (existing.jobId != jobId) {
                 repo.saveRecord(
                     FindClipsJobRecord(
@@ -346,6 +353,7 @@ class FindClipsWorker(
                         clipLength = clipLengths.first(),
                         clipLengths = clipLengths,
                         lookForQuery = lookForQuery,
+                        videoDescription = videoDescription,
                         whisperModelId = whisperModelId,
                         overallProgressPercent = 0,
                         currentStep = FindClipsStep.READING_AUDIO,
@@ -432,7 +440,7 @@ class FindClipsWorker(
                 val analyzer = momentAnalyzerOverrideForTests ?: FindClipsMomentAnalyzer(
                     isOnlineProvider = { networkMonitor.isOnline() }
                 )
-                val candidates = analyzer.findMoments(
+                val analysisResult = analyzer.findMomentsDetailed(
                     words = transcriptWords,
                     videoUri = videoUri,
                     totalDurationMs = resolvedDurationMs,
@@ -440,6 +448,7 @@ class FindClipsWorker(
                     clipLength = clipLength,
                     apiKey = geminiKey,
                     lookForQuery = lookForQuery,
+                    videoDescription = videoDescription,
                     clipLengths = clipLengths,
                     onAskingProgressPercent = { pct, detail ->
                         currentStep = FindClipsStep.ASKING_GEMINI
@@ -458,9 +467,16 @@ class FindClipsWorker(
                         )
                     }
                 )
+                val candidates = analysisResult.candidates
 
                 currentCoroutineContext().ensureActive()
-                repo.markCompleted(jobId, candidates)
+                repo.markCompleted(
+                    jobId = jobId,
+                    candidates = candidates,
+                    targetClipCount = analysisResult.targetClipCount,
+                    shortfallReasons = analysisResult.shortfallReasons,
+                    followUpError = analysisResult.followUpError
+                )
                 deleteCachedTranscript(appContext, jobId)
                 cancelProgressNotification(appContext)
                 postDoneNotification(appContext, videoName, candidates.size)

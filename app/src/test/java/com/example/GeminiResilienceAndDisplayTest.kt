@@ -557,10 +557,9 @@ class GeminiResilienceAndDisplayTest {
         }
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("hook_empty_suggestions_text")
-            .performScrollTo()
             .assertIsDisplayed()
-            .assertTextContains("No usable hooks")
-        composeTestRule.onNodeWithTag("hook_regenerate_button").performScrollTo().assertIsDisplayed()
+            .assertTextContains("No usable hooks", substring = true)
+        composeTestRule.onNodeWithTag("hook_regenerate_button").assertIsDisplayed()
 
         // Verify ClipRenderEngine has NO placeholder hook fallback when hookTitle is empty/disabled
         val job = vm.currentJob.value!!
@@ -616,8 +615,8 @@ class GeminiResilienceAndDisplayTest {
                 }
             }
             composeTestRule.waitForIdle()
-            composeTestRule.onNodeWithTag("hook_analyzing_indicator").performScrollTo().assertIsDisplayed()
-            composeTestRule.onNodeWithTag("hook_regenerate_button").performScrollTo().assertIsNotEnabled()
+            composeTestRule.onNodeWithTag("hook_analyzing_indicator").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("hook_regenerate_button").assertIsNotEnabled()
 
             releaseServer.countDown()
             waitUntil {

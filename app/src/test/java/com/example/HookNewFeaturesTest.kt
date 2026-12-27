@@ -158,6 +158,10 @@ class HookNewFeaturesTest {
         }
         composeTestRule.waitForIdle()
 
+        // Open Style tool from the side rail
+        composeTestRule.onNodeWithTag("hook_rail_style").performClick()
+        composeTestRule.waitForIdle()
+
         // Verify removed controls do not exist
         composeTestRule.onNodeWithTag("hook_duration_slider").assertDoesNotExist()
         composeTestRule.onNodeWithTag("hook_opacity_slider").assertDoesNotExist()
@@ -208,7 +212,9 @@ class HookNewFeaturesTest {
         }
         composeTestRule.waitForIdle()
 
-        // Collapsed hint line and expand button exist
+        // Collapsed hint line inside Placement sub-tab and expand button exist
+        composeTestRule.onNodeWithTag("hook_text_subtab_placement").performClick()
+        composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("hook_gesture_hint_text").assertIsDisplayed()
         composeTestRule.onNodeWithTag("hook_preview_expand_button").assertIsDisplayed().performClick()
         composeTestRule.waitForIdle()
@@ -284,13 +290,14 @@ class HookNewFeaturesTest {
         }
         composeTestRule.waitForIdle()
 
+        composeTestRule.onNodeWithTag("hook_text_subtab_timing").performClick()
+        composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("hook_timing_readout")
-            .performScrollTo()
             .assertTextContains("0.0s - 6.0s of 14.0s")
 
         // Drag right-end arrow handle of green hook bar (~6/14 of track width) further right to extend duration
-        composeTestRule.onNodeWithTag("hook_timing_track").performScrollTo().performTouchInput {
-            val barY = height * 0.78f
+        composeTestRule.onNodeWithTag("hook_timing_track").performTouchInput {
+            val barY = height * 0.5f
             val arrowX = width * (6f / 14f)
             down(Offset(arrowX, barY))
             moveBy(Offset(width * 0.25f, 0f))
@@ -303,7 +310,7 @@ class HookNewFeaturesTest {
 
         // Drag bar body right to shift startSec forward
         composeTestRule.onNodeWithTag("hook_timing_track").performTouchInput {
-            val barY = height * 0.78f
+            val barY = height * 0.5f
             val bodyX = width * 0.15f
             down(Offset(bodyX, barY))
             moveBy(Offset(width * 0.20f, 0f))
@@ -314,7 +321,7 @@ class HookNewFeaturesTest {
         assertTrue("Expected startSec > 1.0s after dragging bar, got $shiftedStart", shiftedStart > 1.0f)
 
         // Whole clip button sets WholeClip and startSec = 0f -> 0.0s - 14.0s of 14.0s
-        composeTestRule.onNodeWithTag("hook_whole_clip_button").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("hook_whole_clip_button").performClick()
         composeTestRule.waitForIdle()
         val wholeHook = vm.currentJob.value!!.clips.first().hookTitle
         assertTrue(wholeHook.durationMode is HookTitleDuration.WholeClip)

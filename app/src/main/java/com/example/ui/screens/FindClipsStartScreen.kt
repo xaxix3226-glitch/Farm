@@ -70,9 +70,15 @@ import androidx.core.content.ContextCompat
 import com.example.data.model.DeviceVideo
 import com.example.domain.findclips.ClipCountOption
 import com.example.domain.findclips.ClipLengthOption
+import com.example.domain.findclips.FindClipsJobRecord
 import com.example.domain.findclips.FindClipsTranscriptionOption
-import com.example.domain.transcription.ModelDownloadState
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import com.example.domain.transcription.QueuedModelStatus
 import com.example.ui.MainViewModel
+import com.example.ui.components.LowStorageWarningDialog
+import com.example.ui.components.NetworkPreferenceAskDialog
 import com.example.ui.theme.Accent
 import com.example.ui.theme.Amber
 import com.example.ui.theme.DividerColor
@@ -101,14 +107,40 @@ fun FindClipsStartScreen(
     val transcriptionOption by viewModel.findClipsTranscription.collectAsState()
     val clipLengths by viewModel.findClipsLengths.collectAsState()
     val lookForQuery by viewModel.findClipsLookForQuery.collectAsState()
+    val videoDescription by viewModel.findClipsVideoDescription.collectAsState()
 
-    val selectedModelId by viewModel.whisperModelManager.selectedModelId.collectAsState()
+    val defaultOfflineModelId by viewModel.defaultOfflineModelId.collectAsState()
     val downloadedModelIds by viewModel.whisperModelManager.downloadedModelIds.collectAsState()
-    val modelDownloadStates by viewModel.whisperModelManager.downloadStates.collectAsState()
+    val queueStatuses by viewModel.whisperDownloadQueue.modelStatuses.collectAsState()
 
-    val isOnDeviceModelDownloaded = selectedModelId in downloadedModelIds
-    val activeModelInfo = viewModel.whisperModelManager.findModel(selectedModelId)
-    val activeModelState = modelDownloadStates[selectedModelId]
+    val isOnDeviceModelDownloaded = defaultOfflineModelId in downloadedModelIds
+    val activeModelInfo = viewModel.whisperModelManager.findModel(defaultOfflineModelId)
+    val activeQueueStatus = queueStatuses[defaultOfflineModelId] ?: QueuedModelStatus.NotDownloaded
+    var pendingNetworkAsk by remember { mutableStateOf(false) }
+    var lowStorageMessage by remember { mutableStateOf<String?>(null) }
+
+    if (pendingNetworkAsk) {
+        NetworkPreferenceAskDialog(
+            onWifiOnly = {
+                pendingNetworkAsk = false
+                viewModel.whisperDownloadQueue.setNetworkPreference(false, rescheduleActiveQueue = false)
+                viewModel.downloadWhisperModel(defaultOfflineModelId)
+            },
+            onAllowMobileData = {
+                pendingNetworkAsk = false
+                viewModel.whisperDownloadQueue.setNetworkPreference(true, rescheduleActiveQueue = false)
+                viewModel.downloadWhisperModel(defaultOfflineModelId)
+            },
+            onDismiss = { pendingNetworkAsk = false }
+        )
+    }
+
+    if (lowStorageMessage != null) {
+        LowStorageWarningDialog(
+            message = lowStorageMessage.orEmpty(),
+            onDismiss = { lowStorageMessage = null }
+        )
+    }
 
     BackHandler {
         viewModel.closeFindClipsStartToHome()
@@ -326,15 +358,25 @@ fun FindClipsStartScreen(
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Text(
-                                text = "On-device model needed (${activeModelInfo.displayName})",
+                                text = "Default offline model not downloaded (${activeModelInfo.displayName})",
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = Amber
                             )
-                            when (activeModelState) {
-                                is ModelDownloadState.Downloading -> {
+                            val triggerDownload = {
+                                val storage = viewModel.whisperDownloadQueue.checkStorageForModels(listOf(defaultOfflineModelId))
+                                if (!storage.hasEnoughSpace) {
+                                    lowStorageMessage = storage.message ?: "Not enough free storage."
+                                } else if (!viewModel.whisperDownloadQueue.hasAskedNetworkPreference()) {
+                                    pendingNetworkAsk = true
+                                } else {
+                                    viewModel.downloadWhisperModel(defaultOfflineModelId)
+                                }
+                            }
+                            when (val status = activeQueueStatus) {
+                                is QueuedModelStatus.Downloading -> {
                                     LinearProgressIndicator(
-                                        progress = { activeModelState.progressFraction.coerceIn(0f, 1f) },
+                                        progress = { status.progressFraction.coerceIn(0f, 1f) },
                                         color = Accent,
                                         trackColor = Raised,
                                         modifier = Modifier
@@ -342,28 +384,99 @@ fun FindClipsStartScreen(
                                             .height(6.dp)
                                             .clip(RoundedCornerShape(3.dp))
                                     )
-                                    val pct = (activeModelState.progressFraction * 100).toInt().coerceIn(0, 100)
-                                    Text(
-                                        text = "Downloading... $pct%",
-                                        fontSize = 12.sp,
-                                        color = TextSecondary
-                                    )
+                                    val pct = (status.progressFraction * 100).toInt().coerceIn(0, 100)
+                                    val doneLabel = viewModel.whisperDownloadQueue.formatSizeMb(status.bytesDownloaded)
+                                    val totalLabel = if (status.totalBytes > 0L) {
+                                        viewModel.whisperDownloadQueue.formatSizeMb(status.totalBytes)
+                                    } else {
+                                        viewModel.whisperDownloadQueue.formatSizeMb(activeModelInfo.estimatedSizeBytes)
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "Downloading... $pct% ($doneLabel / $totalLabel)",
+                                            fontSize = 12.sp,
+                                            color = TextSecondary
+                                        )
+                                        Button(
+                                            onClick = { viewModel.cancelWhisperModelDownload(defaultOfflineModelId) },
+                                            colors = ButtonDefaults.buttonColors(containerColor = Raised, contentColor = ErrorRed),
+                                            shape = RoundedCornerShape(10.dp),
+                                            modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                                        ) {
+                                            Text("Cancel", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                        }
+                                    }
                                 }
-                                is ModelDownloadState.Verifying -> {
+                                is QueuedModelStatus.Queued -> {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "Queued (#${status.position}) in download queue",
+                                            fontSize = 12.sp,
+                                            color = Accent
+                                        )
+                                        Button(
+                                            onClick = { viewModel.cancelWhisperModelDownload(defaultOfflineModelId) },
+                                            colors = ButtonDefaults.buttonColors(containerColor = Raised, contentColor = TextPrimary),
+                                            shape = RoundedCornerShape(10.dp),
+                                            modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                                        ) {
+                                            Text("Remove", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                        }
+                                    }
+                                }
+                                is QueuedModelStatus.WaitingForNetwork -> {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = status.reason ?: "Waiting for network. Will resume automatically.",
+                                            fontSize = 12.sp,
+                                            color = Amber,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Spacer(Modifier.width(8.dp))
+                                        Button(
+                                            onClick = { viewModel.cancelWhisperModelDownload(defaultOfflineModelId) },
+                                            colors = ButtonDefaults.buttonColors(containerColor = Raised, contentColor = TextPrimary),
+                                            shape = RoundedCornerShape(10.dp),
+                                            modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                                        ) {
+                                            Text("Cancel", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                        }
+                                    }
+                                }
+                                is QueuedModelStatus.Verifying -> {
                                     Text(
                                         text = "Verifying downloaded model...",
                                         fontSize = 12.sp,
                                         color = TextSecondary
                                     )
                                 }
-                                is ModelDownloadState.Error -> {
+                                is QueuedModelStatus.Failed -> {
                                     Text(
-                                        text = activeModelState.message,
+                                        text = status.errorMessage,
                                         fontSize = 12.sp,
                                         color = ErrorRed
                                     )
                                     Button(
-                                        onClick = { viewModel.downloadWhisperModel(selectedModelId) },
+                                        onClick = {
+                                            val storage = viewModel.whisperDownloadQueue.checkStorageForModels(listOf(defaultOfflineModelId))
+                                            if (!storage.hasEnoughSpace) {
+                                                lowStorageMessage = storage.message ?: "Not enough free storage."
+                                            } else {
+                                                viewModel.retryWhisperModelDownload(defaultOfflineModelId)
+                                            }
+                                        },
                                         colors = ButtonDefaults.buttonColors(containerColor = Raised, contentColor = TextPrimary),
                                         shape = RoundedCornerShape(10.dp),
                                         modifier = Modifier
@@ -376,9 +489,9 @@ fun FindClipsStartScreen(
                                     }
                                 }
                                 else -> {
-                                    val sizeMb = activeModelInfo.estimatedSizeBytes / (1024 * 1024)
+                                    val sizeLabel = viewModel.whisperDownloadQueue.formatSizeMb(activeModelInfo.estimatedSizeBytes)
                                     Button(
-                                        onClick = { viewModel.downloadWhisperModel(selectedModelId) },
+                                        onClick = triggerDownload,
                                         colors = ButtonDefaults.buttonColors(containerColor = Raised, contentColor = TextPrimary),
                                         shape = RoundedCornerShape(10.dp),
                                         modifier = Modifier
@@ -387,7 +500,7 @@ fun FindClipsStartScreen(
                                     ) {
                                         Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
                                         Spacer(Modifier.width(6.dp))
-                                        Text("Download model (~$sizeMb MB)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                        Text("Download ${activeModelInfo.displayName} ($sizeLabel)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                                     }
                                 }
                             }
@@ -425,7 +538,57 @@ fun FindClipsStartScreen(
                     }
                 }
 
-                // 5. Optional focus prompt
+                // 5. Optional video description
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Describe your video",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextPrimary
+                        )
+                        Text(
+                            text = "${videoDescription.length}/${FindClipsJobRecord.MAX_VIDEO_DESCRIPTION_LENGTH}",
+                            fontSize = 12.sp,
+                            color = TextSecondary,
+                            modifier = Modifier.testTag("find_clips_video_description_counter")
+                        )
+                    }
+                    OutlinedTextField(
+                        value = videoDescription,
+                        onValueChange = {
+                            viewModel.setFindClipsVideoDescription(
+                                it.take(FindClipsJobRecord.MAX_VIDEO_DESCRIPTION_LENGTH)
+                            )
+                        },
+                        placeholder = {
+                            Text(
+                                text = "e.g. A podcast about money",
+                                color = TextSecondary,
+                                fontSize = 12.sp
+                            )
+                        },
+                        maxLines = 3,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = Accent,
+                            unfocusedBorderColor = DividerColor,
+                            focusedTextColor = TextPrimary,
+                            unfocusedTextColor = TextPrimary,
+                            focusedContainerColor = Raised,
+                            unfocusedContainerColor = Raised
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("find_clips_video_description_input")
+                    )
+                }
+
+                // 6. Optional focus prompt
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
                         text = "What should it look for?",

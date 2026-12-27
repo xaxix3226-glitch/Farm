@@ -253,8 +253,10 @@ class BatchAndRequestedFeaturesTest {
         }
         composeTestRule.waitForIdle()
 
-        // Scroll vertical controls column past the Color presets row, then verify/scroll horizontal preset chips
-        composeTestRule.onNodeWithTag("layout_color_brightness_slider").performScrollTo()
+        // Open Color tab, then verify/scroll horizontal preset chips
+        composeTestRule.onNodeWithTag("layout_tab_color").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("layout_color_brightness_slider").assertIsDisplayed()
         composeTestRule.onNodeWithTag("color_preset_none").performScrollTo().assertIsDisplayed()
         composeTestRule.onNodeWithTag("color_preset_vivid").performScrollTo().assertIsDisplayed()
         composeTestRule.onNodeWithTag("color_preset_warm").performScrollTo().assertIsDisplayed()
@@ -263,7 +265,7 @@ class BatchAndRequestedFeaturesTest {
         composeTestRule.onNodeWithTag("color_preset_black_and_white").performScrollTo().assertIsDisplayed()
 
         // None preset => 0 effects
-        composeTestRule.onNodeWithTag("color_preset_none").performClick()
+        composeTestRule.onNodeWithTag("color_preset_none").performScrollTo().performClick()
         composeTestRule.waitForIdle()
         assertTrue(vm.clipPlayer.activeVideoEffects.value.isEmpty())
         assertTrue(ColorEffectFactory.buildVideoEffects(ColorAdjustments()).isEmpty())
@@ -284,12 +286,14 @@ class BatchAndRequestedFeaturesTest {
         assertEquals(0.25f, vm.currentJob.value!!.settings.colorAdjustments.brightness, 0.001f)
         assertEquals(-1f, vm.currentJob.value!!.settings.colorAdjustments.saturation, 0.001f)
 
-        // Hold to compare toggles flag immediately (preview layer clears filter while held)
-        composeTestRule.onNodeWithTag("layout_hold_to_compare_button").assertIsDisplayed()
+        // Hold to compare toggles flag immediately (preview layer clears filter and shows comparing badge while held)
         vm.setColorHoldToCompare(true)
+        composeTestRule.waitForIdle()
         assertTrue(vm.isColorHoldToCompare.value)
         assertTrue(vm.clipPlayer.activeVideoEffects.value.isEmpty())
+        composeTestRule.onNodeWithTag("layout_comparing_original_badge").assertIsDisplayed()
         vm.setColorHoldToCompare(false)
+        composeTestRule.waitForIdle()
         assertFalse(vm.isColorHoldToCompare.value)
 
         // Immediate updates with no throttling: state updates right away for TextureView layer

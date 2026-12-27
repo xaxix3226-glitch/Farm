@@ -5,7 +5,11 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
+import com.example.domain.model.HookFlash
+import com.example.domain.model.HookTitle
+import com.example.domain.model.HookTitleDuration
 import com.example.domain.model.PauseCutEdit
+import com.example.domain.model.TextCard
 import com.example.domain.model.Word
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -44,14 +48,27 @@ data class DetectedPause(
     val cutDurationMs: Long get() = (cutEndMs - cutStartMs).coerceAtLeast(0L)
 }
 
+data class KeptSegment(
+    val sourceStartMs: Long,
+    val sourceEndMs: Long,
+    val joinFadeInMs: Long = 0L,
+    val joinFadeOutMs: Long = 0L
+) {
+    val durationMs: Long get() = (sourceEndMs - sourceStartMs).coerceAtLeast(0L)
+}
+
 data class AudioRmsAnalysis(
     val frameRms: FloatArray,
     val frameDurationMs: Long,
     val clipDurationMs: Long,
     val waveformBars: List<Float>,
     val speechRms: Float,
-    val quietThresholdRms: Float
-)
+    val quietThresholdRms: Float,
+    val localQuietThresholds: FloatArray = FloatArray(0)
+) {
+    fun thresholdAtFrame(index: Int): Float =
+        if (index in localQuietThresholds.indices) localQuietThresholds[index] else quietThresholdRms
+}
 
 object PauseDetector {
 
@@ -59,6 +76,11 @@ object PauseDetector {
     const val EDGE_PADDING_MS = 150L
     const val MIN_MEANINGFUL_CUT_MS = 50L
     const val DEFAULT_WAVEFORM_BINS = 44
+    const val JOIN_FADE_MS = 15L
+    private const val LOCAL_WINDOW_HALF_MS = 3_000L
+    private const val WORD_SILENCE_TRIM_MIN_MS = 100L
+    private const val WORD_BOUNDARY_GUARD_MS = 25L
+    private const val MIN_CORRECTED_WORD_MS = 60L
     private const val DECODER_TIMEOUT_US = 10_000L
 
     /**
@@ -249,7 +271,8 @@ object PauseDetector {
     }
 
     /**
-     * Computes adaptive speech-relative threshold and waveform envelope once from decoded frames.
+     * Computes adaptive global and sliding-window local quietness thresholds from decoded frames.
+     * Local thresholds ensure quiet speech sections stay protected while steady background noise is handled.
      */
     fun buildAnalysisFromFrames(
         frameRms: FloatArray,
@@ -257,43 +280,174 @@ object PauseDetector {
         clipDurationMs: Long,
         waveformBinCount: Int = DEFAULT_WAVEFORM_BINS
     ): AudioRmsAnalysis {
+        val safeFrameDur = frameDurationMs.coerceAtLeast(1L)
         val positive = frameRms.filter { it > 1e-6f }.sorted()
         val speechRms: Float
         val quietThresholdRms: Float
+        val globalFloorRms: Float
         if (positive.isEmpty()) {
             speechRms = 0f
             quietThresholdRms = 0f
+            globalFloorRms = 0f
         } else {
             val p80 = percentileSorted(positive, 0.80f)
             val p50 = percentileSorted(positive, 0.50f)
             val p10 = percentileSorted(positive, 0.10f)
+            globalFloorRms = p10
             speechRms = max(p80, p50 * 1.35f).coerceAtLeast(1e-5f)
-            // Relative to clip's normal speech RMS (~ -16 dB) and adapted slightly above ambient floor,
-            // clamped strictly below normal speech so both quiet and loud recordings behave consistently.
             val speechFraction = speechRms * 0.16f
             val floorMargin = p10 * 1.65f
             quietThresholdRms = max(speechFraction, floorMargin)
-                .coerceAtMost(speechRms * 0.35f)
+                .coerceAtMost(speechRms * 0.45f)
                 .coerceAtLeast(1e-6f)
+        }
+
+        val localThresholds = if (speechRms <= 0f || frameRms.isEmpty()) {
+            FloatArray(frameRms.size)
+        } else {
+            computeLocalQuietThresholds(
+                frameRms = frameRms,
+                frameDurationMs = safeFrameDur,
+                globalSpeechRms = speechRms,
+                globalFloorRms = globalFloorRms,
+                globalQuietThresholdRms = quietThresholdRms
+            )
         }
 
         val bars = computeWaveformBins(frameRms, waveformBinCount, speechRms)
         return AudioRmsAnalysis(
             frameRms = frameRms,
-            frameDurationMs = frameDurationMs.coerceAtLeast(1L),
+            frameDurationMs = safeFrameDur,
             clipDurationMs = clipDurationMs.coerceAtLeast(1L),
             waveformBars = bars,
             speechRms = speechRms,
-            quietThresholdRms = quietThresholdRms
+            quietThresholdRms = quietThresholdRms,
+            localQuietThresholds = localThresholds
         )
+    }
+
+    private fun computeLocalQuietThresholds(
+        frameRms: FloatArray,
+        frameDurationMs: Long,
+        globalSpeechRms: Float,
+        globalFloorRms: Float,
+        globalQuietThresholdRms: Float
+    ): FloatArray {
+        val n = frameRms.size
+        val out = FloatArray(n)
+        if (n == 0) return out
+        val halfWinFrames = (LOCAL_WINDOW_HALF_MS / frameDurationMs).toInt().coerceAtLeast(4)
+        val evalStride = if (n <= 400) 1 else 4
+        val sampleStep = if (halfWinFrames * 2 > 120) 2 else 1
+        val scratch = FloatArray((halfWinFrames * 2) / sampleStep + 4)
+
+        var lastComputed = globalQuietThresholdRms
+        for (center in 0 until n step evalStride) {
+            val lo = (center - halfWinFrames).coerceAtLeast(0)
+            val hi = (center + halfWinFrames).coerceAtMost(n - 1)
+            var count = 0
+            var idx = lo
+            while (idx <= hi) {
+                val v = frameRms[idx]
+                if (v > 1e-6f && count < scratch.size) {
+                    scratch[count++] = v
+                }
+                idx += sampleStep
+            }
+            val threshold = if (count == 0) {
+                globalQuietThresholdRms
+            } else {
+                scratch.sort(0, count)
+                val localFloor = percentileSortedArray(scratch, count, 0.15f)
+                val localSpeech = percentileSortedArray(scratch, count, 0.85f)
+                val minActiveSpeech = max(localFloor * 2.2f, globalSpeechRms * 0.04f)
+                if (localSpeech >= minActiveSpeech) {
+                    max(localSpeech * 0.16f, localFloor * 1.45f)
+                        .coerceAtMost(localSpeech * 0.45f)
+                        .coerceAtLeast(1e-6f)
+                } else {
+                    // Window has no speech (e.g. a >6s silence stretch): keep floor-safe global threshold
+                    // so long pure silence isn't split into noisy fragments.
+                    max(globalQuietThresholdRms, max(globalFloorRms, localFloor) * 1.45f)
+                        .coerceAtMost(globalSpeechRms * 0.45f)
+                        .coerceAtLeast(1e-6f)
+                }
+            }
+            lastComputed = threshold
+            val fillEnd = min(n, center + evalStride)
+            for (k in center until fillEnd) {
+                out[k] = lastComputed
+            }
+        }
+        return out
+    }
+
+    /**
+     * Corrects word start/end boundaries when a transcription timestamp over-extends
+     * across clear leading or trailing silence (>= [WORD_SILENCE_TRIM_MIN_MS]).
+     * Never trims words whose frames do not cross the local speech threshold (protects whispers).
+     */
+    fun correctWordBoundariesFromAudio(
+        analysis: AudioRmsAnalysis,
+        words: List<Word>
+    ): List<Word> {
+        val frames = analysis.frameRms
+        if (frames.isEmpty() || words.isEmpty() || analysis.speechRms <= 0f) return words
+        val frameDur = analysis.frameDurationMs.coerceAtLeast(1L)
+        val clipDur = analysis.clipDurationMs.coerceAtLeast(1L)
+
+        return words.map { w ->
+            if (w.outsideClip || w.endMs <= w.startMs) return@map w
+            val clampedStart = w.startMs.coerceIn(0L, clipDur)
+            val clampedEnd = w.endMs.coerceIn(clampedStart, clipDur)
+            if (clampedEnd - clampedStart <= MIN_CORRECTED_WORD_MS) return@map w
+
+            val firstFrame = (clampedStart / frameDur).toInt().coerceIn(0, frames.lastIndex)
+            val lastFrame = ((clampedEnd - 1L) / frameDur).toInt().coerceIn(firstFrame, frames.lastIndex)
+
+            var firstActive = -1
+            var lastActive = -1
+            for (f in firstFrame..lastFrame) {
+                val threshold = analysis.thresholdAtFrame(f)
+                if (frames[f] > threshold) {
+                    if (firstActive < 0) firstActive = f
+                    lastActive = f
+                }
+            }
+
+            // If no frame clearly exceeds threshold (e.g. very soft whisper), preserve word timing untouched
+            if (firstActive < 0 || lastActive < 0) return@map w
+
+            val leadingSilenceMs = (firstActive - firstFrame) * frameDur
+            val trailingSilenceMs = (lastFrame - lastActive) * frameDur
+
+            var newStart = clampedStart
+            var newEnd = clampedEnd
+            if (leadingSilenceMs >= WORD_SILENCE_TRIM_MIN_MS) {
+                newStart = max(clampedStart, firstActive * frameDur - WORD_BOUNDARY_GUARD_MS)
+            }
+            if (trailingSilenceMs >= WORD_SILENCE_TRIM_MIN_MS) {
+                newEnd = min(clampedEnd, (lastActive + 1L) * frameDur + WORD_BOUNDARY_GUARD_MS)
+            }
+
+            val minKeep = min(clampedEnd - clampedStart, MIN_CORRECTED_WORD_MS)
+            if (newEnd - newStart < minKeep) {
+                w
+            } else if (newStart != w.startMs || newEnd != w.endMs) {
+                w.copy(startMs = newStart, endMs = newEnd)
+            } else {
+                w
+            }
+        }
     }
 
     /**
      * Finds pause cuts from analyzed frames using:
-     * 1) Adaptive speech-relative quiet threshold.
-     * 2) Contiguous quiet stretches > [minPauseMs].
-     * 3) Word-timing safety check: never cut inside any visible word [Word.startMs, Word.endMs].
-     * 4) Safety buffer: keeps [EDGE_PADDING_MS] (~0.15 s) of silence on both sides of every cut.
+     * 1) Local nearby speech/noise-floor adaptive quietness threshold.
+     * 2) Audio-corrected word boundaries so bloated Whisper word spans don't hide real pauses,
+     *    while keeping spoken words completely protected.
+     * 3) Contiguous quiet stretches > [minPauseMs] outside active speech and word spans.
+     * 4) Safety buffer: keeps [EDGE_PADDING_MS] (~0.15 s) of breathing room on both sides of every cut.
      */
     fun detectPauses(
         analysis: AudioRmsAnalysis,
@@ -307,13 +461,12 @@ object PauseDetector {
 
         val frameDur = analysis.frameDurationMs.coerceAtLeast(1L)
         val clipDur = analysis.clipDurationMs.coerceAtLeast(1L)
-        val threshold = analysis.quietThresholdRms
 
-        // 1. Identify contiguous quiet intervals in ms
+        // 1. Identify contiguous quiet intervals in ms using local nearby threshold
         val rawQuietRuns = mutableListOf<LongRange>()
         var runStartFrame = -1
         for (i in frames.indices) {
-            val isQuiet = frames[i] <= threshold
+            val isQuiet = frames[i] <= analysis.thresholdAtFrame(i)
             if (isQuiet && runStartFrame < 0) {
                 runStartFrame = i
             } else if (!isQuiet && runStartFrame >= 0) {
@@ -333,9 +486,10 @@ object PauseDetector {
         }
         if (rawQuietRuns.isEmpty()) return emptyList()
 
-        // 2. Build sorted, merged protected word intervals (never place a cut inside a word)
+        // 2. Correct word boundaries over clear silence before protecting spoken words
+        val correctedWords = correctWordBoundariesFromAudio(analysis, words)
         val protectedWordSpans = mergeRanges(
-            words.asSequence()
+            correctedWords.asSequence()
                 .filter { !it.outsideClip }
                 .map { w ->
                     val s = w.startMs.coerceIn(0L, clipDur)
@@ -346,7 +500,7 @@ object PauseDetector {
                 .toList()
         )
 
-        // 3. Subtract word spans from each quiet run, enforce > minPauseMs, keep 150ms silence each side
+        // 3. Subtract word spans from each quiet run, enforce > minPauseMs, keep breathing room each side
         val results = mutableListOf<DetectedPause>()
         for (quietRun in rawQuietRuns) {
             val safeQuietPieces = subtractProtectedRanges(quietRun, protectedWordSpans)
@@ -393,6 +547,60 @@ object PauseDetector {
     }
 
     /**
+     * Computes contiguous kept source segments inside [[clipStartMs], [clipEndMs]] after
+     * removing clip-relative [cuts], tagging internal cut joins with micro fade durations.
+     */
+    fun computeKeptSegments(
+        clipStartMs: Long,
+        clipEndMs: Long,
+        cuts: List<PauseCutEdit>,
+        joinFadeMs: Long = JOIN_FADE_MS
+    ): List<KeptSegment> {
+        val safeEnd = max(clipEndMs, clipStartMs + 100L)
+        val clipDuration = safeEnd - clipStartMs
+        val normalized = normalizeCuts(cuts)
+            .mapNotNull { cut ->
+                val s = cut.startMs.coerceIn(0L, clipDuration)
+                val e = cut.endMs.coerceIn(s, clipDuration)
+                if (e > s) PauseCutEdit(cut.id, s, e) else null
+            }
+        if (normalized.isEmpty()) {
+            return listOf(KeptSegment(sourceStartMs = clipStartMs, sourceEndMs = safeEnd))
+        }
+
+        val rawSegments = mutableListOf<LongRange>()
+        var cursor = 0L
+        for (cut in normalized) {
+            if (cut.startMs > cursor) {
+                rawSegments.add((clipStartMs + cursor)..(clipStartMs + cut.startMs))
+            }
+            cursor = max(cursor, cut.endMs)
+        }
+        if (cursor < clipDuration) {
+            rawSegments.add((clipStartMs + cursor)..safeEnd)
+        }
+
+        val meaningful = rawSegments.filter { it.last - it.first >= 20L }
+        if (meaningful.isEmpty()) {
+            return listOf(KeptSegment(sourceStartMs = clipStartMs, sourceEndMs = safeEnd))
+        }
+        if (meaningful.size == 1) {
+            val single = meaningful.first()
+            return listOf(KeptSegment(sourceStartMs = single.first, sourceEndMs = single.last))
+        }
+
+        return meaningful.mapIndexed { idx, range ->
+            val maxSafeFade = ((range.last - range.first) / 3L).coerceAtMost(joinFadeMs.coerceAtLeast(0L))
+            KeptSegment(
+                sourceStartMs = range.first,
+                sourceEndMs = range.last,
+                joinFadeInMs = if (idx > 0) maxSafeFade else 0L,
+                joinFadeOutMs = if (idx < meaningful.lastIndex) maxSafeFade else 0L
+            )
+        }
+    }
+
+    /**
      * Shifts caption word timings left to account for removed [cuts] while keeping
      * all original fields intact. Cuts must be in clip-relative milliseconds.
      */
@@ -416,6 +624,109 @@ object PauseDetector {
                     endMs = max(rawNewEnd, minEnd)
                 )
             }
+        }
+    }
+
+    /**
+     * Inverse of [shiftWordsForPauseCuts]: restores words currently in edited timeline back to
+     * clip-relative source timestamps, preserving every manual text, style, key, and emoji edit.
+     */
+    fun unshiftWordsFromPauseCuts(
+        words: List<Word>,
+        cuts: List<PauseCutEdit>
+    ): List<Word> {
+        if (cuts.isEmpty() || words.isEmpty()) return words
+        val normalizedCuts = normalizeCuts(cuts)
+        if (normalizedCuts.isEmpty()) return words
+
+        return words.map { w ->
+            if (w.outsideClip) {
+                w
+            } else {
+                val origStart = editedRelToSourceMs(w.startMs, normalizedCuts)
+                val rawOrigEnd = editedWordEndToSourceMs(w.endMs, origStart, normalizedCuts)
+                val minEnd = if (w.endMs > w.startMs) origStart + 40L else origStart
+                w.copy(
+                    startMs = origStart,
+                    endMs = max(rawOrigEnd, minEnd)
+                )
+            }
+        }
+    }
+
+    fun remapEditedTimestamp(
+        editedMs: Long,
+        oldCuts: List<PauseCutEdit>,
+        newCuts: List<PauseCutEdit>
+    ): Long {
+        val oldNorm = normalizeCuts(oldCuts)
+        val newNorm = normalizeCuts(newCuts)
+        if (oldNorm.isEmpty() && newNorm.isEmpty()) return editedMs.coerceAtLeast(0L)
+        val sourceMs = if (oldNorm.isEmpty()) editedMs.coerceAtLeast(0L) else editedRelToSourceMs(editedMs, oldNorm)
+        return if (newNorm.isEmpty()) sourceMs else sourceRelToEditedMs(sourceMs, newNorm)
+    }
+
+    fun shiftFlashesForPauseCuts(
+        flashes: List<HookFlash>,
+        oldCuts: List<PauseCutEdit>,
+        newCuts: List<PauseCutEdit>,
+        editedDurationSec: Float
+    ): List<HookFlash> {
+        if (flashes.isEmpty()) return flashes
+        val safeMaxSec = editedDurationSec.coerceAtLeast(0.2f)
+        return flashes.map { flash ->
+            val oldStartMs = (flash.startSec * 1000f).toLong().coerceAtLeast(0L)
+            val newStartMs = remapEditedTimestamp(oldStartMs, oldCuts, newCuts)
+            val maxStart = (safeMaxSec - flash.durationSec).coerceAtLeast(0f)
+            flash.copy(startSec = (newStartMs / 1000f).coerceIn(0f, maxStart))
+        }
+    }
+
+    fun shiftHookTitleForPauseCuts(
+        hookTitle: HookTitle,
+        oldCuts: List<PauseCutEdit>,
+        newCuts: List<PauseCutEdit>,
+        editedDurationSec: Float
+    ): HookTitle {
+        val safeMaxSec = editedDurationSec.coerceAtLeast(0.2f)
+        val oldStartMs = (hookTitle.startSec * 1000f).toLong().coerceAtLeast(0L)
+        val newStartSec = (remapEditedTimestamp(oldStartMs, oldCuts, newCuts) / 1000f)
+            .coerceIn(0f, (safeMaxSec - 0.5f).coerceAtLeast(0f))
+        if (hookTitle.durationMode is HookTitleDuration.WholeClip && hookTitle.durationSec == null) {
+            return hookTitle.copy(startSec = newStartSec)
+        }
+        val oldDurSec = hookTitle.durationSec
+            ?: (hookTitle.durationMode as? HookTitleDuration.FirstSeconds)?.seconds?.toFloat()
+            ?: return hookTitle.copy(startSec = newStartSec)
+        val oldEndMs = ((hookTitle.startSec + oldDurSec) * 1000f).toLong().coerceAtLeast(oldStartMs)
+        val newEndMs = remapEditedTimestamp(oldEndMs, oldCuts, newCuts)
+        val newStartMs = (newStartSec * 1000f).toLong()
+        val newDurSec = ((newEndMs - newStartMs).coerceAtLeast(500L) / 1000f)
+            .coerceAtMost((safeMaxSec - newStartSec).coerceAtLeast(0.5f))
+        return if (hookTitle.durationSec != null) {
+            hookTitle.copy(startSec = newStartSec, durationSec = newDurSec)
+        } else {
+            hookTitle.copy(
+                startSec = newStartSec,
+                durationMode = HookTitleDuration.FirstSeconds(seconds = newDurSec.roundToInt().coerceAtLeast(1))
+            )
+        }
+    }
+
+    fun shiftTextCardsForPauseCuts(
+        cards: List<TextCard>,
+        oldCuts: List<PauseCutEdit>,
+        newCuts: List<PauseCutEdit>,
+        editedDurationMs: Long
+    ): List<TextCard> {
+        if (cards.isEmpty()) return cards
+        val safeMaxMs = editedDurationMs.coerceAtLeast(200L)
+        return cards.map { card ->
+            val newStart = remapEditedTimestamp(card.startMs, oldCuts, newCuts)
+                .coerceIn(0L, (safeMaxMs - 200L).coerceAtLeast(0L))
+            val newEnd = remapEditedTimestamp(card.startMs + card.durationMs, oldCuts, newCuts)
+                .coerceIn(newStart + 200L, safeMaxMs)
+            card.copy(startMs = newStart, durationMs = (newEnd - newStart).coerceAtLeast(200L))
         }
     }
 
@@ -449,6 +760,22 @@ object PauseDetector {
         var src = editedRelMs.coerceAtLeast(0L)
         for (cut in sorted) {
             if (src >= cut.startMs) {
+                src += cut.durationMs
+            } else {
+                break
+            }
+        }
+        return src
+    }
+
+    private fun editedWordEndToSourceMs(
+        editedEndMs: Long,
+        origStartMs: Long,
+        sortedCuts: List<PauseCutEdit>
+    ): Long {
+        var src = editedEndMs.coerceAtLeast(0L)
+        for (cut in sortedCuts) {
+            if (src > cut.startMs || (src == cut.startMs && origStartMs >= cut.startMs)) {
                 src += cut.durationMs
             } else {
                 break
@@ -517,6 +844,17 @@ object PauseDetector {
         val pos = clamped * (sorted.size - 1)
         val lo = pos.toInt().coerceIn(0, sorted.lastIndex)
         val hi = (lo + 1).coerceIn(0, sorted.lastIndex)
+        val t = pos - lo
+        return sorted[lo] + (sorted[hi] - sorted[lo]) * t
+    }
+
+    private fun percentileSortedArray(sorted: FloatArray, count: Int, fraction: Float): Float {
+        if (count <= 0) return 0f
+        if (count == 1) return sorted[0]
+        val clamped = fraction.coerceIn(0f, 1f)
+        val pos = clamped * (count - 1)
+        val lo = pos.toInt().coerceIn(0, count - 1)
+        val hi = (lo + 1).coerceIn(0, count - 1)
         val t = pos - lo
         return sorted[lo] + (sorted[hi] - sorted[lo]) * t
     }

@@ -18,6 +18,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.BookmarkBorder
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -84,6 +86,7 @@ import com.example.ui.theme.DividerColor
 import com.example.ui.theme.ErrorRed
 import com.example.ui.theme.Ground
 import com.example.ui.theme.OnAccent
+import com.example.ui.theme.OnError
 import com.example.ui.theme.Surface
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
@@ -293,6 +296,8 @@ fun ClipFarmApp(
                     var showConfirmDiscardDialog by remember { mutableStateOf(false) }
                     var showEditorOverflowMenu by remember { mutableStateOf(false) }
                     var showSaveTemplateDialog by remember { mutableStateOf(false) }
+                    var layoutShowSafeZones by remember { mutableStateOf(false) }
+                    var layoutShowRecipeDialog by remember { mutableStateOf(false) }
                     val videoTemplates by viewModel.videoTemplates.collectAsState()
 
                     LaunchedEffect(job?.id) {
@@ -301,6 +306,7 @@ fun ClipFarmApp(
                             showConfirmDiscardDialog = false
                             showEditorOverflowMenu = false
                             showSaveTemplateDialog = false
+                            layoutShowRecipeDialog = false
                         }
                     }
 
@@ -322,12 +328,15 @@ fun ClipFarmApp(
                     }
 
                     val showWizardBottomBar = currentStep != WizardStep.EXPORT &&
+                        currentStep != WizardStep.CAPTIONS &&
+                        currentStep != WizardStep.HOOK &&
                         !(currentStep == WizardStep.LAYOUT && layoutGestureHudActive)
 
                     Scaffold(
                         modifier = Modifier.fillMaxSize(),
                         snackbarHost = { SnackbarHost(snackbarHostState) },
                         topBar = {
+                            if (currentStep != WizardStep.CAPTIONS && currentStep != WizardStep.HOOK) {
                             WizardStepBar(
                                 title = currentStep.title,
                                 stepIndex = stepNumber,
@@ -394,6 +403,79 @@ fun ClipFarmApp(
                                                     onDismissRequest = { showEditorOverflowMenu = false },
                                                     containerColor = Raised
                                                 ) {
+                                                    val activeMenuJob = job
+                                                    if (currentStep == WizardStep.LAYOUT && activeMenuJob != null) {
+                                                        DropdownMenuItem(
+                                                            text = {
+                                                                Text(
+                                                                    text = if (layoutShowSafeZones) "Safe zones (On)" else "Safe zones",
+                                                                    color = if (layoutShowSafeZones) Accent else TextPrimary
+                                                                )
+                                                            },
+                                                            trailingIcon = if (layoutShowSafeZones) {
+                                                                {
+                                                                    Icon(
+                                                                        imageVector = Icons.Default.Check,
+                                                                        contentDescription = "Safe zones enabled",
+                                                                        tint = Accent,
+                                                                        modifier = Modifier.size(18.dp)
+                                                                    )
+                                                                }
+                                                            } else null,
+                                                            onClick = {
+                                                                layoutShowSafeZones = !layoutShowSafeZones
+                                                                showEditorOverflowMenu = false
+                                                            },
+                                                            modifier = Modifier.testTag("layout_safe_zones_toggle")
+                                                        )
+                                                        DropdownMenuItem(
+                                                            text = {
+                                                                Text(
+                                                                    text = "Recipe",
+                                                                    color = TextPrimary
+                                                                )
+                                                            },
+                                                            trailingIcon = {
+                                                                Icon(
+                                                                    imageVector = Icons.Default.BookmarkBorder,
+                                                                    contentDescription = "Open recipes",
+                                                                    tint = Accent,
+                                                                    modifier = Modifier.size(18.dp)
+                                                                )
+                                                            },
+                                                            onClick = {
+                                                                showEditorOverflowMenu = false
+                                                                layoutShowRecipeDialog = true
+                                                            },
+                                                            modifier = Modifier.testTag("layout_recipe_button")
+                                                        )
+                                                        if (activeMenuJob.clips.size > 1 && !activeMenuJob.isBatch) {
+                                                            val applyAll = activeMenuJob.layoutApplyToAllClips
+                                                            DropdownMenuItem(
+                                                                text = {
+                                                                    Text(
+                                                                        text = if (applyAll) "Apply to all clips (On)" else "Apply to all clips",
+                                                                        color = if (applyAll) Accent else TextPrimary
+                                                                    )
+                                                                },
+                                                                trailingIcon = if (applyAll) {
+                                                                    {
+                                                                        Icon(
+                                                                            imageVector = Icons.Default.Check,
+                                                                            contentDescription = "Apply to all clips enabled",
+                                                                            tint = Accent,
+                                                                            modifier = Modifier.size(18.dp)
+                                                                        )
+                                                                    }
+                                                                } else null,
+                                                                onClick = {
+                                                                    viewModel.toggleLayoutApplyToAllClips(!applyAll)
+                                                                    showEditorOverflowMenu = false
+                                                                },
+                                                                modifier = Modifier.testTag("layout_apply_all_switch")
+                                                            )
+                                                        }
+                                                    }
                                                     DropdownMenuItem(
                                                         text = {
                                                             Text(
@@ -419,6 +501,7 @@ fun ClipFarmApp(
                                     { viewModel.saveSharpnessTestFrame() }
                                 } else null
                             )
+                            }
                         },
                         bottomBar = {
                             if (showWizardBottomBar) {
@@ -479,13 +562,44 @@ fun ClipFarmApp(
                                     ClipScreen(viewModel = viewModel)
                                 }
                                 composable(WizardStep.CAPTIONS.id) {
-                                    CaptionsScreen(viewModel = viewModel)
+                                    CaptionsScreen(
+                                        viewModel = viewModel,
+                                        onBack = {
+                                            if (isBatchClipEdit) {
+                                                viewModel.returnToBatchScreen()
+                                            } else {
+                                                viewModel.prevStep()
+                                            }
+                                        },
+                                        onClose = if (isBatchClipEdit) null else requestLeaveWizard,
+                                        onContinue = { viewModel.nextStep() },
+                                        onSaveAsTemplate = { showSaveTemplateDialog = true },
+                                        isBatchClipEdit = isBatchClipEdit
+                                    )
                                 }
                                 composable(WizardStep.LAYOUT.id) {
-                                    LayoutScreen(viewModel = viewModel)
+                                    LayoutScreen(
+                                        viewModel = viewModel,
+                                        showSafeZones = layoutShowSafeZones,
+                                        showRecipeDialog = layoutShowRecipeDialog,
+                                        onDismissRecipeDialog = { layoutShowRecipeDialog = false }
+                                    )
                                 }
                                 composable(WizardStep.HOOK.id) {
-                                    HookScreen(viewModel = viewModel)
+                                    HookScreen(
+                                        viewModel = viewModel,
+                                        onBack = { viewModel.prevStep() },
+                                        onClose = if (isBatchClipEdit) null else requestLeaveWizard,
+                                        onNext = {
+                                            if (isBatchClipEdit) {
+                                                viewModel.returnToBatchScreen()
+                                            } else {
+                                                viewModel.nextStep()
+                                            }
+                                        },
+                                        onSaveAsTemplate = { showSaveTemplateDialog = true },
+                                        isBatchClipEdit = isBatchClipEdit
+                                    )
                                 }
                                 composable(WizardStep.EXPORT.id) {
                                     OutputScreen(viewModel = viewModel)
@@ -599,7 +713,7 @@ fun ClipFarmApp(
                                     },
                                     colors = ButtonDefaults.buttonColors(
                                         containerColor = ErrorRed,
-                                        contentColor = TextPrimary
+                                        contentColor = OnError
                                     ),
                                     shape = RoundedCornerShape(12.dp),
                                     modifier = Modifier

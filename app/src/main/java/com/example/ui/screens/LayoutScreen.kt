@@ -4,13 +4,16 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -25,34 +28,33 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.BlurOn
-import androidx.compose.material.icons.filled.BookmarkBorder
-import androidx.compose.material.icons.filled.CenterFocusStrong
 import androidx.compose.material.icons.filled.Flip
+import androidx.compose.material.icons.filled.HighQuality
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Rotate90DegreesCw
+import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -66,9 +68,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.nativeCanvas
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -76,9 +81,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.domain.caption.BuiltInTemplates
 import com.example.domain.caption.CaptionRenderer
+import com.example.domain.layout.SharpnessAssessment
 import com.example.domain.layout.SharpnessMeter
+import com.example.domain.layout.SharpnessRating
 import com.example.domain.layout.SharpnessTipAction
 import com.example.domain.model.Background
+import com.example.domain.model.ColorAdjustments
 import com.example.domain.model.ColorPreset
 import com.example.domain.model.VideoWindow
 import com.example.domain.model.toCanvasLayout
@@ -89,8 +97,9 @@ import com.example.ui.components.AspectRatioSelector
 import com.example.ui.components.CaptionsStatusBanner
 import com.example.ui.components.DesignSystemSlider
 import com.example.ui.components.LayoutPreviewFrame
-import com.example.ui.components.SharpnessBadge
 import com.example.ui.theme.Accent
+import com.example.ui.theme.AccentYellow
+import com.example.ui.theme.AppMotion
 import com.example.ui.theme.DividerColor
 import com.example.ui.theme.ErrorRed
 import com.example.ui.theme.Ground
@@ -105,6 +114,7 @@ import com.example.util.BackgroundStorageHelper
 import com.example.util.computeCanvasPlacement
 import com.example.util.normalizeQuarterRotation
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private val COLOR_PRESET_SWATCHES = listOf(
@@ -122,12 +132,43 @@ private val COLOR_PRESET_SWATCHES = listOf(
     0xFF14B8A6L
 )
 
+private enum class LayoutTrayTab(val label: String) {
+    RATIO("Ratio"),
+    BACKGROUND("Background"),
+    ADJUST("Adjust"),
+    COLOR("Color")
+}
+
+private enum class ColorAdjustmentChannel(
+    val label: String,
+    val sliderTestTag: String,
+    val hint: String?
+) {
+    BRIGHTNESS("Brightness", "layout_color_brightness_slider", null),
+    CONTRAST("Contrast", "layout_color_contrast_slider", null),
+    SATURATION("Saturation", "layout_color_saturation_slider", null),
+    TEMPERATURE(
+        "Temperature",
+        "layout_color_warmth_slider",
+        "Temperature: cooler (blue) ↔ warmer (orange)"
+    ),
+    TINT(
+        "Tint",
+        "layout_color_tint_slider",
+        "Tint: green ↔ magenta"
+    )
+}
+
 @Composable
 fun LayoutScreen(
     viewModel: MainViewModel,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    showSafeZones: Boolean = false,
+    showRecipeDialog: Boolean = false,
+    onDismissRecipeDialog: () -> Unit = {}
 ) {
     val context = LocalContext.current
+    val animationsEnabled = AppMotion.rememberAnimationsEnabled()
     val job by viewModel.currentJob.collectAsState()
     val isPlaying by viewModel.clipPlayer.isPlaying.collectAsState()
     val currentPositionMs by viewModel.clipPlayer.currentPositionMs.collectAsState()
@@ -139,7 +180,6 @@ fun LayoutScreen(
     val currentJob = job ?: return
 
     val settings = currentJob.settings
-    val showApplyAllSwitch = currentJob.clips.size > 1 && !currentJob.isBatch
     val applyToAllClips = currentJob.layoutApplyToAllClips
     val activeClip = currentJob.clips.find { it.id == currentJob.activeClipId } ?: currentJob.clips.firstOrNull()
     val rawActiveLayout = if (applyToAllClips) {
@@ -154,14 +194,20 @@ fun LayoutScreen(
             activeClip?.colorOverride ?: settings.colorAdjustments
         }
     }
-    val canvasLayout = remember(rawActiveLayout) { rawActiveLayout.toCanvasLayout() }
-    val window = canvasLayout.window
-    val background = canvasLayout.background
-
     val aspect = settings.aspect
     val outDims = remember(settings.resolution, aspect) {
         SharpnessMeter.outputDimensions(settings.resolution, aspect)
     }
+    val canvasLayout = remember(rawActiveLayout, currentJob.sourceWidth, currentJob.sourceHeight, outDims) {
+        rawActiveLayout.toCanvasLayout(
+            srcW = currentJob.sourceWidth,
+            srcH = currentJob.sourceHeight,
+            dstW = outDims.first,
+            dstH = outDims.second
+        )
+    }
+    val window = canvasLayout.window
+    val background = canvasLayout.background
     val placement = remember(window, currentJob.sourceWidth, currentJob.sourceHeight, outDims) {
         computeCanvasPlacement(
             window = window,
@@ -186,11 +232,12 @@ fun LayoutScreen(
         )
     }
 
-    var showSafeZones by remember { mutableStateOf(false) }
+    var activeTrayTab by remember { mutableStateOf<LayoutTrayTab?>(null) }
+    var selectedColorChannel by remember { mutableStateOf(ColorAdjustmentChannel.BRIGHTNESS) }
+    var showSharpnessDialog by remember { mutableStateOf(false) }
     var showColorPicker by remember { mutableStateOf(false) }
     var colorPickerHexInput by remember { mutableStateOf("#171915") }
     var imageDownscaleNotice by remember { mutableStateOf<String?>(null) }
-    var showRecipeDialog by remember { mutableStateOf(false) }
     var recipeNameInput by remember { mutableStateOf("") }
 
     fun pushCanvasUpdate(
@@ -281,6 +328,12 @@ fun LayoutScreen(
         }
     }
 
+    val activeColorError = layoutFallbackMessage ?: videoEffectsError
+    val isCenteredAndFitted =
+        window.scale <= 1.005f &&
+            abs(window.panX - 0.5f) <= 0.005f &&
+            abs(window.panY - 0.5f) <= 0.005f
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -288,6 +341,7 @@ fun LayoutScreen(
             .testTag("layout_screen"),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
+        // Always-visible status & error banners (outside tabs so errors are never hidden)
         if (!layoutGestureHudActive) {
             CaptionsStatusBanner(
                 state = clipTranscriptionState,
@@ -298,132 +352,49 @@ fun LayoutScreen(
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 2.dp)
             )
+        }
 
-            // TOP BAR: Apply to all clips switch (conditional) + Safe zones + Recipe + Hold to compare
+        if (!activeColorError.isNullOrBlank()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                    .padding(horizontal = 16.dp, vertical = 2.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(ErrorRed.copy(alpha = 0.14f))
+                    .border(1.dp, ErrorRed.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
+                    .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp)
+                    .testTag("layout_color_error_banner"),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                if (showApplyAllSwitch) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier
-                            .defaultMinSize(minHeight = 48.dp)
-                            .clickable { viewModel.toggleLayoutApplyToAllClips(!applyToAllClips) }
-                    ) {
-                        Text(
-                            text = "Apply to all clips",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = if (applyToAllClips) Accent else TextSecondary
-                        )
-                        Switch(
-                            checked = applyToAllClips,
-                            onCheckedChange = { all -> viewModel.toggleLayoutApplyToAllClips(all) },
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = Ground,
-                                checkedTrackColor = Accent,
-                                uncheckedThumbColor = TextSecondary,
-                                uncheckedTrackColor = Raised
-                            ),
-                            modifier = Modifier.testTag("layout_apply_all_switch")
-                        )
-                    }
-                } else {
-                    Spacer(Modifier.size(1.dp))
-                }
-
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.horizontalScroll(rememberScrollState())
+                Text(
+                    text = activeColorError,
+                    fontSize = 12.sp,
+                    color = ErrorRed,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(
+                    onClick = { viewModel.clearLayoutFallbackMessage() },
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("layout_color_error_dismiss")
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .defaultMinSize(minHeight = 48.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(if (isHoldToCompare) Accent else Surface)
-                            .border(
-                                width = 1.dp,
-                                color = if (isHoldToCompare) Accent else DividerColor,
-                                shape = RoundedCornerShape(12.dp)
-                            )
-                            .pointerInput(Unit) {
-                                awaitEachGesture {
-                                    awaitFirstDown(requireUnconsumed = false)
-                                    viewModel.setColorHoldToCompare(true)
-                                    try {
-                                        waitForUpOrCancellation()
-                                    } finally {
-                                        viewModel.setColorHoldToCompare(false)
-                                    }
-                                }
-                            }
-                            .padding(horizontal = 12.dp, vertical = 8.dp)
-                            .testTag("layout_hold_to_compare_button"),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = "Hold to compare",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (isHoldToCompare) OnAccent else TextPrimary
-                        )
-                    }
-
-                    Box(
-                        modifier = Modifier
-                            .defaultMinSize(minHeight = 48.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (showSafeZones) Accent.copy(alpha = 0.2f) else Raised)
-                            .clickable { showSafeZones = !showSafeZones }
-                            .padding(horizontal = 10.dp, vertical = 7.dp)
-                            .testTag("layout_safe_zones_toggle"),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = "Safe zones",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = if (showSafeZones) Accent else TextSecondary
-                        )
-                    }
-
-                    Box(
-                        modifier = Modifier
-                            .defaultMinSize(minHeight = 48.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(Raised)
-                            .clickable { showRecipeDialog = true }
-                            .padding(horizontal = 10.dp, vertical = 7.dp)
-                            .testTag("layout_recipe_button"),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.BookmarkBorder,
-                                contentDescription = "Recipes",
-                                tint = Accent,
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Text("Recipe", fontSize = 12.sp, color = TextPrimary)
-                        }
-                    }
+                    Text(
+                        text = "Dismiss",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = ErrorRed
+                    )
                 }
             }
         }
 
-        // FIXED PREVIEW SECTION (~60% normally, expands in gesture HUD)
+        // PREVIEW AREA — fills all remaining space; tray never overlaps it
         Column(
             modifier = Modifier
-                .weight(if (layoutGestureHudActive) 1f else 0.58f)
+                .weight(1f)
                 .fillMaxWidth(),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
@@ -446,11 +417,6 @@ fun LayoutScreen(
                 val realWords = remember(activeClip?.id, activeClip?.words) {
                     activeClip?.words?.filter { !it.outsideClip }.orEmpty()
                 }
-                val isCenteredAndFitted =
-                    window.scale <= 1.005f &&
-                        kotlin.math.abs(window.panX - 0.5f) <= 0.005f &&
-                        kotlin.math.abs(window.panY - 0.5f) <= 0.005f
-
                 var sampledLuminance by remember(activeClip?.id) { mutableStateOf<Float?>(null) }
                 val activeOverrides = activeClip?.captionStyleOverrides ?: currentJob.captionStyleOverrides ?: settings.captionStyleOverrides
                 val resolvedAutoContrast = activeOverrides.autoContrast ?: settings.captionSettings.autoContrast
@@ -483,6 +449,7 @@ fun LayoutScreen(
                     onSampledLuminance = { sampledLuminance = it },
                     colorAdjustments = activeColor,
                     colorCompareOff = isHoldToCompare,
+                    onHoldToCompareChanged = { held -> viewModel.setColorHoldToCompare(held) },
                     flashes = activeClip?.hookFlashes.orEmpty(),
                     previewEditedTimeMs = if (activeClip != null) {
                         PauseDetector.sourceRelToEditedMs(
@@ -492,7 +459,6 @@ fun LayoutScreen(
                     } else 0L,
                     modifier = Modifier.fillMaxSize()
                 ) {
-                    // Captions & Hook overlay
                     val hasActiveHook = activeClip?.hookTitle?.enabled == true && activeClip.hookTitle.text.isNotBlank()
                     if (((settings.captionSettings.enabled && realWords.isNotEmpty()) || hasActiveHook) && !layoutGestureHudActive) {
                         val resolvedTemplateId = activeOverrides.templateId ?: settings.captionSettings.templateId
@@ -523,7 +489,6 @@ fun LayoutScreen(
                     }
 
                     if (layoutGestureHudActive) {
-                        // Top-left live lime zoom pill ("1.42×")
                         Box(
                             modifier = Modifier
                                 .align(Alignment.TopStart)
@@ -541,7 +506,24 @@ fun LayoutScreen(
                             )
                         }
 
-                        // Bottom-center cover-fill pill ("Fills frame at X×")
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(10.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Ground.copy(alpha = 0.85f))
+                                .border(1.dp, DividerColor, RoundedCornerShape(8.dp))
+                                .padding(horizontal = 9.dp, vertical = 4.dp)
+                                .testTag("layout_hud_sharpness_badge")
+                        ) {
+                            Text(
+                                text = "${sharpness.rating.label} ${String.format(Locale.US, "%.1f×", sharpness.upscaleFactor)}",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = sharpnessRatingColor(sharpness.rating)
+                            )
+                        }
+
                         Box(
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
@@ -560,7 +542,7 @@ fun LayoutScreen(
                             )
                         }
                     } else {
-                        // Live aspect & output resolution badge (TopStart)
+                        // Resolution badge kept on preview (TopStart)
                         Box(
                             modifier = Modifier
                                 .align(Alignment.TopStart)
@@ -585,7 +567,7 @@ fun LayoutScreen(
                                     .align(Alignment.BottomCenter)
                                     .padding(bottom = 10.dp)
                                     .clip(RoundedCornerShape(8.dp))
-                                    .background(Ground.copy(alpha = 0.86f))
+                                    .background(Ground.copy(alpha = 0.88f))
                                     .border(1.dp, Accent.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
                                     .padding(horizontal = 10.dp, vertical = 4.dp)
                                     .testTag("layout_comparing_original_badge")
@@ -598,67 +580,34 @@ fun LayoutScreen(
                                 )
                             }
                         }
-
-                        // Small Reset button to return video to fitted & centered (TopEnd, 48dp touch area)
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                                .clickable { resetToFittedCentered() }
-                                .padding(6.dp)
-                                .testTag("layout_reset_button"),
-                            contentAlignment = Alignment.TopEnd
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(Ground.copy(alpha = 0.82f))
-                                    .border(
-                                        width = 1.dp,
-                                        color = if (isCenteredAndFitted) DividerColor else Accent.copy(alpha = 0.6f),
-                                        shape = RoundedCornerShape(8.dp)
-                                    )
-                                    .padding(horizontal = 7.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(3.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.RestartAlt,
-                                    contentDescription = "Reset video position and zoom",
-                                    tint = if (isCenteredAndFitted) TextSecondary else Accent,
-                                    modifier = Modifier.size(12.dp)
-                                )
-                                Text(
-                                    text = "Reset",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = if (isCenteredAndFitted) TextSecondary else Accent
-                                )
-                            }
-                        }
                     }
                 }
             }
 
+            // Compact bottom-of-preview action strip: Sharpness badge (left) + Reset (right)
             if (!layoutGestureHudActive) {
-                SharpnessBadge(
-                    assessment = sharpness,
-                    onAction = { action ->
-                        when (action) {
-                            SharpnessTipAction.ResetToFitted -> resetToFittedCentered()
-                            SharpnessTipAction.SwitchToFitBlur,
-                            SharpnessTipAction.SwitchToSplit -> resetToFittedCentered()
-                        }
-                    },
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 4.dp)
-                )
+                        .padding(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CompactSharpnessPill(
+                        assessment = sharpness,
+                        onClick = { showSharpnessDialog = true }
+                    )
+
+                    PreviewResetPill(
+                        isCenteredAndFitted = isCenteredAndFitted,
+                        onClick = { resetToFittedCentered() }
+                    )
+                }
             }
         }
 
         if (layoutGestureHudActive) {
-            // ACTIVE GESTURE HUD FOOTER: Hint + Reset & Done
+            // Active Gesture HUD Footer: Hint + Reset & Done
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -720,621 +669,284 @@ fun LayoutScreen(
                 }
             }
         } else {
-            // SCROLLABLE CONTROLS PANEL (~42% screen height)
-            Box(
-                modifier = Modifier
-                    .weight(0.42f)
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
-                    .background(Surface)
-                    .padding(horizontal = 16.dp, vertical = 12.dp)
+            // Collapsible Tray (sits in the Column below the preview — never covers it)
+            AnimatedVisibility(
+                visible = activeTrayTab != null,
+                enter = if (animationsEnabled) {
+                    expandVertically(tween(180)) + fadeIn(tween(150))
+                } else {
+                    expandVertically(tween(0))
+                },
+                exit = if (animationsEnabled) {
+                    shrinkVertically(tween(160)) + fadeOut(tween(120))
+                } else {
+                    shrinkVertically(tween(0))
+                }
             ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    // 1. Aspect Ratio Selector
-                    AspectRatioSelector(
-                        selectedAspect = aspect,
-                        onSelectAspect = { chosen -> viewModel.updateAspect(chosen) }
-                    )
-
-                    // 2. Background Selector (None / Blur / Image / Color)
-                    Column(
+                val tab = activeTrayTab
+                if (tab != null) {
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .testTag("layout_background_section"),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            text = "Background",
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = TextSecondary
-                        )
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            CanvasBackgroundTile(
-                                label = "None",
-                                isSelected = background is Background.None,
-                                onClick = { pushCanvasUpdate(newBackground = Background.None) },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("bg_tile_none")
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .background(Color.Black),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Block,
-                                        contentDescription = "No background",
-                                        tint = if (background is Background.None) Accent else TextSecondary,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                            }
-
-                            CanvasBackgroundTile(
-                                label = "Blur",
-                                isSelected = background is Background.Blur,
-                                onClick = {
-                                    val curStrength = (background as? Background.Blur)?.strength ?: 0.6f
-                                    pushCanvasUpdate(newBackground = Background.Blur(curStrength))
-                                },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("bg_tile_blur")
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .background(Color(0xFF1F242D)),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.BlurOn,
-                                        contentDescription = "Blurred video background",
-                                        tint = if (background is Background.Blur) Accent else TextSecondary,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                }
-                            }
-
-                            CanvasBackgroundTile(
-                                label = "Image",
-                                isSelected = background is Background.Image,
-                                onClick = { launchImagePicker() },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("bg_tile_image")
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .background(Raised),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = if (background is Background.Image) Icons.Default.Image else Icons.Default.Add,
-                                        contentDescription = "Pick background image",
-                                        tint = if (background is Background.Image) Accent else TextSecondary,
-                                        modifier = Modifier.size(19.dp)
-                                    )
-                                }
-                            }
-
-                            CanvasBackgroundTile(
-                                label = "Color",
-                                isSelected = background is Background.Color,
-                                onClick = {
-                                    if (background is Background.Color) {
-                                        colorPickerHexInput = String.format("#%06X", (0xFFFFFFL and background.argb))
-                                        showColorPicker = true
-                                    } else {
-                                        pushCanvasUpdate(newBackground = Background.Color(0xFF171915L))
-                                    }
-                                },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("bg_tile_color")
-                            ) {
-                                val col = (background as? Background.Color)?.argb ?: 0xFF171915L
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .background(Color(col)),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Palette,
-                                        contentDescription = "Solid color background",
-                                        tint = if (col == 0xFFFFFFFFL) Color.Black else Color.White.copy(alpha = 0.85f),
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                            }
-                        }
-
-                        when (val bg = background) {
-                            is Background.None -> Unit
-
-                            is Background.Blur -> {
-                                DesignSystemSlider(
-                                    label = "Blur",
-                                    value = bg.strength * 100f,
-                                    onValueChange = { pct ->
-                                        pushCanvasUpdate(newBackground = bg.copy(strength = (pct / 100f).coerceIn(0f, 1f)))
-                                    },
-                                    valueRange = 0f..100f,
-                                    valueText = "${(bg.strength * 100f).roundToInt()}",
-                                    modifier = Modifier.testTag("layout_blur_strength_slider")
-                                )
-                            }
-
-                            is Background.Image -> {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Button(
-                                        onClick = { launchImagePicker() },
-                                        colors = ButtonDefaults.buttonColors(containerColor = Raised, contentColor = TextPrimary),
-                                        shape = RoundedCornerShape(10.dp),
-                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                        modifier = Modifier
-                                            .height(40.dp)
-                                            .testTag("bg_image_replace_button")
-                                    ) {
-                                        Text("Replace image", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                                    }
-                                    Button(
-                                        onClick = { pushCanvasUpdate(newBackground = Background.None) },
-                                        colors = ButtonDefaults.buttonColors(containerColor = Raised, contentColor = ErrorRed),
-                                        shape = RoundedCornerShape(10.dp),
-                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                        modifier = Modifier.height(40.dp)
-                                    ) {
-                                        Text("Remove", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                                    }
-                                }
-
-                                DesignSystemSlider(
-                                    label = "Blur",
-                                    value = bg.blur * 100f,
-                                    onValueChange = { pct ->
-                                        pushCanvasUpdate(newBackground = bg.copy(blur = (pct / 100f).coerceIn(0f, 1f)))
-                                    },
-                                    valueRange = 0f..100f,
-                                    valueText = "${(bg.blur * 100f).roundToInt()}",
-                                    modifier = Modifier.testTag("layout_image_blur_slider")
-                                )
-
-                                imageDownscaleNotice?.let { notice ->
-                                    Text(text = notice, fontSize = 11.sp, color = TextSecondary)
-                                }
-                            }
-
-                            is Background.Color -> {
-                                LazyRow(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .testTag("layout_color_swatches_row"),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    items(COLOR_PRESET_SWATCHES) { argb ->
-                                        val isChosen = bg.argb == argb
-                                        Box(
-                                            modifier = Modifier
-                                                .size(36.dp)
-                                                .clip(CircleShape)
-                                                .background(Color(argb))
-                                                .border(
-                                                    width = if (isChosen) 2.5.dp else 1.dp,
-                                                    color = if (isChosen) Accent else DividerColor,
-                                                    shape = CircleShape
-                                                )
-                                                .clickable {
-                                                    pushCanvasUpdate(newBackground = Background.Color(argb))
-                                                }
-                                                .testTag("color_swatch_${argb.toString(16)}")
-                                        )
-                                    }
-                                    item {
-                                        Box(
-                                            modifier = Modifier
-                                                .height(36.dp)
-                                                .clip(RoundedCornerShape(18.dp))
-                                                .background(Raised)
-                                                .border(1.dp, DividerColor, RoundedCornerShape(18.dp))
-                                                .clickable {
-                                                    colorPickerHexInput = String.format("#%06X", (0xFFFFFFL and bg.argb))
-                                                    showColorPicker = true
-                                                }
-                                                .padding(horizontal = 12.dp)
-                                                .testTag("layout_custom_color_button"),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Text("Custom #", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
-                                        }
-                                    }
-                                }
-                            }
-
-                            is Background.Gradient -> {
-                                Text(
-                                    text = "Custom gradient background",
-                                    fontSize = 12.sp,
-                                    color = TextSecondary
-                                )
-                            }
-                        }
-                    }
-
-                    // 3. Corners slider (0..40 dp)
-                    DesignSystemSlider(
-                        label = "Corners",
-                        value = window.cornerRadiusDp.coerceIn(0f, 40f),
-                        onValueChange = { c ->
-                            pushCanvasUpdate(newWindow = window.copy(cornerRadiusDp = c.coerceIn(0f, 40f)))
-                        },
-                        valueRange = 0f..40f,
-                        valueText = "${window.cornerRadiusDp.toInt()} dp",
-                        modifier = Modifier.testTag("layout_corners_slider")
-                    )
-
-                    // 5. Rotate 90° & Flip horizontal buttons
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        val rotDeg = normalizeQuarterRotation(window.rotationDeg)
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(if (rotDeg != 0) Accent.copy(alpha = 0.16f) else Raised)
-                                .border(
-                                    width = if (rotDeg != 0) 1.5.dp else 1.dp,
-                                    color = if (rotDeg != 0) Accent else DividerColor,
-                                    shape = RoundedCornerShape(12.dp)
-                                )
-                                .clickable {
-                                    val nextRot = (rotDeg + 90) % 360
-                                    val candidate = window.copy(rotationDeg = nextRot)
-                                    val nextPlacement = computeCanvasPlacement(
-                                        window = candidate,
-                                        srcW = currentJob.sourceWidth,
-                                        srcH = currentJob.sourceHeight,
-                                        dstW = outDims.first,
-                                        dstH = outDims.second
-                                    )
-                                    pushCanvasUpdate(
-                                        newWindow = candidate.copy(
-                                            scale = nextPlacement.clampedScale,
-                                            panX = nextPlacement.clampedCenterNormX,
-                                            panY = nextPlacement.clampedCenterNormY
-                                        )
-                                    )
-                                }
-                                .testTag("layout_rotate_90_button"),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Rotate90DegreesCw,
-                                    contentDescription = "Rotate video 90 degrees",
-                                    tint = if (rotDeg != 0) Accent else TextPrimary,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Text(
-                                    text = if (rotDeg == 0) "Rotate 90°" else "Rotate ($rotDeg°)",
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = if (rotDeg != 0) Accent else TextPrimary
-                                )
-                            }
-                        }
-
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(if (window.flipHorizontal) Accent.copy(alpha = 0.16f) else Raised)
-                                .border(
-                                    width = if (window.flipHorizontal) 1.5.dp else 1.dp,
-                                    color = if (window.flipHorizontal) Accent else DividerColor,
-                                    shape = RoundedCornerShape(12.dp)
-                                )
-                                .clickable {
-                                    pushCanvasUpdate(
-                                        newWindow = window.copy(flipHorizontal = !window.flipHorizontal)
-                                    )
-                                }
-                                .testTag("layout_flip_horizontal_button"),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Flip,
-                                    contentDescription = "Flip video horizontal",
-                                    tint = if (window.flipHorizontal) Accent else TextPrimary,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Text(
-                                    text = "Flip horizontal",
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = if (window.flipHorizontal) Accent else TextPrimary
-                                )
-                            }
-                        }
-                    }
-
-                    // 6. Color section (Presets + Brightness, Contrast, Saturation, Temperature, Tint + Reset + Apply to all clips)
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
+                            .padding(horizontal = 12.dp, vertical = 4.dp)
+                            .clip(RoundedCornerShape(18.dp))
                             .background(Surface)
-                            .border(1.dp, DividerColor, RoundedCornerShape(16.dp))
-                            .padding(horizontal = 14.dp, vertical = 12.dp)
-                            .testTag("layout_color_section"),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                            .border(1.dp, DividerColor, RoundedCornerShape(18.dp))
+                            .padding(horizontal = 14.dp, vertical = 10.dp)
+                            .testTag("layout_active_tray")
                     ) {
-                        val activeColorError = layoutFallbackMessage ?: videoEffectsError
-                        if (!activeColorError.isNullOrBlank()) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(ErrorRed.copy(alpha = 0.14f))
-                                    .border(1.dp, ErrorRed.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
-                                    .padding(horizontal = 10.dp, vertical = 8.dp)
-                                    .testTag("layout_color_error_banner"),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = activeColorError,
-                                    fontSize = 12.sp,
-                                    color = ErrorRed,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                TextButton(
-                                    onClick = { viewModel.clearLayoutFallbackMessage() },
-                                    modifier = Modifier
-                                        .defaultMinSize(minHeight = 48.dp)
-                                        .testTag("layout_color_error_dismiss")
-                                ) {
-                                    Text("Dismiss", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = ErrorRed)
-                                }
-                            }
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "Color",
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = TextPrimary
-                            )
-                            Row(
-                                modifier = Modifier
-                                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(Raised)
-                                    .border(
-                                        width = 1.dp,
-                                        color = if (activeColor.isDefault) DividerColor else Accent.copy(alpha = 0.6f),
-                                        shape = RoundedCornerShape(10.dp)
-                                    )
-                                    .clickable { viewModel.resetActiveColorAdjustments() }
-                                    .padding(horizontal = 12.dp, vertical = 8.dp)
-                                    .testTag("layout_color_reset_button"),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.RestartAlt,
-                                    contentDescription = "Reset color adjustments",
-                                    tint = if (activeColor.isDefault) TextSecondary else Accent,
-                                    modifier = Modifier.size(15.dp)
-                                )
-                                Text(
-                                    text = "Reset",
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = if (activeColor.isDefault) TextSecondary else Accent
+                        when (tab) {
+                            LayoutTrayTab.RATIO -> {
+                                AspectRatioSelector(
+                                    selectedAspect = aspect,
+                                    onSelectAspect = { chosen -> viewModel.updateAspect(chosen) },
+                                    title = null,
+                                    itemBackground = Raised
                                 )
                             }
-                        }
 
-                        // Preset chips: None, Vivid, Warm, Cool, Cinematic, Black & White
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            val bPct = (activeColor.brightness * 100f).roundToInt()
-                            val cPct = (activeColor.contrast * 100f).roundToInt()
-                            val sPct = (activeColor.saturation * 100f).roundToInt()
-                            val wPct = (activeColor.warmth * 100f).roundToInt()
-                            val tPct = (activeColor.tint * 100f).roundToInt()
-                            ColorPreset.entries.forEach { preset ->
-                                val matchesPreset =
-                                    bPct == (preset.adjustments.brightness * 100f).roundToInt() &&
-                                        cPct == (preset.adjustments.contrast * 100f).roundToInt() &&
-                                        sPct == (preset.adjustments.saturation * 100f).roundToInt() &&
-                                        wPct == (preset.adjustments.warmth * 100f).roundToInt() &&
-                                        tPct == (preset.adjustments.tint * 100f).roundToInt()
-                                Box(
-                                    modifier = Modifier
-                                        .defaultMinSize(minHeight = 48.dp)
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(if (matchesPreset) Accent else Raised)
-                                        .border(
-                                            width = 1.dp,
-                                            color = if (matchesPreset) Accent else DividerColor,
-                                            shape = RoundedCornerShape(10.dp)
+                            LayoutTrayTab.BACKGROUND -> {
+                                BackgroundTrayContent(
+                                    background = background,
+                                    imageDownscaleNotice = imageDownscaleNotice,
+                                    onSelectNone = { pushCanvasUpdate(newBackground = Background.None) },
+                                    onSelectBlur = {
+                                        val curStrength = (background as? Background.Blur)?.strength ?: 0.6f
+                                        pushCanvasUpdate(newBackground = Background.Blur(curStrength))
+                                    },
+                                    onSelectImage = { launchImagePicker() },
+                                    onSelectColor = {
+                                        if (background is Background.Color) {
+                                            colorPickerHexInput = String.format("#%06X", (0xFFFFFFL and background.argb))
+                                            showColorPicker = true
+                                        } else {
+                                            pushCanvasUpdate(newBackground = Background.Color(0xFF171915L))
+                                        }
+                                    },
+                                    onUpdateBackground = { updatedBg ->
+                                        pushCanvasUpdate(newBackground = updatedBg)
+                                    },
+                                    onOpenCustomColor = { hex ->
+                                        colorPickerHexInput = hex
+                                        showColorPicker = true
+                                    }
+                                )
+                            }
+
+                            LayoutTrayTab.ADJUST -> {
+                                AdjustTrayContent(
+                                    window = window,
+                                    onRotate90 = {
+                                        val rotDeg = normalizeQuarterRotation(window.rotationDeg)
+                                        val nextRot = (rotDeg + 90) % 360
+                                        val candidate = window.copy(rotationDeg = nextRot)
+                                        val nextPlacement = computeCanvasPlacement(
+                                            window = candidate,
+                                            srcW = currentJob.sourceWidth,
+                                            srcH = currentJob.sourceHeight,
+                                            dstW = outDims.first,
+                                            dstH = outDims.second
                                         )
-                                        .clickable { viewModel.applyColorPreset(preset) }
-                                        .padding(horizontal = 14.dp, vertical = 10.dp)
-                                        .testTag("color_preset_${preset.name.lowercase()}"),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = preset.label,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = if (matchesPreset) OnAccent else TextPrimary
-                                    )
-                                }
-                            }
-                        }
-
-                        val bPct = (activeColor.brightness * 100f).roundToInt()
-                        DesignSystemSlider(
-                            label = "Brightness",
-                            value = (activeColor.brightness * 100f).coerceIn(-100f, 100f),
-                            onValueChange = { v ->
-                                viewModel.updateActiveColorAdjustments(throttlePreview = true) {
-                                    it.copy(brightness = (v / 100f).coerceIn(-1f, 1f))
-                                }
-                            },
-                            onValueChangeFinished = { viewModel.flushColorAdjustmentsPreview() },
-                            valueRange = -100f..100f,
-                            valueText = if (bPct > 0) "+$bPct" else "$bPct",
-                            labelWidth = 90.dp,
-                            modifier = Modifier.testTag("layout_color_brightness_slider")
-                        )
-
-                        val cPct = (activeColor.contrast * 100f).roundToInt()
-                        DesignSystemSlider(
-                            label = "Contrast",
-                            value = (activeColor.contrast * 100f).coerceIn(-100f, 100f),
-                            onValueChange = { v ->
-                                viewModel.updateActiveColorAdjustments(throttlePreview = true) {
-                                    it.copy(contrast = (v / 100f).coerceIn(-1f, 1f))
-                                }
-                            },
-                            onValueChangeFinished = { viewModel.flushColorAdjustmentsPreview() },
-                            valueRange = -100f..100f,
-                            valueText = if (cPct > 0) "+$cPct" else "$cPct",
-                            labelWidth = 90.dp,
-                            modifier = Modifier.testTag("layout_color_contrast_slider")
-                        )
-
-                        val sPct = (activeColor.saturation * 100f).roundToInt()
-                        DesignSystemSlider(
-                            label = "Saturation",
-                            value = (activeColor.saturation * 100f).coerceIn(-100f, 100f),
-                            onValueChange = { v ->
-                                viewModel.updateActiveColorAdjustments(throttlePreview = true) {
-                                    it.copy(saturation = (v / 100f).coerceIn(-1f, 1f))
-                                }
-                            },
-                            onValueChangeFinished = { viewModel.flushColorAdjustmentsPreview() },
-                            valueRange = -100f..100f,
-                            valueText = if (sPct > 0) "+$sPct" else "$sPct",
-                            labelWidth = 90.dp,
-                            modifier = Modifier.testTag("layout_color_saturation_slider")
-                        )
-
-                        val wPct = (activeColor.warmth * 100f).roundToInt()
-                        DesignSystemSlider(
-                            label = "Temperature",
-                            value = (activeColor.warmth * 100f).coerceIn(-100f, 100f),
-                            onValueChange = { v ->
-                                viewModel.updateActiveColorAdjustments(throttlePreview = true) {
-                                    it.copy(warmth = (v / 100f).coerceIn(-1f, 1f))
-                                }
-                            },
-                            onValueChangeFinished = { viewModel.flushColorAdjustmentsPreview() },
-                            valueRange = -100f..100f,
-                            valueText = if (wPct > 0) "+$wPct" else "$wPct",
-                            labelWidth = 90.dp,
-                            modifier = Modifier.testTag("layout_color_warmth_slider")
-                        )
-
-                        val tPct = (activeColor.tint * 100f).roundToInt()
-                        DesignSystemSlider(
-                            label = "Tint",
-                            value = (activeColor.tint * 100f).coerceIn(-100f, 100f),
-                            onValueChange = { v ->
-                                viewModel.updateActiveColorAdjustments(throttlePreview = true) {
-                                    it.copy(tint = (v / 100f).coerceIn(-1f, 1f))
-                                }
-                            },
-                            onValueChangeFinished = { viewModel.flushColorAdjustmentsPreview() },
-                            valueRange = -100f..100f,
-                            valueText = if (tPct > 0) "+$tPct" else "$tPct",
-                            labelWidth = 90.dp,
-                            modifier = Modifier.testTag("layout_color_tint_slider")
-                        )
-
-                        Text(
-                            text = "Temperature: cooler (blue) ↔ warmer (orange) · Tint: green ↔ magenta",
-                            fontSize = 11.sp,
-                            color = TextSecondary
-                        )
-
-                        if (showApplyAllSwitch) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .defaultMinSize(minHeight = 48.dp)
-                                    .clickable { viewModel.toggleLayoutApplyToAllClips(!applyToAllClips) }
-                                    .padding(top = 4.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "Apply to all clips",
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = TextPrimary
+                                        pushCanvasUpdate(
+                                            newWindow = candidate.copy(
+                                                scale = nextPlacement.clampedScale,
+                                                panX = nextPlacement.clampedCenterNormX,
+                                                panY = nextPlacement.clampedCenterNormY
+                                            )
+                                        )
+                                    },
+                                    onToggleFlip = {
+                                        pushCanvasUpdate(
+                                            newWindow = window.copy(flipHorizontal = !window.flipHorizontal)
+                                        )
+                                    },
+                                    onCornerRadiusChange = { c ->
+                                        pushCanvasUpdate(newWindow = window.copy(cornerRadiusDp = c.coerceIn(0f, 40f)))
+                                    }
                                 )
-                                Switch(
-                                    checked = applyToAllClips,
-                                    onCheckedChange = { all -> viewModel.toggleLayoutApplyToAllClips(all) },
-                                    colors = SwitchDefaults.colors(
-                                        checkedThumbColor = Ground,
-                                        checkedTrackColor = Accent,
-                                        uncheckedThumbColor = TextSecondary,
-                                        uncheckedTrackColor = Raised
-                                    ),
-                                    modifier = Modifier.testTag("layout_color_apply_all_switch")
+                            }
+
+                            LayoutTrayTab.COLOR -> {
+                                ColorTrayContent(
+                                    activeColor = activeColor,
+                                    selectedChannel = selectedColorChannel,
+                                    onSelectChannel = { selectedColorChannel = it },
+                                    onApplyPreset = { viewModel.applyColorPreset(it) },
+                                    onResetColor = { viewModel.resetActiveColorAdjustments() },
+                                    onUpdateChannel = { channel, value ->
+                                        val normalized = (value / 100f).coerceIn(-1f, 1f)
+                                        viewModel.updateActiveColorAdjustments(throttlePreview = true) { cur ->
+                                            when (channel) {
+                                                ColorAdjustmentChannel.BRIGHTNESS -> cur.copy(brightness = normalized)
+                                                ColorAdjustmentChannel.CONTRAST -> cur.copy(contrast = normalized)
+                                                ColorAdjustmentChannel.SATURATION -> cur.copy(saturation = normalized)
+                                                ColorAdjustmentChannel.TEMPERATURE -> cur.copy(warmth = normalized)
+                                                ColorAdjustmentChannel.TINT -> cur.copy(tint = normalized)
+                                            }
+                                        }
+                                    },
+                                    onFinishChannelDrag = { viewModel.flushColorAdjustmentsPreview() }
                                 )
                             }
                         }
                     }
                 }
             }
+
+            // 4-Tab Bar (Ratio / Background / Adjust / Color)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                    .testTag("layout_tab_bar"),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                LayoutTrayTab.entries.forEach { tab ->
+                    val isSelected = activeTrayTab == tab
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .defaultMinSize(minHeight = 48.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(if (isSelected) Surface else Color.Transparent)
+                            .border(
+                                width = if (isSelected) 1.dp else 0.dp,
+                                color = if (isSelected) DividerColor else Color.Transparent,
+                                shape = RoundedCornerShape(14.dp)
+                            )
+                            .semantics(mergeDescendants = true) {
+                                role = Role.Tab
+                                selected = isSelected
+                                contentDescription = "${tab.label} controls"
+                            }
+                            .clickable {
+                                activeTrayTab = if (isSelected) null else tab
+                            }
+                            .testTag("layout_tab_${tab.name.lowercase()}"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = tab.label,
+                            fontSize = 13.sp,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                            color = if (isSelected) Accent else TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
         }
+    }
+
+    // Sharpness Details Dialog (shows both warnings + actions when tapped)
+    if (showSharpnessDialog) {
+        val badgeColor = sharpnessRatingColor(sharpness.rating)
+        AlertDialog(
+            onDismissRequest = { showSharpnessDialog = false },
+            containerColor = Surface,
+            title = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = if (sharpness.rating == SharpnessRating.SOFT || sharpness.rating == SharpnessRating.VERY_SOFT) {
+                            Icons.Default.WarningAmber
+                        } else {
+                            Icons.Default.HighQuality
+                        },
+                        contentDescription = null,
+                        tint = badgeColor,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Text(
+                        text = sharpness.badgeText,
+                        color = TextPrimary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 17.sp
+                    )
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (sharpness.explanationText.isNotBlank()) {
+                        Text(
+                            text = sharpness.explanationText,
+                            fontSize = 13.sp,
+                            color = TextSecondary,
+                            modifier = Modifier.testTag("sharpness_explanation")
+                        )
+                    }
+                    if (!sharpness.tipMessage.isNullOrBlank()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Raised)
+                                .border(1.dp, DividerColor, RoundedCornerShape(10.dp))
+                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                                .testTag("sharpness_tip_banner")
+                        ) {
+                            Text(
+                                text = sharpness.tipMessage,
+                                fontSize = 13.sp,
+                                color = TextPrimary
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                if (sharpness.primaryAction != null && sharpness.primaryActionLabel != null) {
+                    Button(
+                        onClick = {
+                            when (sharpness.primaryAction) {
+                                SharpnessTipAction.ResetToFitted,
+                                SharpnessTipAction.SwitchToFitBlur,
+                                SharpnessTipAction.SwitchToSplit -> resetToFittedCentered()
+                            }
+                            showSharpnessDialog = false
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = OnAccent),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.testTag("sharpness_tip_primary_button")
+                    ) {
+                        Text(sharpness.primaryActionLabel, fontWeight = FontWeight.Bold)
+                    }
+                } else {
+                    Button(
+                        onClick = { showSharpnessDialog = false },
+                        colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = OnAccent),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("Close", fontWeight = FontWeight.Bold)
+                    }
+                }
+            },
+            dismissButton = {
+                if (sharpness.secondaryAction != null && sharpness.secondaryActionLabel != null) {
+                    TextButton(
+                        onClick = {
+                            when (sharpness.secondaryAction) {
+                                SharpnessTipAction.ResetToFitted,
+                                SharpnessTipAction.SwitchToFitBlur,
+                                SharpnessTipAction.SwitchToSplit -> resetToFittedCentered()
+                            }
+                            showSharpnessDialog = false
+                        },
+                        modifier = Modifier.testTag("sharpness_tip_secondary_button")
+                    ) {
+                        Text(sharpness.secondaryActionLabel, color = TextPrimary)
+                    }
+                } else if (sharpness.primaryAction != null) {
+                    TextButton(onClick = { showSharpnessDialog = false }) {
+                        Text("Close", color = TextSecondary)
+                    }
+                }
+            }
+        )
     }
 
     // Custom Hex Color Picker Dialog
@@ -1348,7 +960,8 @@ fun LayoutScreen(
                         items(COLOR_PRESET_SWATCHES) { col ->
                             Box(
                                 modifier = Modifier
-                                    .size(34.dp)
+                                    .minimumInteractiveComponentSize()
+                                    .size(36.dp)
                                     .clip(CircleShape)
                                     .background(Color(col))
                                     .border(1.dp, DividerColor, CircleShape)
@@ -1407,11 +1020,11 @@ fun LayoutScreen(
         )
     }
 
-    // Save / Apply Recipe Dialog
+    // Save / Apply Recipe Dialog (opened from the header ⋮ menu)
     if (showRecipeDialog) {
         val savedRecipes = currentJob.recipes
         AlertDialog(
-            onDismissRequest = { showRecipeDialog = false },
+            onDismissRequest = onDismissRecipeDialog,
             title = { Text("Layout Recipe", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 17.sp) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1440,11 +1053,12 @@ fun LayoutScreen(
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
+                                        .defaultMinSize(minHeight = 48.dp)
                                         .clip(RoundedCornerShape(8.dp))
                                         .background(Raised)
                                         .clickable {
                                             viewModel.applyRecipe(recipe)
-                                            showRecipeDialog = false
+                                            onDismissRecipeDialog()
                                         }
                                         .padding(horizontal = 10.dp, vertical = 8.dp),
                                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -1475,7 +1089,7 @@ fun LayoutScreen(
                 Button(
                     onClick = {
                         viewModel.saveCurrentLayoutAsRecipe(recipeNameInput)
-                        showRecipeDialog = false
+                        onDismissRecipeDialog()
                         recipeNameInput = ""
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = OnAccent),
@@ -1485,7 +1099,7 @@ fun LayoutScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showRecipeDialog = false }) {
+                TextButton(onClick = onDismissRecipeDialog) {
                     Text("Cancel", color = TextSecondary)
                 }
             },
@@ -1494,45 +1108,681 @@ fun LayoutScreen(
     }
 }
 
+private fun sharpnessRatingColor(rating: SharpnessRating): Color = when (rating) {
+    SharpnessRating.SHARP -> Accent
+    SharpnessRating.GOOD -> Color(0xFF84CC16)
+    SharpnessRating.SOFT -> AccentYellow
+    SharpnessRating.VERY_SOFT -> ErrorRed
+}
+
 @Composable
-private fun CanvasBackgroundTile(
+private fun CompactSharpnessPill(
+    assessment: SharpnessAssessment,
+    onClick: () -> Unit
+) {
+    val badgeColor = sharpnessRatingColor(assessment.rating)
+    val shortUpscale = String.format(Locale.US, "%.1f×", assessment.upscaleFactor)
+    val compactText = "${assessment.rating.label} $shortUpscale"
+
+    Box(
+        modifier = Modifier
+            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+            .clickable(onClick = onClick)
+            .semantics(mergeDescendants = true) {
+                role = Role.Button
+                contentDescription = "${assessment.badgeText}. Tap for details."
+            }
+            .testTag("sharpness_badge"),
+        contentAlignment = Alignment.CenterStart
+    ) {
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(14.dp))
+                .background(Surface)
+                .border(1.dp, DividerColor, RoundedCornerShape(14.dp))
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Text(
+                text = compactText,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = badgeColor,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+private fun PreviewResetPill(
+    isCenteredAndFitted: Boolean,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+            .clickable(onClick = onClick)
+            .semantics(mergeDescendants = true) {
+                role = Role.Button
+                contentDescription = "Reset video position and zoom"
+            }
+            .testTag("layout_reset_button"),
+        contentAlignment = Alignment.CenterEnd
+    ) {
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(14.dp))
+                .background(Surface)
+                .border(
+                    width = 1.dp,
+                    color = if (isCenteredAndFitted) DividerColor else Accent.copy(alpha = 0.6f),
+                    shape = RoundedCornerShape(14.dp)
+                )
+                .padding(horizontal = 11.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.RestartAlt,
+                contentDescription = null,
+                tint = if (isCenteredAndFitted) TextPrimary else Accent,
+                modifier = Modifier.size(14.dp)
+            )
+            Text(
+                text = "Reset",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = if (isCenteredAndFitted) TextPrimary else Accent,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+private fun BackgroundTrayContent(
+    background: Background,
+    imageDownscaleNotice: String?,
+    onSelectNone: () -> Unit,
+    onSelectBlur: () -> Unit,
+    onSelectImage: () -> Unit,
+    onSelectColor: () -> Unit,
+    onUpdateBackground: (Background) -> Unit,
+    onOpenCustomColor: (String) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("layout_background_section"),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            TrayBackgroundTile(
+                label = "None",
+                isSelected = background is Background.None,
+                onClick = onSelectNone,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("bg_tile_none")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Block,
+                    contentDescription = "No background",
+                    tint = if (background is Background.None) OnAccent else TextSecondary,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+
+            TrayBackgroundTile(
+                label = "Blur",
+                isSelected = background is Background.Blur,
+                onClick = onSelectBlur,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("bg_tile_blur")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.BlurOn,
+                    contentDescription = "Blurred video background",
+                    tint = if (background is Background.Blur) OnAccent else TextSecondary,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+
+            TrayBackgroundTile(
+                label = "Image",
+                isSelected = background is Background.Image,
+                onClick = onSelectImage,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("bg_tile_image")
+            ) {
+                Icon(
+                    imageVector = if (background is Background.Image) Icons.Default.Image else Icons.Default.Add,
+                    contentDescription = "Pick background image",
+                    tint = if (background is Background.Image) OnAccent else TextSecondary,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+
+            TrayBackgroundTile(
+                label = "Color",
+                isSelected = background is Background.Color,
+                onClick = onSelectColor,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("bg_tile_color")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Palette,
+                    contentDescription = "Solid color background",
+                    tint = if (background is Background.Color) OnAccent else TextSecondary,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+
+        when (background) {
+            is Background.None -> Unit
+
+            is Background.Blur -> {
+                DesignSystemSlider(
+                    label = "Blur",
+                    value = background.strength * 100f,
+                    onValueChange = { pct ->
+                        onUpdateBackground(background.copy(strength = (pct / 100f).coerceIn(0f, 1f)))
+                    },
+                    valueRange = 0f..100f,
+                    valueText = "${(background.strength * 100f).roundToInt()}",
+                    labelWidth = 52.dp,
+                    modifier = Modifier.testTag("layout_blur_strength_slider")
+                )
+            }
+
+            is Background.Image -> {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Button(
+                        onClick = onSelectImage,
+                        colors = ButtonDefaults.buttonColors(containerColor = Raised, contentColor = TextPrimary),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("bg_image_replace_button")
+                    ) {
+                        Text("Replace image", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    Button(
+                        onClick = onSelectNone,
+                        colors = ButtonDefaults.buttonColors(containerColor = Raised, contentColor = ErrorRed),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                    ) {
+                        Text("Remove", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+
+                DesignSystemSlider(
+                    label = "Blur",
+                    value = background.blur * 100f,
+                    onValueChange = { pct ->
+                        onUpdateBackground(background.copy(blur = (pct / 100f).coerceIn(0f, 1f)))
+                    },
+                    valueRange = 0f..100f,
+                    valueText = "${(background.blur * 100f).roundToInt()}",
+                    labelWidth = 52.dp,
+                    modifier = Modifier.testTag("layout_image_blur_slider")
+                )
+
+                if (!imageDownscaleNotice.isNullOrBlank()) {
+                    Text(
+                        text = imageDownscaleNotice,
+                        fontSize = 11.sp,
+                        color = TextSecondary
+                    )
+                }
+            }
+
+            is Background.Color -> {
+                LazyRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("layout_color_swatches_row"),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    items(COLOR_PRESET_SWATCHES) { argb ->
+                        val isChosen = background.argb == argb
+                        Box(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .clickable { onUpdateBackground(Background.Color(argb)) }
+                                .testTag("color_swatch_${argb.toString(16)}"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(argb))
+                                    .border(
+                                        width = if (isChosen) 2.5.dp else 1.dp,
+                                        color = if (isChosen) Accent else DividerColor,
+                                        shape = CircleShape
+                                    )
+                            )
+                        }
+                    }
+                    item {
+                        Spacer(Modifier.width(4.dp))
+                        Box(
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = 48.dp)
+                                .clickable {
+                                    onOpenCustomColor(String.format("#%06X", (0xFFFFFFL and background.argb)))
+                                }
+                                .testTag("layout_custom_color_button"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .height(34.dp)
+                                    .clip(RoundedCornerShape(17.dp))
+                                    .background(Raised)
+                                    .border(1.dp, DividerColor, RoundedCornerShape(17.dp))
+                                    .padding(horizontal = 12.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "Custom #",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = TextPrimary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            is Background.Gradient -> {
+                Text(
+                    text = "Custom gradient background",
+                    fontSize = 12.sp,
+                    color = TextSecondary,
+                    modifier = Modifier.padding(vertical = 4.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TrayBackgroundTile(
     label: String,
     isSelected: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    preview: @Composable () -> Unit
+    icon: @Composable () -> Unit
 ) {
+    val shape = RoundedCornerShape(12.dp)
     Column(
         modifier = modifier
             .defaultMinSize(minHeight = 48.dp)
-            .clip(RoundedCornerShape(12.dp))
+            .clip(shape)
+            .background(if (isSelected) Accent else Raised)
+            .border(
+                width = 1.dp,
+                color = if (isSelected) Accent else DividerColor,
+                shape = shape
+            )
+            .semantics(mergeDescendants = true) {
+                role = Role.RadioButton
+                selected = isSelected
+            }
             .clickable(onClick = onClick)
-            .padding(vertical = 2.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
+            .padding(vertical = 8.dp, horizontal = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
     ) {
-        val shape = RoundedCornerShape(12.dp)
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(42.dp)
-                .clip(shape)
-                .background(Raised)
-                .border(
-                    width = if (isSelected) 1.5.dp else 1.dp,
-                    color = if (isSelected) Accent else DividerColor,
-                    shape = shape
-                )
-        ) {
-            preview()
-        }
-
-        Spacer(Modifier.height(4.dp))
-
+        icon()
+        Spacer(Modifier.height(2.dp))
         Text(
             text = label,
             fontSize = 12.sp,
-            color = if (isSelected) Accent else TextSecondary,
-            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+            color = if (isSelected) OnAccent else TextPrimary,
+            maxLines = 1
         )
+    }
+}
+
+@Composable
+private fun AdjustTrayContent(
+    window: VideoWindow,
+    onRotate90: () -> Unit,
+    onToggleFlip: () -> Unit,
+    onCornerRadiusChange: (Float) -> Unit
+) {
+    val rotDeg = normalizeQuarterRotation(window.rotationDeg)
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(if (rotDeg != 0) Accent.copy(alpha = 0.16f) else Raised)
+                    .border(
+                        width = if (rotDeg != 0) 1.5.dp else 1.dp,
+                        color = if (rotDeg != 0) Accent else DividerColor,
+                        shape = RoundedCornerShape(12.dp)
+                    )
+                    .clickable(onClick = onRotate90)
+                    .testTag("layout_rotate_90_button"),
+                contentAlignment = Alignment.Center
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Rotate90DegreesCw,
+                        contentDescription = "Rotate video 90 degrees",
+                        tint = if (rotDeg != 0) Accent else TextPrimary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = if (rotDeg == 0) "Rotate 90°" else "Rotate ($rotDeg°)",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (rotDeg != 0) Accent else TextPrimary
+                    )
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(if (window.flipHorizontal) Accent.copy(alpha = 0.16f) else Raised)
+                    .border(
+                        width = if (window.flipHorizontal) 1.5.dp else 1.dp,
+                        color = if (window.flipHorizontal) Accent else DividerColor,
+                        shape = RoundedCornerShape(12.dp)
+                    )
+                    .clickable(onClick = onToggleFlip)
+                    .testTag("layout_flip_horizontal_button"),
+                contentAlignment = Alignment.Center
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Flip,
+                        contentDescription = "Flip video horizontal",
+                        tint = if (window.flipHorizontal) Accent else TextPrimary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = "Flip horizontal",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (window.flipHorizontal) Accent else TextPrimary
+                    )
+                }
+            }
+        }
+
+        DesignSystemSlider(
+            label = "Corners",
+            value = window.cornerRadiusDp.coerceIn(0f, 40f),
+            onValueChange = onCornerRadiusChange,
+            valueRange = 0f..40f,
+            valueText = "${window.cornerRadiusDp.toInt()} dp",
+            labelWidth = 64.dp,
+            modifier = Modifier.testTag("layout_corners_slider")
+        )
+    }
+}
+
+@Composable
+private fun ColorTrayContent(
+    activeColor: ColorAdjustments,
+    selectedChannel: ColorAdjustmentChannel,
+    onSelectChannel: (ColorAdjustmentChannel) -> Unit,
+    onApplyPreset: (ColorPreset) -> Unit,
+    onResetColor: () -> Unit,
+    onUpdateChannel: (ColorAdjustmentChannel, Float) -> Unit,
+    onFinishChannelDrag: () -> Unit
+) {
+    val bPct = (activeColor.brightness * 100f).roundToInt()
+    val cPct = (activeColor.contrast * 100f).roundToInt()
+    val sPct = (activeColor.saturation * 100f).roundToInt()
+    val wPct = (activeColor.warmth * 100f).roundToInt()
+    val tPct = (activeColor.tint * 100f).roundToInt()
+
+    val channelValue = when (selectedChannel) {
+        ColorAdjustmentChannel.BRIGHTNESS -> activeColor.brightness * 100f
+        ColorAdjustmentChannel.CONTRAST -> activeColor.contrast * 100f
+        ColorAdjustmentChannel.SATURATION -> activeColor.saturation * 100f
+        ColorAdjustmentChannel.TEMPERATURE -> activeColor.warmth * 100f
+        ColorAdjustmentChannel.TINT -> activeColor.tint * 100f
+    }.coerceIn(-100f, 100f)
+
+    val channelPct = channelValue.roundToInt()
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("layout_color_section"),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        // Row 1: Horizontally scrolling filter presets (next chip visibly peeking) + pinned Reset button
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                ColorPreset.entries.forEach { preset ->
+                    val matchesPreset =
+                        bPct == (preset.adjustments.brightness * 100f).roundToInt() &&
+                            cPct == (preset.adjustments.contrast * 100f).roundToInt() &&
+                            sPct == (preset.adjustments.saturation * 100f).roundToInt() &&
+                            wPct == (preset.adjustments.warmth * 100f).roundToInt() &&
+                            tPct == (preset.adjustments.tint * 100f).roundToInt()
+
+                    Box(
+                        modifier = Modifier
+                            .defaultMinSize(minWidth = 64.dp, minHeight = 48.dp)
+                            .clickable { onApplyPreset(preset) }
+                            .semantics(mergeDescendants = true) {
+                                role = Role.RadioButton
+                                selected = matchesPreset
+                            }
+                            .testTag("color_preset_${preset.name.lowercase()}"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .height(38.dp)
+                                .widthIn(min = 66.dp)
+                                .clip(RoundedCornerShape(11.dp))
+                                .background(if (matchesPreset) Accent else Raised)
+                                .border(
+                                    width = 1.dp,
+                                    color = if (matchesPreset) Accent else DividerColor,
+                                    shape = RoundedCornerShape(11.dp)
+                                )
+                                .padding(horizontal = 14.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = preset.label,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (matchesPreset) OnAccent else TextPrimary,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                    .clickable(onClick = onResetColor)
+                    .semantics(mergeDescendants = true) {
+                        role = Role.Button
+                        contentDescription = "Reset color adjustments"
+                    }
+                    .testTag("layout_color_reset_button"),
+                contentAlignment = Alignment.Center
+            ) {
+                Row(
+                    modifier = Modifier
+                        .height(38.dp)
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(Raised)
+                        .border(
+                            width = 1.dp,
+                            color = if (activeColor.isDefault) DividerColor else Accent.copy(alpha = 0.6f),
+                            shape = RoundedCornerShape(11.dp)
+                        )
+                        .padding(horizontal = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.RestartAlt,
+                        contentDescription = null,
+                        tint = if (activeColor.isDefault) TextSecondary else Accent,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Text(
+                        text = "Reset",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (activeColor.isDefault) TextSecondary else Accent,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+
+        // Row 2: Horizontally scrolling adjustment chips (sized so next chip peeks on right)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            ColorAdjustmentChannel.entries.forEach { channel ->
+                val isSelected = selectedChannel == channel
+                val isModified = when (channel) {
+                    ColorAdjustmentChannel.BRIGHTNESS -> bPct != 0
+                    ColorAdjustmentChannel.CONTRAST -> cPct != 0
+                    ColorAdjustmentChannel.SATURATION -> sPct != 0
+                    ColorAdjustmentChannel.TEMPERATURE -> wPct != 0
+                    ColorAdjustmentChannel.TINT -> tPct != 0
+                }
+
+                Box(
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .clickable { onSelectChannel(channel) }
+                        .semantics(mergeDescendants = true) {
+                            role = Role.Tab
+                            selected = isSelected
+                        }
+                        .testTag("color_chip_${channel.name.lowercase()}"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .height(38.dp)
+                            .widthIn(min = 106.dp)
+                            .clip(RoundedCornerShape(11.dp))
+                            .background(if (isSelected) Accent else Raised)
+                            .border(
+                                width = 1.dp,
+                                color = when {
+                                    isSelected -> Accent
+                                    isModified -> Accent.copy(alpha = 0.5f)
+                                    else -> DividerColor
+                                },
+                                shape = RoundedCornerShape(11.dp)
+                            )
+                            .padding(horizontal = 14.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = channel.label,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = when {
+                                isSelected -> OnAccent
+                                isModified -> Accent
+                                else -> TextPrimary
+                            },
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+
+        // Fixed single slider underneath shared by all 5 adjustment chips
+        DesignSystemSlider(
+            label = selectedChannel.label,
+            value = channelValue,
+            onValueChange = { v -> onUpdateChannel(selectedChannel, v) },
+            onValueChangeFinished = onFinishChannelDrag,
+            valueRange = -100f..100f,
+            valueText = if (channelPct > 0) "+$channelPct" else "$channelPct",
+            labelWidth = 86.dp,
+            modifier = Modifier.testTag(selectedChannel.sliderTestTag)
+        )
+
+        val hint = selectedChannel.hint
+        if (hint != null) {
+            Text(
+                text = hint,
+                fontSize = 11.sp,
+                color = TextSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 0.dp)
+            )
+        }
     }
 }

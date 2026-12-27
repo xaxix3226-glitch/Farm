@@ -90,9 +90,13 @@ class LayoutPanAndPreviewTest {
             val frameW = frameBounds.width.roundToInt()
             val frameH = frameBounds.height.roundToInt()
 
-            // Verify panY = 0f aligns top of oversized foreground video with top of frame
+            val basePlacement = computeCanvasPlacement(windowState, 1080, 1920, frameW, frameH)
+            val topAlignedPanY = (basePlacement.dstHeight * 0.5f) / frameH.toFloat()
+            val bottomAlignedPanY = (frameH.toFloat() - basePlacement.dstHeight * 0.5f) / frameH.toFloat()
+
+            // Verify topAlignedPanY aligns top of oversized foreground video with top of frame
             composeTestRule.runOnUiThread {
-                windowState = windowState.copy(panY = 0f)
+                windowState = windowState.copy(panY = topAlignedPanY)
             }
             composeTestRule.waitForIdle()
             val fgTopNode = composeTestRule.onNodeWithTag("layout_preview_foreground_box").fetchSemanticsNode()
@@ -102,13 +106,13 @@ class LayoutPanAndPreviewTest {
 
             assertEquals("Foreground height must not be clamped to frameH", expectedTop.dstHeight, fgTopNode.size.height.toFloat(), 2.0f)
             assertEquals("Foreground width must match placement", expectedTop.dstWidth, fgTopNode.size.width.toFloat(), 2.0f)
-            assertEquals("Foreground top must match placement at panY=0", expectedTop.dstTop, fgTopNode.positionInRoot.y, 2.0f)
+            assertEquals("Foreground top must match placement at top edge", expectedTop.dstTop, fgTopNode.positionInRoot.y, 2.0f)
             assertEquals("Preview top must match export rect", exportTop.dstTop, fgTopNode.positionInRoot.y, 2.0f)
             assertEquals("Preview bottom must match export rect", exportTop.dstBottom, fgTopNode.positionInRoot.y + fgTopNode.size.height, 2.0f)
 
-            // Verify panY = 1f aligns bottom of oversized foreground video with bottom of frame
+            // Verify bottomAlignedPanY aligns bottom of oversized foreground video with bottom of frame
             composeTestRule.runOnUiThread {
-                windowState = windowState.copy(panY = 1f)
+                windowState = windowState.copy(panY = bottomAlignedPanY)
             }
             composeTestRule.waitForIdle()
             val fgBottomNode = composeTestRule.onNodeWithTag("layout_preview_foreground_box").fetchSemanticsNode()
@@ -116,7 +120,7 @@ class LayoutPanAndPreviewTest {
             assertEquals(expectedBottom.dstTop, fgBottomNode.positionInRoot.y, 2.0f)
             assertEquals(frameBounds.bottom, fgBottomNode.positionInRoot.y + fgBottomNode.size.height, 2.0f)
 
-            // Dragging finger DOWN on oversized vertical video must decrease panY (reveal more of top)
+            // Dragging finger DOWN on oversized vertical video pulls the video down (increases panY, reveals more of top)
             composeTestRule.onNodeWithTag("test_preview_frame").performTouchInput {
                 swipe(
                     start = Offset(frameBounds.width * 0.5f, frameBounds.height * 0.25f),
@@ -125,7 +129,10 @@ class LayoutPanAndPreviewTest {
                 )
             }
             composeTestRule.waitForIdle()
-            assertTrue("Dragging finger down must reduce panY from 1.0, got ${windowState.panY}", windowState.panY < 0.95f)
+            assertTrue(
+                "Dragging finger down must increase panY from $bottomAlignedPanY, got ${windowState.panY}",
+                windowState.panY > bottomAlignedPanY + 0.05f
+            )
         } finally {
             composeTestRule.runOnUiThread {
                 player.release()

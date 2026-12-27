@@ -146,10 +146,11 @@ class HookStepAndRenderTest {
             }
         }
         composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithText("5 / 6").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Hook").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("hook_next_button").assertIsDisplayed()
         composeTestRule.onNodeWithTag("hook_screen").assertIsDisplayed()
 
-        composeTestRule.runOnUiThread { vm.nextStep() }
+        composeTestRule.onNodeWithTag("hook_next_button").performClick()
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithText("6 / 6").assertIsDisplayed()
         composeTestRule.onNodeWithTag("output_screen").assertIsDisplayed()
@@ -277,34 +278,41 @@ class HookStepAndRenderTest {
         }
         composeTestRule.waitForIdle()
 
-        // Pick Gemini card 0
-        composeTestRule.onNodeWithTag("hook_option_card_0").performScrollTo().performClick()
+        // Pick Gemini card 0 (Text -> Ideas is open first, no vertical scrolling)
+        composeTestRule.onNodeWithTag("hook_option_card_0").performClick()
         composeTestRule.waitForIdle()
         var hook = vm.currentJob.value!!.clips.first().hookTitle
         assertTrue(hook.enabled)
         assertEquals("First viral hook", hook.text)
 
         // Choose "None"
-        composeTestRule.onNodeWithTag("hook_option_none_card").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("hook_option_none_card").performClick()
         composeTestRule.waitForIdle()
         hook = vm.currentJob.value!!.clips.first().hookTitle
         assertFalse(hook.enabled)
 
         // Type custom hook manually
-        composeTestRule.onNodeWithTag("hook_text_input").performScrollTo().performTextInput("My custom hook")
+        composeTestRule.onNodeWithTag("hook_text_input").performTextInput("My custom hook")
         composeTestRule.waitForIdle()
         hook = vm.currentJob.value!!.clips.first().hookTitle
         assertTrue(hook.enabled)
         assertTrue(hook.text.contains("My custom hook"))
 
-        // Change position preset to Bottom & entrance to Slide
-        composeTestRule.onNodeWithTag("hook_pos_bottom").performScrollTo().performClick()
-        composeTestRule.onNodeWithTag("hook_entrance_slide").performScrollTo().performClick()
+        // Change position preset to Bottom via Text -> Placement sub-tab
+        composeTestRule.onNodeWithTag("hook_text_subtab_placement").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("hook_pos_bottom").performClick()
         composeTestRule.waitForIdle()
         hook = vm.currentJob.value!!.clips.first().hookTitle
         assertEquals(HookPositionPreset.BOTTOM, hook.positionPreset)
         assertTrue(hook.positionY >= 0.70f)
-        assertEquals(HookEntranceAnimation.SLIDE, hook.entranceAnimation)
+
+        // Switch to Style tool for entrance animation, box style, and font picker
+        composeTestRule.onNodeWithTag("hook_rail_style").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("hook_entrance_slide").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        assertEquals(HookEntranceAnimation.SLIDE, vm.currentJob.value!!.clips.first().hookTitle.entranceAnimation)
 
         // Set Box behind text to None -> White -> Black
         composeTestRule.onNodeWithTag("hook_box_none_button").performScrollTo().performClick()
@@ -338,12 +346,10 @@ class HookStepAndRenderTest {
         composeTestRule.waitForIdle()
 
         composeTestRule.onNodeWithTag("hook_error_text")
-            .performScrollTo()
             .assertIsDisplayed()
             .assertTextContains("Gemini API returned HTTP 429 rate limit exceeded")
 
         composeTestRule.onNodeWithTag("hook_text_input")
-            .performScrollTo()
             .performTextInput("Manual hook after failure")
         composeTestRule.waitForIdle()
 

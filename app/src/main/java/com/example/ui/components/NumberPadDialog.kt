@@ -38,6 +38,7 @@ import androidx.compose.ui.window.Dialog
 import com.example.ui.theme.AccentYellow
 import com.example.ui.theme.DividerColor
 import com.example.ui.theme.ErrorRed
+import com.example.ui.theme.OnAccent
 import com.example.ui.theme.SurfaceDark
 import com.example.ui.theme.SurfaceHighlight
 import com.example.ui.theme.SurfaceVariantDark
@@ -212,7 +213,7 @@ fun NumberPadDialog(
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = AccentYellow,
-                            contentColor = Color(0xFF121212)
+                            contentColor = OnAccent
                         )
                     ) {
                         Text("Apply", fontWeight = FontWeight.Bold)

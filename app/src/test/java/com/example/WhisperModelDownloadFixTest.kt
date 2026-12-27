@@ -318,22 +318,18 @@ class WhisperModelDownloadFixTest {
                     onDeleteModel = {},
                     onSelectModel = {},
                     onDismiss = {},
-                    sheetState = sheetState
+                    sheetState = sheetState,
+                    transcriptionMode = com.example.domain.model.TranscriptionMode.ON_DEVICE_WHISPER
                 )
             }
         }
         composeTestRule.waitForIdle()
 
-        composeTestRule.onNodeWithTag("change_whisper_model_button")
-            .performScrollTo()
-            .performClick()
-        composeTestRule.waitForIdle()
-
-        // Accurate card must NOT show Fast's download progress, and its Download button must be disabled
+        // Accurate card must NOT show Fast's cancel/progress; its Download button stays enabled to queue (Prompt 6)
         composeTestRule.onNodeWithTag("download_model_accurate")
             .performScrollTo()
             .assertIsDisplayed()
-            .assertIsNotEnabled()
+            .assertIsEnabled()
         composeTestRule.onNodeWithTag("cancel_download_model_fast")
             .performScrollTo()
             .assertIsDisplayed()
@@ -342,7 +338,7 @@ class WhisperModelDownloadFixTest {
         runBlocking { job.await() }
         composeTestRule.waitForIdle()
 
-        // Once finished (even with error), Download/Retry on accurate is enabled again
+        // Once finished (even with error), Download/Retry on accurate is enabled
         composeTestRule.onNodeWithTag("download_model_accurate")
             .performScrollTo()
             .assertIsEnabled()

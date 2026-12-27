@@ -114,6 +114,10 @@ class AspectRatioSelectorTest {
             }
         }
 
+        // Open Ratio tab
+        composeTestRule.onNodeWithTag("layout_tab_ratio").performClick()
+        composeTestRule.waitForIdle()
+
         // Default is 9:16
         composeTestRule.onNodeWithTag("aspect_ratio_selector").assertIsDisplayed()
         composeTestRule.onNodeWithTag("aspect_ratio_button_nine_sixteen").assertIsSelected()

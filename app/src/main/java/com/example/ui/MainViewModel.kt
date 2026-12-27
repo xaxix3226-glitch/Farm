@@ -58,6 +58,7 @@ import android.graphics.Bitmap
 import com.example.ui.transcriptpdf.TranscriptPdfController
 import com.example.domain.job.JobDependencyMap
 import com.example.domain.model.AspectRatio
+import com.example.domain.model.TextCard
 import com.example.domain.model.AudioSettings
 import com.example.domain.model.ScalerQuality
 import com.example.domain.model.SharpeningMode
@@ -185,7 +186,8 @@ class MainViewModel internal constructor(
     val exportQueueRepository = ExportQueueRepository(application)
     val queueItems: StateFlow<List<ExportQueueItem>> = exportQueueRepository.items
 
-    val whisperModelManager = WhisperModelManager(application)
+    val whisperDownloadQueue = com.example.domain.transcription.WhisperModelDownloadQueue.getInstance(application)
+    val whisperModelManager = whisperDownloadQueue.modelManager
     val whisperProvider = WhisperProvider(application, whisperModelManager)
     val networkMonitor = NetworkMonitor(application)
     val networkStatus: StateFlow<NetworkStatus> = networkMonitor.status
@@ -195,6 +197,16 @@ class MainViewModel internal constructor(
     val transcriptionStorageError: StateFlow<String?> = secureApiKeyStore.transcriptionStorageError
     var geminiClipAnalyzer = GeminiClipAnalyzer(isOnlineProvider = { networkMonitor.isOnline() })
         internal set
+    internal var pauseAudioAnalyzer: suspend (String, Long, Long, (Float) -> Unit) -> AudioRmsAnalysis =
+        { sourceUri, clipStartMs, clipEndMs, onProgress ->
+            PauseDetector.analyzeClipAudio(
+                context = getApplication(),
+                sourceUriString = sourceUri,
+                clipStartMs = clipStartMs,
+                clipEndMs = clipEndMs,
+                onProgress = onProgress
+            )
+        }
     var cloudTranscriptionProvider = CloudTranscriptionProvider(
         context = application,
         networkMonitor = networkMonitor,
@@ -338,11 +350,44 @@ class MainViewModel internal constructor(
         ) : TightenPausesUiState
     }
 
+    enum class PauseRemovalOption(val label: String, val sensitivity: PauseSensitivity?) {
+        OFF("Off", null),
+        GENTLE("Gentle", PauseSensitivity.GENTLE),
+        BALANCED("Balanced", PauseSensitivity.BALANCED),
+        TIGHT("Tight", PauseSensitivity.TIGHT)
+    }
+
+    data class RemovePausesTrayUiState(
+        val clipId: String = "",
+        val selectedOption: PauseRemovalOption = PauseRemovalOption.OFF,
+        val isAnalyzing: Boolean = false,
+        val cutCount: Int = 0,
+        val removedMs: Long = 0L,
+        val errorMessage: String? = null
+    ) {
+        val summaryText: String
+            get() = when {
+                isAnalyzing -> "Analyzing audio..."
+                errorMessage != null -> errorMessage
+                cutCount > 0 -> {
+                    val secs = String.format(java.util.Locale.US, "%.1f", removedMs / 1000f)
+                    "Removes $secs s ($cutCount ${if (cutCount == 1) "pause" else "pauses"})"
+                }
+                selectedOption != PauseRemovalOption.OFF -> "No long pauses to remove"
+                else -> "Off · Original clip"
+            }
+    }
+
     private data class PauseCutUndoSnapshot(
         val words: List<Word>,
         val pauseCuts: List<PauseCutEdit>,
         val hasManualEdits: Boolean,
-        val geminiAnalysis: GeminiClipAnalysis
+        val geminiAnalysis: GeminiClipAnalysis,
+        val hookFlashes: List<HookFlash>,
+        val textCards: List<TextCard>,
+        val hookTitle: HookTitle,
+        val appliedOption: PauseRemovalOption,
+        val restoredPauseStarts: Set<Long>
     )
 
     private val _pendingTranscriptionRequest = MutableStateFlow<PendingTranscriptionRequest?>(null)
@@ -357,6 +402,9 @@ class MainViewModel internal constructor(
     private val settingsPrefs = application.getSharedPreferences(SETTINGS_PREFS_NAME, Context.MODE_PRIVATE)
     private val _defaultTranscriptionMode = MutableStateFlow(loadDefaultTranscriptionMode())
     val defaultTranscriptionMode: StateFlow<TranscriptionMode> = _defaultTranscriptionMode.asStateFlow()
+
+    private val _defaultOfflineModelId = MutableStateFlow(loadDefaultOfflineModelId())
+    val defaultOfflineModelId: StateFlow<String> = _defaultOfflineModelId.asStateFlow()
 
     private val _developerMode = MutableStateFlow(settingsPrefs.getBoolean(KEY_DEVELOPER_MODE, false))
     val developerMode: StateFlow<Boolean> = _developerMode.asStateFlow()
@@ -374,6 +422,9 @@ class MainViewModel internal constructor(
 
     private val _tightenPausesState = MutableStateFlow<TightenPausesUiState>(TightenPausesUiState.Hidden)
     val tightenPausesState: StateFlow<TightenPausesUiState> = _tightenPausesState.asStateFlow()
+
+    private val _removePausesTrayState = MutableStateFlow(RemovePausesTrayUiState())
+    val removePausesTrayState: StateFlow<RemovePausesTrayUiState> = _removePausesTrayState.asStateFlow()
 
     private val transcriptUndoByClip = HashMap<String, ArrayDeque<TranscriptEditSnapshot>>()
     private val transcriptRedoByClip = HashMap<String, ArrayDeque<TranscriptEditSnapshot>>()
@@ -649,6 +700,9 @@ class MainViewModel internal constructor(
     private val _findClipsLookForQuery = MutableStateFlow("")
     val findClipsLookForQuery: StateFlow<String> = _findClipsLookForQuery.asStateFlow()
 
+    private val _findClipsVideoDescription = MutableStateFlow("")
+    val findClipsVideoDescription: StateFlow<String> = _findClipsVideoDescription.asStateFlow()
+
     val findClipsJobRecord: StateFlow<FindClipsJobRecord> = findClipsRepository.jobRecord
     val findClipsDiagnostics: StateFlow<FindClipsDiagnostics?> = findClipsRepository.diagnostics
 
@@ -680,7 +734,7 @@ class MainViewModel internal constructor(
     private var pauseAnalysisJob: CoroutineJob? = null
     private val cachedPauseAudioAnalysisByClip = HashMap<String, Pair<String, AudioRmsAnalysis>>()
     private val restoredPauseStartsByClip = HashMap<String, MutableSet<Long>>()
-    private val offeredTightenPausesKeys = HashSet<String>()
+    private val appliedPauseOptionByClip = HashMap<String, PauseRemovalOption>()
 
     private val _isFontCheckOpen = MutableStateFlow(false)
     val isFontCheckOpen: StateFlow<Boolean> = _isFontCheckOpen.asStateFlow()
@@ -1984,7 +2038,7 @@ class MainViewModel internal constructor(
                 sourceBitrateBps = video.bitrateBps,
                 sourceRotationDeg = video.rotationDeg,
                 defaultTranscriptionMode = _defaultTranscriptionMode.value,
-                defaultWhisperModelId = whisperModelManager.selectedModelId.value
+                defaultWhisperModelId = _defaultOfflineModelId.value
             )
             val chosenTemplate = videoTemplateRepository.getById(_selectedVideoTemplateId.value)
             val job = if (chosenTemplate != null) {
@@ -3626,6 +3680,22 @@ class MainViewModel internal constructor(
         _defaultTranscriptionMode.value = mode
     }
 
+    private fun loadDefaultOfflineModelId(): String {
+        val saved = settingsPrefs.getString(KEY_DEFAULT_OFFLINE_MODEL_ID, null)
+        return if (!saved.isNullOrBlank()) {
+            whisperModelManager.findModel(saved).id
+        } else {
+            whisperModelManager.selectedModelId.value
+        }
+    }
+
+    fun setDefaultOfflineModel(modelId: String) {
+        val resolvedId = whisperModelManager.findModel(modelId).id
+        settingsPrefs.edit().putString(KEY_DEFAULT_OFFLINE_MODEL_ID, resolvedId).apply()
+        _defaultOfflineModelId.value = resolvedId
+        whisperModelManager.selectModel(resolvedId, persist = true)
+    }
+
     fun setDeveloperMode(enabled: Boolean) {
         settingsPrefs.edit().putBoolean(KEY_DEVELOPER_MODE, enabled).apply()
         _developerMode.value = enabled
@@ -4157,10 +4227,6 @@ class MainViewModel internal constructor(
                         } else {
                             "Captions ready: ${success.wordCount} words"
                         }
-                        val targetOfferClipId = newestJob.activeClipId.ifBlank { newestJob.clips.firstOrNull()?.id }
-                        if (targetOfferClipId != null) {
-                            maybeOfferTightenPausesAfterCaptions(targetJobId, targetOfferClipId)
-                        }
                     }
                 }
             } catch (ce: CancellationException) {
@@ -4354,7 +4420,6 @@ class MainViewModel internal constructor(
                                 "Captions ready: ${success.wordCount} words"
                             }
                             refreshClipTranscriptionStatuses()
-                            maybeOfferTightenPausesAfterCaptions(targetJobId, targetClip.id)
                         }
                     } else {
                         failedClipsByProject.getOrPut(targetJobId) { HashSet() }.add(targetClip.id)
@@ -4515,17 +4580,20 @@ class MainViewModel internal constructor(
                 null
             }
             val requestId = existingActiveId ?: run {
-                jobRepository.saveBackgroundJobUpdate(latestJob)
+                if (!isProjectGenerationActive(targetJobId, genId)) return false
+                val jobToPersist = currentJob.value?.takeIf { it.id == targetJobId } ?: latestJob
+                jobRepository.saveBackgroundJobUpdate(jobToPersist)
+                if (!isProjectGenerationActive(targetJobId, genId)) return false
                 OnDeviceTranscriptionWorker.enqueue(
                     context = getApplication(),
                     jobId = targetJobId,
                     clipId = freshClip.id,
-                    sourceUri = latestJob.sourceUri,
+                    sourceUri = jobToPersist.sourceUri,
                     paddedStartMs = paddedStart,
                     paddedEndMs = paddedEnd,
-                    languageCode = latestJob.settings.captionSettings.languageCode,
-                    customWords = latestJob.settings.customWords,
-                    modelQuality = latestJob.settings.captionSettings.quality,
+                    languageCode = jobToPersist.settings.captionSettings.languageCode,
+                    customWords = jobToPersist.settings.customWords,
+                    modelQuality = jobToPersist.settings.captionSettings.quality,
                     expectedSourceHash = expectedSourceHash,
                     expectedTranscriptHash = expectedTranscriptHash
                 )
@@ -4844,7 +4912,7 @@ class MainViewModel internal constructor(
                 }
                 if (fallbackModelId != null) {
                     val resolvedFallback = whisperModelManager.findModel(fallbackModelId).id
-                    whisperModelManager.selectModel(resolvedFallback, persist = true)
+                    whisperModelManager.selectModel(resolvedFallback, persist = false)
                     val targetJob = jobRepository.findJobById(jobId)
                     if (targetJob != null && targetJob.settings.captionSettings.quality != resolvedFallback) {
                         jobRepository.updateJobAndPersistImmediately(
@@ -4958,7 +5026,6 @@ class MainViewModel internal constructor(
                                         "Captions ready: ${success.wordCount} words"
                                     }
                                     refreshClipTranscriptionStatuses()
-                                    maybeOfferTightenPausesAfterCaptions(targetJobId, targetClip.id)
                                 }
                             } else {
                                 failedClipsByProject.getOrPut(targetJobId) { HashSet() }.add(targetClip.id)
@@ -5048,9 +5115,6 @@ class MainViewModel internal constructor(
                     }
                     refreshClipTranscriptionStatuses(syncedJob)
                     seenTerminalOnDeviceWorkIds.add(latestTerminal.id)
-                    if (needsJobUpdate) {
-                        maybeOfferTightenPausesAfterCaptions(targetJobId, targetClip.id)
-                    }
                 }
             } else if (latestTerminal.state == WorkInfo.State.FAILED &&
                 !seenTerminalOnDeviceWorkIds.contains(latestTerminal.id) &&
@@ -5071,7 +5135,7 @@ class MainViewModel internal constructor(
                 }
                 if (fallbackModelId != null) {
                     val resolvedFallback = whisperModelManager.findModel(fallbackModelId).id
-                    whisperModelManager.selectModel(resolvedFallback, persist = true)
+                    whisperModelManager.selectModel(resolvedFallback, persist = false)
                     if (current.settings.captionSettings.quality != resolvedFallback) {
                         jobRepository.updateJobAndPersistImmediately(
                             current.copy(
@@ -5871,29 +5935,28 @@ class MainViewModel internal constructor(
     // MODEL DOWNLOAD & SELECTION
     fun downloadWhisperModel(modelId: String) {
         val resolvedId = whisperModelManager.findModel(modelId).id
-        val allowMobileData = currentAllowMobileData()
-        if (whisperModelManager.activeDownloadIds.value.isNotEmpty()) {
-            viewModelScope.launch {
-                whisperModelManager.downloadModel(resolvedId, allowMobileData = allowMobileData)
-            }
-            return
-        }
-        viewModelScope.launch {
-            whisperModelManager.downloadModel(resolvedId, allowMobileData = allowMobileData)
-            if (whisperModelManager.isModelDownloaded(resolvedId)) {
-                selectWhisperModel(resolvedId)
-            }
-        }
+        whisperDownloadQueue.enqueue(resolvedId)
+    }
+
+    fun downloadAllOfflineModels() {
+        whisperDownloadQueue.enqueueAllUndownloaded()
     }
 
     fun cancelWhisperModelDownload(modelId: String) {
-        whisperModelManager.cancelDownload(modelId)
+        whisperDownloadQueue.cancelOrRemove(modelId)
+    }
+
+    fun retryWhisperModelDownload(modelId: String) {
+        whisperDownloadQueue.retry(modelId)
     }
 
     fun deleteWhisperModel(modelId: String) {
-        whisperModelManager.deleteModel(modelId)
+        whisperDownloadQueue.deleteModel(modelId)
     }
 
+    /**
+     * Selects a Whisper model for the CURRENT project only (never changes the global default).
+     */
     fun selectWhisperModel(modelId: String) {
         val resolvedId = whisperModelManager.findModel(modelId).id
         val job = currentJob.value
@@ -5902,7 +5965,7 @@ class MainViewModel internal constructor(
         if (changed) {
             cancelActiveTranscription(clearError = true)
         }
-        whisperModelManager.selectModel(resolvedId, persist = true)
+        whisperModelManager.selectModel(resolvedId, persist = false)
         if (job != null && changed) {
             updateCaptionSettings { it.copy(quality = resolvedId) }
         }
@@ -7388,8 +7451,14 @@ class MainViewModel internal constructor(
     }
 
     // -------------------------------------------------------------------------
-    // TIGHTEN PAUSES (OPTIONAL AUDIO PAUSE DETECTION, PREVIEW, APPLY & UNDO)
+    // TIGHTEN PAUSES (CAPTIONS TRAY + REVIEW CUTS, APPLY, SYNC & UNDO)
     // -------------------------------------------------------------------------
+
+    private fun PauseSensitivity.toPauseRemovalOption(): PauseRemovalOption = when (this) {
+        PauseSensitivity.GENTLE -> PauseRemovalOption.GENTLE
+        PauseSensitivity.BALANCED -> PauseRemovalOption.BALANCED
+        PauseSensitivity.TIGHT -> PauseRemovalOption.TIGHT
+    }
 
     private fun clearAllPauseState() {
         pauseAnalysisJob?.cancel()
@@ -7398,18 +7467,43 @@ class MainViewModel internal constructor(
         pauseCutUndoByClip.clear()
         cachedPauseAudioAnalysisByClip.clear()
         restoredPauseStartsByClip.clear()
-        offeredTightenPausesKeys.clear()
+        appliedPauseOptionByClip.clear()
         _canUndoPauseCuts.value = false
         _lastAppliedPauseCutCount.value = 0
+        _removePausesTrayState.value = RemovePausesTrayUiState()
     }
 
-    private fun refreshPauseUndoFlags(clip: Clip? = null) {
-        val targetClip = clip ?: currentJob.value?.let { job ->
-            job.clips.find { it.id == job.activeClipId } ?: job.clips.firstOrNull()
+    private fun resolvePauseRemovalOptionForClip(clip: Clip, job: Job?): PauseRemovalOption {
+        appliedPauseOptionByClip[clip.id]?.let { return it }
+        if (clip.pauseCuts.isEmpty()) return PauseRemovalOption.OFF
+        val sens = job?.settings?.pauseSensitivity?.let { VideoTemplateMapper.parsePauseSensitivity(it) }
+            ?: lastPauseSensitivity
+        return sens.toPauseRemovalOption()
+    }
+
+    private fun refreshPauseUndoFlags(clip: Clip? = null, forceClearAnalyzing: Boolean = false) {
+        val job = currentJob.value
+        val targetClip = clip ?: job?.let {
+            it.clips.find { c -> c.id == it.activeClipId } ?: it.clips.firstOrNull()
         }
         val canUndo = targetClip != null && !pauseCutUndoByClip[targetClip.id].isNullOrEmpty()
         _canUndoPauseCuts.value = canUndo
         _lastAppliedPauseCutCount.value = targetClip?.pauseCuts?.size ?: 0
+        if (targetClip != null) {
+            val curTray = _removePausesTrayState.value
+            if (forceClearAnalyzing || !(curTray.clipId == targetClip.id && curTray.isAnalyzing)) {
+                _removePausesTrayState.value = RemovePausesTrayUiState(
+                    clipId = targetClip.id,
+                    selectedOption = resolvePauseRemovalOptionForClip(targetClip, job),
+                    isAnalyzing = false,
+                    cutCount = targetClip.pauseCuts.size,
+                    removedMs = targetClip.pauseCuts.sumOf { it.durationMs },
+                    errorMessage = null
+                )
+            }
+        } else {
+            _removePausesTrayState.value = RemovePausesTrayUiState()
+        }
     }
 
     private fun syncPlayerPauseSkipsForActiveClip() {
@@ -7424,17 +7518,226 @@ class MainViewModel internal constructor(
         }
     }
 
-    private fun maybeOfferTightenPausesAfterCaptions(jobId: String, clipId: String) {
-        if (_currentStep.value != WizardStep.CAPTIONS) return
+    fun syncRemovePausesTrayForClip(clipId: String? = null) {
+        val job = currentJob.value
+        val targetClip = (clipId?.let { id -> job?.clips?.find { it.id == id } })
+            ?: job?.clips?.find { it.id == job.activeClipId }
+            ?: job?.clips?.firstOrNull()
+        refreshPauseUndoFlags(targetClip)
+    }
+
+    fun selectPauseRemovalOption(clipId: String? = null, option: PauseRemovalOption) {
         val job = currentJob.value ?: return
-        if (job.id != jobId) return
-        if (job.isBatch && !_isEditingBatchClip.value) return
-        val clip = job.clips.find { it.id == clipId } ?: return
-        if (clip.words.none { !it.outsideClip }) return
-        if (clip.pauseCuts.isNotEmpty()) return
-        val offerKey = "${job.id}|${clip.id}|${clip.transcriptHash ?: clip.words.size}"
-        if (!offeredTightenPausesKeys.add(offerKey)) return
-        openTightenPausesForClip(clip.id)
+        val targetClip = (clipId?.let { id -> job.clips.find { it.id == id } })
+            ?: job.clips.find { it.id == job.activeClipId }
+            ?: job.clips.firstOrNull()
+            ?: return
+        if (targetClip.words.none { !it.outsideClip }) return
+
+        pauseAnalysisJob?.cancel()
+        pauseAnalysisJob = null
+
+        if (option == PauseRemovalOption.OFF) {
+            if (targetClip.pauseCuts.isNotEmpty() || resolvePauseRemovalOptionForClip(targetClip, job) != PauseRemovalOption.OFF) {
+                applyPauseCutsToClip(
+                    job = job,
+                    targetClip = targetClip,
+                    newCuts = emptyList(),
+                    nextOption = PauseRemovalOption.OFF,
+                    statusMessage = "Pause cuts turned off"
+                )
+            } else {
+                appliedPauseOptionByClip[targetClip.id] = PauseRemovalOption.OFF
+                refreshPauseUndoFlags(targetClip)
+            }
+            return
+        }
+
+        val sensitivity = option.sensitivity ?: PauseSensitivity.BALANCED
+        lastPauseSensitivity = sensitivity
+        val cacheKey = "${job.sourceUri}|${targetClip.startMs}|${targetClip.endMs}"
+        val cached = cachedPauseAudioAnalysisByClip[targetClip.id]
+            ?.takeIf { it.first == cacheKey }
+            ?.second
+
+        if (cached != null) {
+            applyDetectedPausesForOption(job, targetClip, cached, option)
+            return
+        }
+
+        _removePausesTrayState.value = RemovePausesTrayUiState(
+            clipId = targetClip.id,
+            selectedOption = option,
+            isAnalyzing = true,
+            cutCount = targetClip.pauseCuts.size,
+            removedMs = targetClip.pauseCuts.sumOf { it.durationMs },
+            errorMessage = null
+        )
+        pauseAnalysisJob = viewModelScope.launch {
+            try {
+                val analysis = pauseAudioAnalyzer(
+                    job.sourceUri,
+                    targetClip.startMs,
+                    targetClip.endMs
+                ) {}
+                cachedPauseAudioAnalysisByClip[targetClip.id] = cacheKey to analysis
+                val latestJob = currentJob.value ?: return@launch
+                val latestClip = latestJob.clips.find { it.id == targetClip.id } ?: return@launch
+                applyDetectedPausesForOption(latestJob, latestClip, analysis, option)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val msg = e.localizedMessage?.takeIf { it.isNotBlank() }
+                    ?: "Could not analyze pauses in this clip."
+                AppErrorReporter.report("MainViewModel.selectPauseRemovalOption", e, msg, AppErrorSeverity.ERROR, showBanner = true)
+                val latestJob = currentJob.value
+                val latestClip = latestJob?.clips?.find { it.id == targetClip.id } ?: targetClip
+                _removePausesTrayState.value = RemovePausesTrayUiState(
+                    clipId = latestClip.id,
+                    selectedOption = resolvePauseRemovalOptionForClip(latestClip, latestJob),
+                    isAnalyzing = false,
+                    cutCount = latestClip.pauseCuts.size,
+                    removedMs = latestClip.pauseCuts.sumOf { it.durationMs },
+                    errorMessage = msg
+                )
+            }
+        }
+    }
+
+    fun retryPauseRemovalAnalysis(clipId: String? = null) {
+        val job = currentJob.value ?: return
+        val targetClip = (clipId?.let { id -> job.clips.find { it.id == id } })
+            ?: job.clips.find { it.id == job.activeClipId }
+            ?: job.clips.firstOrNull()
+            ?: return
+        cachedPauseAudioAnalysisByClip.remove(targetClip.id)
+        val option = _removePausesTrayState.value.selectedOption
+            .takeIf { it != PauseRemovalOption.OFF }
+            ?: lastPauseSensitivity.toPauseRemovalOption()
+        selectPauseRemovalOption(targetClip.id, option)
+    }
+
+    private fun applyDetectedPausesForOption(
+        job: Job,
+        clip: Clip,
+        analysis: AudioRmsAnalysis,
+        option: PauseRemovalOption
+    ) {
+        val sensitivity = option.sensitivity ?: PauseSensitivity.BALANCED
+        val restoredSet = restoredPauseStartsByClip[clip.id] ?: emptySet()
+        // Always detect against unshifted words in original clip time so changing levels never stacks cuts.
+        val originalWords = PauseDetector.unshiftWordsFromPauseCuts(clip.words, clip.pauseCuts)
+        val detected = PauseDetector.detectPauses(
+            analysis = analysis,
+            words = originalWords,
+            minPauseMs = sensitivity.minPauseMs
+        )
+        val activeCuts = detected
+            .filterNot { pause -> restoredSet.any { prevStart -> kotlin.math.abs(prevStart - pause.cutStartMs) <= 250L } }
+            .map { pause -> PauseCutEdit(id = pause.id, startMs = pause.cutStartMs, endMs = pause.cutEndMs) }
+        val statusMsg = if (activeCuts.isEmpty()) {
+            "No long pauses found"
+        } else {
+            "${activeCuts.size} pause cut${if (activeCuts.size == 1) "" else "s"} applied"
+        }
+        applyPauseCutsToClip(
+            job = job,
+            targetClip = clip,
+            newCuts = activeCuts,
+            nextOption = option,
+            statusMessage = statusMsg
+        )
+    }
+
+    private fun applyPauseCutsToClip(
+        job: Job,
+        targetClip: Clip,
+        newCuts: List<PauseCutEdit>,
+        nextOption: PauseRemovalOption,
+        statusMessage: String
+    ) {
+        val normalizedNew = PauseDetector.normalizeCuts(newCuts)
+        val normalizedOld = PauseDetector.normalizeCuts(targetClip.pauseCuts)
+        val prevOption = resolvePauseRemovalOptionForClip(targetClip, job)
+
+        if (normalizedNew != normalizedOld || prevOption != nextOption) {
+            val undoStack = pauseCutUndoByClip.getOrPut(targetClip.id) { ArrayDeque() }
+            if (undoStack.size >= 20) undoStack.removeFirst()
+            undoStack.addLast(
+                PauseCutUndoSnapshot(
+                    words = targetClip.words,
+                    pauseCuts = targetClip.pauseCuts,
+                    hasManualEdits = targetClip.hasManualTranscriptEdits,
+                    geminiAnalysis = targetClip.geminiAnalysis,
+                    hookFlashes = targetClip.hookFlashes,
+                    textCards = targetClip.textCards,
+                    hookTitle = targetClip.hookTitle,
+                    appliedOption = prevOption,
+                    restoredPauseStarts = restoredPauseStartsByClip[targetClip.id]?.toSet() ?: emptySet()
+                )
+            )
+        }
+
+        val originalWords = PauseDetector.unshiftWordsFromPauseCuts(targetClip.words, normalizedOld)
+        val shiftedWords = PauseDetector.shiftWordsForPauseCuts(originalWords, normalizedNew)
+        val rawClipDurMs = (targetClip.endMs - targetClip.startMs).coerceAtLeast(200L)
+        val newEditedDurMs = (rawClipDurMs - normalizedNew.sumOf { it.durationMs }).coerceAtLeast(200L)
+        val newEditedDurSec = newEditedDurMs / 1000f
+
+        val shiftedFlashes = PauseDetector.shiftFlashesForPauseCuts(
+            flashes = targetClip.hookFlashes,
+            oldCuts = normalizedOld,
+            newCuts = normalizedNew,
+            editedDurationSec = newEditedDurSec
+        )
+        val shiftedHookTitle = PauseDetector.shiftHookTitleForPauseCuts(
+            hookTitle = targetClip.hookTitle,
+            oldCuts = normalizedOld,
+            newCuts = normalizedNew,
+            editedDurationSec = newEditedDurSec
+        )
+        val shiftedTextCards = PauseDetector.shiftTextCardsForPauseCuts(
+            cards = targetClip.textCards,
+            oldCuts = normalizedOld,
+            newCuts = normalizedNew,
+            editedDurationMs = newEditedDurMs
+        )
+        val remappedAnalysis = TranscriptSuggestionRemapper.remap(
+            oldAllWords = targetClip.words,
+            newAllWords = shiftedWords,
+            oldAnalysis = targetClip.geminiAnalysis
+        )
+
+        val nextSettings = nextOption.sensitivity?.let {
+            lastPauseSensitivity = it
+            job.settings.copy(pauseSensitivity = it.name)
+        } ?: job.settings
+
+        val updatedClips = job.clips.map { c ->
+            if (c.id == targetClip.id) {
+                c.copy(
+                    words = shiftedWords,
+                    pauseCuts = normalizedNew,
+                    hookFlashes = shiftedFlashes,
+                    hookTitle = shiftedHookTitle,
+                    textCards = shiftedTextCards,
+                    geminiAnalysis = remappedAnalysis,
+                    renderedSettingsHash = null
+                )
+            } else {
+                c
+            }
+        }
+        appliedPauseOptionByClip[targetClip.id] = nextOption
+        val updatedJob = job.copy(settings = nextSettings, clips = updatedClips)
+        jobRepository.updateJobAndPersistImmediately(updatedJob)
+        val updatedClip = updatedClips.find { it.id == targetClip.id }
+        refreshPauseUndoFlags(updatedClip, forceClearAnalyzing = true)
+        syncPlayerPauseSkipsForActiveClip()
+        if (_clipTranscriptionState.value !is ClipTranscriptionState.Running) {
+            _clipTranscriptionState.value = buildSuccessStateForJob(updatedJob)
+        }
+        _paritySavedMessage.value = statusMessage
     }
 
     fun openTightenPausesForClip(clipId: String? = null) {
@@ -7445,13 +7748,14 @@ class MainViewModel internal constructor(
             ?: return
 
         pauseAnalysisJob?.cancel()
-        restoredPauseStartsByClip[targetClip.id] = mutableSetOf()
+        restoredPauseStartsByClip.getOrPut(targetClip.id) { mutableSetOf() }
         val cacheKey = "${job.sourceUri}|${targetClip.startMs}|${targetClip.endMs}"
         val cached = cachedPauseAudioAnalysisByClip[targetClip.id]
             ?.takeIf { it.first == cacheKey }
             ?.second
 
-        val initialSensitivity = VideoTemplateMapper.parsePauseSensitivity(job.settings.pauseSensitivity)
+        val initialSensitivity = appliedPauseOptionByClip[targetClip.id]?.sensitivity
+            ?: VideoTemplateMapper.parsePauseSensitivity(job.settings.pauseSensitivity)
         lastPauseSensitivity = initialSensitivity
         if (cached != null) {
             emitReadyTightenPausesState(targetClip, cached, initialSensitivity)
@@ -7464,18 +7768,16 @@ class MainViewModel internal constructor(
         )
         pauseAnalysisJob = viewModelScope.launch {
             try {
-                val analysis = PauseDetector.analyzeClipAudio(
-                    context = getApplication(),
-                    sourceUriString = job.sourceUri,
-                    clipStartMs = targetClip.startMs,
-                    clipEndMs = targetClip.endMs,
-                    onProgress = { prog ->
-                        val cur = _tightenPausesState.value
-                        if (cur is TightenPausesUiState.Analyzing && cur.clipId == targetClip.id) {
-                            _tightenPausesState.value = cur.copy(progress = prog)
-                        }
+                val analysis = pauseAudioAnalyzer(
+                    job.sourceUri,
+                    targetClip.startMs,
+                    targetClip.endMs
+                ) { prog ->
+                    val cur = _tightenPausesState.value
+                    if (cur is TightenPausesUiState.Analyzing && cur.clipId == targetClip.id) {
+                        _tightenPausesState.value = cur.copy(progress = prog)
                     }
-                )
+                }
                 cachedPauseAudioAnalysisByClip[targetClip.id] = cacheKey to analysis
                 val latestClip = currentJob.value?.clips?.find { it.id == targetClip.id } ?: targetClip
                 emitReadyTightenPausesState(latestClip, analysis, initialSensitivity)
@@ -7498,9 +7800,10 @@ class MainViewModel internal constructor(
         sensitivity: PauseSensitivity
     ) {
         val restoredSet = restoredPauseStartsByClip[clip.id] ?: emptySet()
+        val originalWords = PauseDetector.unshiftWordsFromPauseCuts(clip.words, clip.pauseCuts)
         val detected = PauseDetector.detectPauses(
             analysis = analysis,
-            words = clip.words,
+            words = originalWords,
             minPauseMs = sensitivity.minPauseMs
         )
         val items = detected.map { pause ->
@@ -7627,55 +7930,25 @@ class MainViewModel internal constructor(
                 }
         )
 
-        if (selectedCuts.isEmpty()) {
-            _tightenPausesState.value = TightenPausesUiState.Hidden
-            syncPlayerPauseSkipsForActiveClip()
-            return
+        val nextOption = if (selectedCuts.isEmpty()) {
+            PauseRemovalOption.OFF
+        } else {
+            ready.sensitivity.toPauseRemovalOption()
         }
-
-        val undoStack = pauseCutUndoByClip.getOrPut(targetClip.id) { ArrayDeque() }
-        if (undoStack.size >= 20) undoStack.removeFirst()
-        undoStack.addLast(
-            PauseCutUndoSnapshot(
-                words = targetClip.words,
-                pauseCuts = targetClip.pauseCuts,
-                hasManualEdits = targetClip.hasManualTranscriptEdits,
-                geminiAnalysis = targetClip.geminiAnalysis
-            )
-        )
-
-        val shiftedWords = PauseDetector.shiftWordsForPauseCuts(targetClip.words, selectedCuts)
-        val remappedAnalysis = TranscriptSuggestionRemapper.remap(
-            oldAllWords = targetClip.words,
-            newAllWords = shiftedWords,
-            oldAnalysis = targetClip.geminiAnalysis
-        )
-
-        val updatedClips = job.clips.map { c ->
-            if (c.id == targetClip.id) {
-                c.copy(
-                    words = shiftedWords,
-                    pauseCuts = selectedCuts,
-                    geminiAnalysis = remappedAnalysis,
-                    renderedSettingsHash = null
-                )
-            } else {
-                c
-            }
+        val statusMsg = if (selectedCuts.isEmpty()) {
+            "All pauses kept"
+        } else {
+            "${selectedCuts.size} pause cut${if (selectedCuts.size == 1) "" else "s"} applied"
         }
-        val updatedJob = job.copy(clips = updatedClips)
-        jobRepository.updateJobAndPersistImmediately(updatedJob)
-        val updatedClip = updatedClips.find { it.id == targetClip.id }
-        refreshPauseUndoFlags(updatedClip)
-        clipPlayer.setPauseCutSkips(
-            selectedCuts.map { cut -> (targetClip.startMs + cut.startMs)..(targetClip.startMs + cut.endMs) }
+        applyPauseCutsToClip(
+            job = job,
+            targetClip = targetClip,
+            newCuts = selectedCuts,
+            nextOption = nextOption,
+            statusMessage = statusMsg
         )
         clipPlayer.seekTo(targetClip.startMs)
         _tightenPausesState.value = TightenPausesUiState.Hidden
-        if (_clipTranscriptionState.value !is ClipTranscriptionState.Running) {
-            _clipTranscriptionState.value = buildSuccessStateForJob(updatedJob)
-        }
-        _paritySavedMessage.value = "${selectedCuts.size} pause cut${if (selectedCuts.size == 1) "" else "s"} applied"
     }
 
     fun undoPauseCuts(clipId: String? = null) {
@@ -7685,6 +7958,8 @@ class MainViewModel internal constructor(
         if (undoStack.isEmpty()) return
         val snapshot = undoStack.removeLast()
 
+        restoredPauseStartsByClip[targetId] = snapshot.restoredPauseStarts.toMutableSet()
+        appliedPauseOptionByClip[targetId] = snapshot.appliedOption
         val updatedClips = job.clips.map { c ->
             if (c.id == targetId) {
                 c.copy(
@@ -7692,6 +7967,9 @@ class MainViewModel internal constructor(
                     pauseCuts = snapshot.pauseCuts,
                     hasManualTranscriptEdits = snapshot.hasManualEdits,
                     geminiAnalysis = snapshot.geminiAnalysis,
+                    hookFlashes = snapshot.hookFlashes,
+                    textCards = snapshot.textCards,
+                    hookTitle = snapshot.hookTitle,
                     renderedSettingsHash = null
                 )
             } else {
@@ -8078,7 +8356,7 @@ class MainViewModel internal constructor(
                 settings = JobSettings(
                     captionSettings = CaptionSettings(
                         mode = _defaultTranscriptionMode.value,
-                        quality = whisperModelManager.selectedModelId.value
+                        quality = _defaultOfflineModelId.value
                     )
                 )
             )
@@ -8180,7 +8458,7 @@ class MainViewModel internal constructor(
                 settings = JobSettings(
                     captionSettings = CaptionSettings(
                         mode = _defaultTranscriptionMode.value,
-                        quality = whisperModelManager.selectedModelId.value
+                        quality = _defaultOfflineModelId.value
                     )
                 )
             )
@@ -8523,6 +8801,10 @@ class MainViewModel internal constructor(
         _findClipsLookForQuery.value = query
     }
 
+    fun setFindClipsVideoDescription(description: String) {
+        _findClipsVideoDescription.value = description.take(FindClipsJobRecord.MAX_VIDEO_DESCRIPTION_LENGTH)
+    }
+
     fun clearFindClipsPickError() {
         _findClipsPickError.value = null
     }
@@ -8550,10 +8832,10 @@ class MainViewModel internal constructor(
         }
 
         if (_findClipsTranscription.value == FindClipsTranscriptionOption.ON_DEVICE) {
-            val selectedModelId = whisperModelManager.selectedModelId.value
-            if (!whisperModelManager.isModelDownloaded(selectedModelId)) {
-                val modelName = whisperModelManager.findModel(selectedModelId).displayName
-                _findClipsPickError.value = "$modelName is not downloaded yet. Download it below or switch to Online."
+            val defaultModelId = _defaultOfflineModelId.value
+            if (!whisperModelManager.isModelDownloaded(defaultModelId)) {
+                val modelName = whisperModelManager.findModel(defaultModelId).displayName
+                _findClipsPickError.value = "Default offline model ($modelName) is not downloaded yet. Download it below or switch to Online."
                 return
             }
         }
@@ -8566,7 +8848,10 @@ class MainViewModel internal constructor(
             clipCount = _findClipsCount.value,
             transcription = _findClipsTranscription.value,
             clipLengths = _findClipsLengths.value,
-            lookForQuery = _findClipsLookForQuery.value.trim()
+            lookForQuery = _findClipsLookForQuery.value.trim(),
+            videoDescription = _findClipsVideoDescription.value
+                .trim()
+                .take(FindClipsJobRecord.MAX_VIDEO_DESCRIPTION_LENGTH)
         )
     }
 
@@ -8578,6 +8863,7 @@ class MainViewModel internal constructor(
         transcription: FindClipsTranscriptionOption,
         clipLengths: Set<ClipLengthOption>,
         lookForQuery: String = "",
+        videoDescription: String = "",
         reuseJobId: String? = null
     ) {
         val resolvedLengths = clipLengths.ifEmpty { setOf(ClipLengthOption.MEDIUM) }
@@ -8623,7 +8909,8 @@ class MainViewModel internal constructor(
             clipLength = resolvedLengths.first(),
             clipLengths = resolvedLengths,
             lookForQuery = lookForQuery,
-            whisperModelId = whisperModelManager.selectedModelId.value,
+            videoDescription = videoDescription.take(FindClipsJobRecord.MAX_VIDEO_DESCRIPTION_LENGTH),
+            whisperModelId = _defaultOfflineModelId.value,
             overallProgressPercent = if (hasCachedTranscript) 70 else 0,
             currentStep = if (hasCachedTranscript) FindClipsStep.ASKING_GEMINI else FindClipsStep.READING_AUDIO,
             steps = initialSteps,
@@ -8682,6 +8969,7 @@ class MainViewModel internal constructor(
             transcription = rec.transcription,
             clipLengths = rec.resolvedClipLengths(),
             lookForQuery = rec.lookForQuery,
+            videoDescription = rec.videoDescription,
             reuseJobId = reuseId
         )
     }
@@ -8754,6 +9042,7 @@ class MainViewModel internal constructor(
     private companion object {
         const val SETTINGS_PREFS_NAME = "clipfarm_settings"
         const val KEY_DEFAULT_TRANSCRIPTION_MODE = "default_transcription_mode"
+        const val KEY_DEFAULT_OFFLINE_MODEL_ID = "default_offline_model_id"
         const val KEY_DEVELOPER_MODE = "developer_mode"
         const val COLOR_PREVIEW_THROTTLE_MS = 50L
     }

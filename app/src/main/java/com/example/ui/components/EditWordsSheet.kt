@@ -53,6 +53,7 @@ import com.example.domain.model.Word
 import com.example.ui.theme.AccentYellow
 import com.example.ui.theme.DividerColor
 import com.example.ui.theme.ErrorRed
+import com.example.ui.theme.OnAccent
 import com.example.ui.theme.SurfaceDark
 import com.example.ui.theme.SurfaceHighlight
 import com.example.ui.theme.SurfaceVariantDark
@@ -227,7 +228,7 @@ fun EditWordsSheet(
                                 onUpdateWord(index, original.copy(text = editText.trim()))
                                 editingWordIndex = null
                             },
-                            colors = ButtonDefaults.buttonColors(containerColor = AccentYellow, contentColor = Color(0xFF121212))
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentYellow, contentColor = OnAccent)
                         ) {
                             Text("Save")
                         }
@@ -265,7 +266,7 @@ fun EditWordsSheet(
                             showConfirmReTranscribe = false
                             onReTranscribe()
                         },
-                        colors = ButtonDefaults.buttonColors(containerColor = AccentYellow, contentColor = Color(0xFF121212))
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentYellow, contentColor = OnAccent)
                     ) {
                         Text("Overwrite")
                     }
@@ -304,7 +305,7 @@ fun EditWordsSheet(
                         showEditSentenceDialog = false
                     },
                     enabled = sentenceDraft.isNotBlank(),
-                    colors = ButtonDefaults.buttonColors(containerColor = AccentYellow, contentColor = Color(0xFF121212))
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentYellow, contentColor = OnAccent)
                 ) {
                     Text("Save")
                 }

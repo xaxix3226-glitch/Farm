@@ -77,26 +77,50 @@ class LayoutControlsTest {
             }
         }
 
-        // Fixed preview frame, reset button, top bar controls, sharpness badge
+        // Preview frame, resolution badge, reset pill, compact sharpness pill, and 4 tabs (no tray open by default)
         composeTestRule.onNodeWithTag("layout_preview_crop_area").assertIsDisplayed()
         composeTestRule.onNodeWithTag("layout_preview_aspect_badge").assertIsDisplayed()
         composeTestRule.onNodeWithTag("layout_reset_button").assertIsDisplayed()
         composeTestRule.onAllNodesWithTag("layout_apply_all_switch").assertCountEquals(0)
-        composeTestRule.onNodeWithTag("layout_safe_zones_toggle").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("layout_recipe_button").assertIsDisplayed()
+        composeTestRule.onAllNodesWithTag("layout_safe_zones_toggle").assertCountEquals(0)
+        composeTestRule.onAllNodesWithTag("layout_recipe_button").assertCountEquals(0)
         composeTestRule.onNodeWithTag("sharpness_badge").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("sharpness_explanation").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("layout_tab_ratio").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("layout_tab_background").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("layout_tab_adjust").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("layout_tab_color").assertIsDisplayed()
+        composeTestRule.onAllNodesWithTag("layout_active_tray").assertCountEquals(0)
 
-        // Scrollable controls
-        composeTestRule.onNodeWithTag("aspect_ratio_selector").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithTag("layout_background_section").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithTag("bg_tile_none").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithTag("bg_tile_blur").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithTag("bg_tile_image").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithTag("bg_tile_color").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithTag("layout_corners_slider").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithTag("layout_rotate_90_button").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithTag("layout_flip_horizontal_button").performScrollTo().assertIsDisplayed()
+        // Tap sharpness badge -> dialog shows explanation & warning details
+        composeTestRule.onNodeWithTag("sharpness_badge").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("sharpness_explanation").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Close").performClick()
+        composeTestRule.waitForIdle()
+
+        // Ratio tab opens and tapping again closes it
+        composeTestRule.onNodeWithTag("layout_tab_ratio").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("aspect_ratio_selector").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("layout_tab_ratio").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onAllNodesWithTag("layout_active_tray").assertCountEquals(0)
+
+        // Background tab shows all 4 tiles
+        composeTestRule.onNodeWithTag("layout_tab_background").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("layout_background_section").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("bg_tile_none").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("bg_tile_blur").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("bg_tile_image").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("bg_tile_color").assertIsDisplayed()
+
+        // Adjust tab shows Corners, Rotate 90°, Flip horizontal
+        composeTestRule.onNodeWithTag("layout_tab_adjust").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("layout_corners_slider").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("layout_rotate_90_button").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("layout_flip_horizontal_button").assertIsDisplayed()
 
         // Legacy controls (Fill/Fit/Split tabs, Height/Position sliders, Crop edges) must be removed
         composeTestRule.onAllNodesWithTag("layout_height_explanation").assertCountEquals(0)
@@ -115,31 +139,35 @@ class LayoutControlsTest {
             }
         }
 
+        // Open Background tab
+        composeTestRule.onNodeWithTag("layout_tab_background").performClick()
+        composeTestRule.waitForIdle()
+
         // Default is Background.None: no blur slider, no color swatches
         composeTestRule.onAllNodesWithTag("layout_blur_strength_slider").assertCountEquals(0)
         composeTestRule.onAllNodesWithTag("layout_color_swatches_row").assertCountEquals(0)
 
         // Tap Blur tile -> Blur slider (0..100) appears, no color swatches
-        composeTestRule.onNodeWithTag("bg_tile_blur").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("bg_tile_blur").performClick()
         composeTestRule.waitForIdle()
         assertTrue(
             (viewModel.currentJob.value?.settings?.layout as? Layout.Canvas)?.background is Background.Blur
         )
-        composeTestRule.onNodeWithTag("layout_blur_strength_slider").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("layout_blur_strength_slider").assertIsDisplayed()
         composeTestRule.onAllNodesWithTag("layout_color_swatches_row").assertCountEquals(0)
 
         // Tap Color tile -> swatches row appears and NO blur slider
-        composeTestRule.onNodeWithTag("bg_tile_color").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("bg_tile_color").performClick()
         composeTestRule.waitForIdle()
         assertTrue(
             (viewModel.currentJob.value?.settings?.layout as? Layout.Canvas)?.background is Background.Color
         )
-        composeTestRule.onNodeWithTag("layout_color_swatches_row").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("layout_color_swatches_row").assertIsDisplayed()
         composeTestRule.onAllNodesWithTag("layout_blur_strength_slider").assertCountEquals(0)
         composeTestRule.onAllNodesWithTag("layout_image_blur_slider").assertCountEquals(0)
 
         // Tap None tile -> returns to Background.None with no sub-controls
-        composeTestRule.onNodeWithTag("bg_tile_none").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("bg_tile_none").performClick()
         composeTestRule.waitForIdle()
         assertEquals(
             Background.None,
@@ -159,8 +187,12 @@ class LayoutControlsTest {
             }
         }
 
+        // Open Adjust tab
+        composeTestRule.onNodeWithTag("layout_tab_adjust").performClick()
+        composeTestRule.waitForIdle()
+
         // Rotate 90° cycles 0 -> 90 -> 180 -> 270 -> 0
-        composeTestRule.onNodeWithTag("layout_rotate_90_button").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("layout_rotate_90_button").performClick()
         composeTestRule.waitForIdle()
         assertEquals(
             90,
@@ -175,7 +207,7 @@ class LayoutControlsTest {
         )
 
         // Flip horizontal toggles true / false
-        composeTestRule.onNodeWithTag("layout_flip_horizontal_button").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("layout_flip_horizontal_button").performClick()
         composeTestRule.waitForIdle()
         assertTrue(
             (viewModel.currentJob.value?.settings?.layout as? Layout.Canvas)?.window?.flipHorizontal == true

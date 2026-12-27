@@ -61,24 +61,11 @@ class LayoutGlEffect(
                 onFrameRenderedUs = onFrameRenderedUs
             )
         } catch (e: Throwable) {
-            Log.e("LayoutGlEffect", "LayoutShaderProgram init failed: ${e.message}", e)
-            AppErrorReporter.report("LayoutGlEffect.toGlShaderProgram", e, AppErrorSeverity.WARNING, showBanner = true)
-            onFallback?.invoke("Fit background error; falling back to Fill")
-            LayoutShaderProgram(
-                context = context,
-                useHdr = useHdr,
-                layout = Layout.Fill(),
-                outputWidth = outputWidth,
-                outputHeight = outputHeight,
-                aspect = aspect,
-                scalerQuality = scalerQuality,
-                sharpeningMode = sharpeningMode,
-                sharpeningCustomPct = sharpeningCustomPct,
-                onFallback = null,
-                onInputConfigured = onInputConfigured,
-                diagnostics = diagnostics,
-                onFrameRenderedUs = onFrameRenderedUs
-            )
+            val message = "Export framing failed: ${e.message ?: e::class.java.simpleName}"
+            Log.e("LayoutGlEffect", message, e)
+            AppErrorReporter.report("LayoutGlEffect.toGlShaderProgram", e, message, AppErrorSeverity.ERROR, showBanner = true)
+            onFallback?.invoke(message)
+            throw IllegalStateException(message, e)
         }
     }
 }
@@ -381,11 +368,11 @@ private class LayoutShaderProgram(
         try {
             renderLayout(inputTexId, presentationTimeUs)
         } catch (e: Throwable) {
-            Log.e("LayoutGlEffect", "renderLayout failed: ${e.message}", e)
-            AppErrorReporter.report("LayoutGlEffect.drawFrame", e, AppErrorSeverity.WARNING, showBanner = true)
-            onFallback?.invoke("Fit background render error; falling back to Fill")
-            layout = Layout.Fill()
-            renderLayout(inputTexId, presentationTimeUs)
+            val message = "Export framing render failed: ${e.message ?: e::class.java.simpleName}"
+            Log.e("LayoutGlEffect", message, e)
+            AppErrorReporter.report("LayoutGlEffect.drawFrame", e, message, AppErrorSeverity.ERROR, showBanner = true)
+            onFallback?.invoke(message)
+            throw IllegalStateException(message, e)
         }
     }
 
@@ -820,9 +807,11 @@ private class LayoutShaderProgram(
                 bitmap.recycle()
             }
         } catch (e: Exception) {
-            Log.e("LayoutGlEffect", "Failed to load background image: ${e.message}", e)
-            AppErrorReporter.report("LayoutGlEffect.loadBgImageTexture", e, AppErrorSeverity.WARNING, showBanner = true)
-            onFallback?.invoke("Failed to load background image; falling back to Blur")
+            val message = "Failed to load background image: ${e.message ?: e::class.java.simpleName}"
+            Log.e("LayoutGlEffect", message, e)
+            AppErrorReporter.report("LayoutGlEffect.loadBgImageTexture", e, message, AppErrorSeverity.ERROR, showBanner = true)
+            onFallback?.invoke(message)
+            throw IllegalStateException(message, e)
         }
     }
 

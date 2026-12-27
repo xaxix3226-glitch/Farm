@@ -104,6 +104,7 @@ import com.example.ui.theme.DividerColor
 import com.example.ui.theme.ErrorRed
 import com.example.ui.theme.Ground
 import com.example.ui.theme.OnAccent
+import com.example.ui.theme.OnError
 import com.example.ui.theme.Raised
 import com.example.ui.theme.Surface
 import com.example.ui.theme.TextPrimary
@@ -316,7 +317,7 @@ fun HomeScreen(
                                 },
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = if (isFindingFailed) TextPrimary else OnAccent,
+                                color = if (isFindingFailed) OnError else OnAccent,
                                 letterSpacing = 0.6.sp
                             )
                         }
@@ -1006,7 +1007,7 @@ fun HomeScreen(
                         viewModel.deleteProject(target.id, alsoDeleteExports = alsoDeleteExportsChecked)
                         projectForDelete = null
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = ErrorRed, contentColor = TextPrimary),
+                    colors = ButtonDefaults.buttonColors(containerColor = ErrorRed, contentColor = OnError),
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.testTag("delete_project_confirm_button")
                 ) {

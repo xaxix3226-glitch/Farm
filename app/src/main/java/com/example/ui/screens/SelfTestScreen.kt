@@ -267,7 +267,7 @@ fun SelfTestScreen(
                 )
                 Button(
                     onClick = { runAllTests() },
-                    colors = ButtonDefaults.buttonColors(containerColor = Raised),
+                    colors = ButtonDefaults.buttonColors(containerColor = Raised, contentColor = TextPrimary),
                     shape = RoundedCornerShape(10.dp),
                     modifier = Modifier.testTag("retest_button")
                 ) {

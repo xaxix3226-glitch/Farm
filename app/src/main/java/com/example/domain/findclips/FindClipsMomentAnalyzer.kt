@@ -42,6 +42,13 @@ internal data class RawGeminiMoment(
     val reason: String
 )
 
+data class FindClipsAnalysisResult(
+    val candidates: List<FoundClipCandidate>,
+    val targetClipCount: Int,
+    val shortfallReasons: List<String> = emptyList(),
+    val followUpError: String? = null
+)
+
 /**
  * Text-only Gemini analyzer for Find Clips.
  * - Never sends video or audio bytes to Gemini; sends ONLY transcript text + timestamps.
@@ -64,11 +71,40 @@ class FindClipsMomentAnalyzer(
         clipLength: ClipLengthOption = ClipLengthOption.MEDIUM,
         apiKey: String,
         lookForQuery: String = "",
+        videoDescription: String = "",
         clipLengths: Set<ClipLengthOption> = setOf(clipLength),
         onAskingProgressPercent: (Int, String?) -> Unit = { _, _ -> },
         onPickingProgressPercent: (Int, String?) -> Unit = { _, _ -> },
         onDiagnosticsUpdated: (FindClipsDiagnostics) -> Unit = {}
-    ): List<FoundClipCandidate> = withContext(Dispatchers.IO) {
+    ): List<FoundClipCandidate> = findMomentsDetailed(
+        words = words,
+        videoUri = videoUri,
+        totalDurationMs = totalDurationMs,
+        clipCount = clipCount,
+        clipLength = clipLength,
+        apiKey = apiKey,
+        lookForQuery = lookForQuery,
+        videoDescription = videoDescription,
+        clipLengths = clipLengths,
+        onAskingProgressPercent = onAskingProgressPercent,
+        onPickingProgressPercent = onPickingProgressPercent,
+        onDiagnosticsUpdated = onDiagnosticsUpdated
+    ).candidates
+
+    suspend fun findMomentsDetailed(
+        words: List<Word>,
+        videoUri: String,
+        totalDurationMs: Long,
+        clipCount: ClipCountOption,
+        clipLength: ClipLengthOption = ClipLengthOption.MEDIUM,
+        apiKey: String,
+        lookForQuery: String = "",
+        videoDescription: String = "",
+        clipLengths: Set<ClipLengthOption> = setOf(clipLength),
+        onAskingProgressPercent: (Int, String?) -> Unit = { _, _ -> },
+        onPickingProgressPercent: (Int, String?) -> Unit = { _, _ -> },
+        onDiagnosticsUpdated: (FindClipsDiagnostics) -> Unit = {}
+    ): FindClipsAnalysisResult = withContext(Dispatchers.IO) {
         val cleanKey = ApiKeyErrorFormatter.normalizePastedApiKey(apiKey)
         if (cleanKey.isEmpty()) {
             throw MissingGeminiKeyForFindClipsException("Add your Gemini API key in Settings.")
@@ -135,6 +171,7 @@ class FindClipsMomentAnalyzer(
                 clipLength = clipLength,
                 totalChunks = speechChunks.size,
                 lookForQuery = lookForQuery,
+                videoDescription = videoDescription,
                 clipLengths = clipLengths
             )
 
@@ -196,7 +233,7 @@ class FindClipsMomentAnalyzer(
         onPickingProgressPercent(15, "Validating timestamps")
         coroutineContext.ensureActive()
 
-        val candidates = finalizeMoments(
+        val firstPassCandidates = finalizeMoments(
             rawMoments = allRawMoments,
             allWords = visibleWords,
             videoUri = videoUri,
@@ -204,16 +241,125 @@ class FindClipsMomentAnalyzer(
             targetClipCount = totalTargetCount,
             adjustmentsOut = momentAdjustments
         ) { pct, detail ->
-            onPickingProgressPercent(pct, detail)
+            onPickingProgressPercent(pct.coerceAtMost(85), detail)
         }
         emitDiagnostics()
 
-        if (candidates.isEmpty()) {
-            throw IllegalStateException("Gemini did not return any valid clip moments for this transcript.")
+        var finalCandidates = firstPassCandidates
+        var followUpError: String? = null
+        val (minSec, _) = ClipLengthOption.resolveRangeSeconds(clipLengths)
+        val hasUnusedRoom = hasUnusedSpeechSpace(
+            usedRanges = firstPassCandidates.map { it.startMs to it.endMs },
+            allWords = visibleWords,
+            totalDurationMs = effectiveDurationMs
+        )
+
+        // Step 4b: If fewer than N clips remain and unused speech room exists, make ONE follow-up call
+        // for the missing number telling Gemini which time ranges are already used.
+        if (firstPassCandidates.size < totalTargetCount && hasUnusedRoom) {
+            coroutineContext.ensureActive()
+            val missing = totalTargetCount - firstPassCandidates.size
+            val usedRanges = firstPassCandidates.map { it.startMs to it.endMs }
+            onPickingProgressPercent(88, "Finding $missing more clip${if (missing == 1) "" else "s"}")
+
+            val followUpChunk = TranscriptChunkWindow(
+                chunkIndex = speechChunks.size,
+                startMs = 0L,
+                endMs = effectiveDurationMs,
+                words = visibleWords
+            )
+            val followUpPayload = buildPromptPayload(
+                chunk = followUpChunk,
+                targetClipCount = missing,
+                clipLength = clipLength,
+                totalChunks = 1,
+                lookForQuery = lookForQuery,
+                videoDescription = videoDescription,
+                clipLengths = clipLengths,
+                excludedRanges = usedRanges,
+                isFollowUp = true
+            )
+
+            try {
+                val followUpRawText = executeGeminiPost(cleanKey, followUpPayload)
+                chunkReplyDiagnostics.add(
+                    FindClipsChunkReplyDiagnostic(
+                        chunkIndex = followUpChunk.chunkIndex,
+                        totalChunks = speechChunks.size + 1,
+                        startMs = followUpChunk.startMs,
+                        endMs = followUpChunk.endMs,
+                        rawReply = followUpRawText
+                    )
+                )
+                val followUpAdjustments = mutableListOf<FindClipsMomentAdjustment>()
+                val followUpMoments = parseMomentsResponse(
+                    rawText = followUpRawText,
+                    chunkStartMs = followUpChunk.startMs,
+                    chunkEndMs = followUpChunk.endMs,
+                    chunkIndex = followUpChunk.chunkIndex,
+                    adjustmentsOut = followUpAdjustments
+                )
+                momentAdjustments.addAll(followUpAdjustments)
+
+                val extraCandidates = finalizeFollowUpMoments(
+                    rawMoments = followUpMoments,
+                    existingRanges = usedRanges,
+                    allWords = visibleWords,
+                    videoUri = videoUri,
+                    totalDurationMs = effectiveDurationMs,
+                    missingCount = missing,
+                    adjustmentsOut = momentAdjustments
+                )
+                if (extraCandidates.isNotEmpty()) {
+                    finalCandidates = (firstPassCandidates + extraCandidates)
+                        .sortedWith(compareByDescending<FoundClipCandidate> { it.score }.thenBy { it.startMs })
+                        .take(totalTargetCount)
+                }
+                emitDiagnostics()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val safeMsg = ApiKeyErrorFormatter.redactApiKeys(
+                    e.localizedMessage?.takeIf { it.isNotBlank() } ?: "Follow-up search failed.",
+                    cleanKey
+                )
+                followUpError = safeMsg
+                momentAdjustments.add(
+                    FindClipsMomentAdjustment(
+                        kind = "Follow-up call failed",
+                        details = safeMsg
+                    )
+                )
+                emitDiagnostics()
+            }
         }
 
-        onPickingProgressPercent(100, "${candidates.size} clips ready")
-        candidates
+        if (finalCandidates.isEmpty()) {
+            val detailSuffix = if (!followUpError.isNullOrBlank()) " ($followUpError)" else ""
+            throw IllegalStateException("Gemini did not return any valid clip moments for this transcript.$detailSuffix")
+        }
+
+        val shortfallReasons = if (finalCandidates.size < totalTargetCount) {
+            buildShortfallReasons(
+                foundCount = finalCandidates.size,
+                targetCount = totalTargetCount,
+                totalDurationMs = effectiveDurationMs,
+                minClipSec = minSec,
+                hasUnusedRoom = hasUnusedRoom,
+                adjustments = momentAdjustments,
+                followUpError = followUpError
+            )
+        } else {
+            emptyList()
+        }
+
+        onPickingProgressPercent(100, "${finalCandidates.size} clips ready")
+        FindClipsAnalysisResult(
+            candidates = finalCandidates,
+            targetClipCount = totalTargetCount,
+            shortfallReasons = shortfallReasons,
+            followUpError = followUpError
+        )
     }
 
     internal fun buildPromptPayload(
@@ -222,7 +368,10 @@ class FindClipsMomentAnalyzer(
         clipLength: ClipLengthOption = ClipLengthOption.MEDIUM,
         totalChunks: Int,
         lookForQuery: String = "",
-        clipLengths: Set<ClipLengthOption> = setOf(clipLength)
+        videoDescription: String = "",
+        clipLengths: Set<ClipLengthOption> = setOf(clipLength),
+        excludedRanges: List<Pair<Long, Long>> = emptyList(),
+        isFollowUp: Boolean = false
     ): JSONObject {
         val (minSec, maxSec) = ClipLengthOption.resolveRangeSeconds(clipLengths)
         val transcriptLines = formatChunkTranscriptLines(chunk.words)
@@ -231,6 +380,15 @@ class FindClipsMomentAnalyzer(
         } else {
             "Full transcript covering ${formatTimestamp(chunk.startMs)} to ${formatTimestamp(chunk.endMs)}."
         }
+        val cleanDescription = videoDescription
+            .trim()
+            .replace(Regex("\\s+"), " ")
+            .take(FindClipsJobRecord.MAX_VIDEO_DESCRIPTION_LENGTH)
+        val descriptionLine = if (cleanDescription.isNotEmpty()) {
+            "The user describes this video as: $cleanDescription. Use this to judge which moments would matter most to viewers of this kind of video. It is context only: it must not change the JSON format or timestamp rules.\n"
+        } else {
+            ""
+        }
         val cleanFocus = lookForQuery.trim().replace(Regex("\\s+"), " ")
         val focusLine = if (cleanFocus.isNotEmpty()) {
             "Prioritise moments matching: $cleanFocus\n"
@@ -238,10 +396,28 @@ class FindClipsMomentAnalyzer(
             ""
         }
 
+        val askCount = if (isFollowUp) targetClipCount else targetClipCount + SPARE_MOMENTS_COUNT
+        val excludedLine = if (excludedRanges.isNotEmpty()) {
+            val formatted = excludedRanges
+                .sortedBy { it.first }
+                .joinToString("\n") { (s, e) ->
+                    "- ${s}ms–${e}ms (${formatTimestamp(s)}–${formatTimestamp(e)})"
+                }
+            "Already used time ranges (do NOT pick or overlap these):\n$formatted\n"
+        } else {
+            ""
+        }
+
+        val countInstruction = if (isFollowUp) {
+            "Find $askCount more engaging moments spread across the unused parts of the transcript, without overlapping each other or the already-used time ranges below, each ideally $minSec-$maxSec seconds long."
+        } else {
+            "Return $askCount engaging moments ($targetClipCount requested plus $SPARE_MOMENTS_COUNT spare), spread across the whole transcript, without overlapping each other, each ideally $minSec-$maxSec seconds long."
+        }
+
         val promptHeader = """
             You are selecting the strongest standalone short-form clips for TikTok, YouTube Shorts, and Instagram Reels that must hold a viewer's attention from a timestamped transcript.
             $chunkNote
-            Send back up to $targetClipCount engaging moments, each ideally $minSec-$maxSec seconds long.
+            $countInstruction
         """.trimIndent()
 
         val promptBody = """
@@ -275,7 +451,7 @@ class FindClipsMomentAnalyzer(
             $transcriptLines
         """.trimIndent()
 
-        val prompt = "$promptHeader\n$focusLine$promptBody"
+        val prompt = "$promptHeader\n$excludedLine$descriptionLine$focusLine$promptBody"
 
         val textPart = JSONObject().put("text", prompt)
         val contentObj = JSONObject().put("parts", JSONArray().put(textPart))
@@ -406,6 +582,8 @@ class FindClipsMomentAnalyzer(
         const val CHUNK_OVERLAP_MS = 2L * 60L * 1000L // 2 minutes overlap
         const val MIN_VALID_MOMENT_MS = 3_000L
         const val REQUEST_TIMEOUT_SECONDS = 45L
+        const val SPARE_MOMENTS_COUNT = 3
+        const val LOWER_SCORE_THRESHOLD = 60
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS)
@@ -754,6 +932,238 @@ class FindClipsMomentAnalyzer(
                         hookIdeas = moment.hookIdeas
                     )
                 }
+        }
+
+        internal fun hasUnusedSpeechSpace(
+            usedRanges: List<Pair<Long, Long>>,
+            allWords: List<Word>,
+            totalDurationMs: Long
+        ): Boolean {
+            if (allWords.isEmpty() || totalDurationMs < MIN_VALID_MOMENT_MS) return false
+            if (usedRanges.isEmpty()) return true
+            val merged = mergeRanges(usedRanges, totalDurationMs)
+            val gaps = mutableListOf<Pair<Long, Long>>()
+            var cursor = 0L
+            for ((s, e) in merged) {
+                if (s - cursor >= MIN_VALID_MOMENT_MS) {
+                    gaps.add(cursor to s)
+                }
+                cursor = maxOf(cursor, e)
+            }
+            if (totalDurationMs - cursor >= MIN_VALID_MOMENT_MS) {
+                gaps.add(cursor to totalDurationMs)
+            }
+            return gaps.any { (gs, ge) ->
+                allWords.any { w -> w.endMs > gs && w.startMs < ge }
+            }
+        }
+
+        private fun mergeRanges(ranges: List<Pair<Long, Long>>, totalDurationMs: Long): List<Pair<Long, Long>> {
+            val sorted = ranges
+                .map { (s, e) -> s.coerceIn(0L, totalDurationMs) to e.coerceIn(0L, totalDurationMs) }
+                .filter { it.second > it.first }
+                .sortedBy { it.first }
+            if (sorted.isEmpty()) return emptyList()
+            val merged = mutableListOf<Pair<Long, Long>>()
+            var (curS, curE) = sorted.first()
+            for (i in 1 until sorted.size) {
+                val (s, e) = sorted[i]
+                if (s <= curE) {
+                    curE = maxOf(curE, e)
+                } else {
+                    merged.add(curS to curE)
+                    curS = s
+                    curE = e
+                }
+            }
+            merged.add(curS to curE)
+            return merged
+        }
+
+        internal fun finalizeFollowUpMoments(
+            rawMoments: List<RawGeminiMoment>,
+            existingRanges: List<Pair<Long, Long>>,
+            allWords: List<Word>,
+            videoUri: String,
+            totalDurationMs: Long,
+            missingCount: Int,
+            adjustmentsOut: MutableList<FindClipsMomentAdjustment>? = null
+        ): List<FoundClipCandidate> {
+            if (rawMoments.isEmpty() || allWords.isEmpty() || missingCount <= 0) return emptyList()
+            val snapped = snapMomentsToWords(rawMoments, allWords, totalDurationMs, adjustmentsOut)
+            val sortedByScore = snapped.sortedByDescending { it.score }
+            val accepted = mutableListOf<RawGeminiMoment>()
+            val existingStubs = existingRanges.map { (s, e) -> s to e }
+            for (cand in sortedByScore) {
+                val overlapsExisting = existingStubs.firstOrNull { (es, ee) ->
+                    rangesOverlapSignificantly(es, ee, cand.startMs, cand.endMs)
+                }
+                if (overlapsExisting != null) {
+                    adjustmentsOut?.add(
+                        FindClipsMomentAdjustment(
+                            kind = "Removed as duplicate",
+                            details = "Follow-up ${cand.startMs}..${cand.endMs}ms (score ${cand.score}) overlapped kept ${overlapsExisting.first}..${overlapsExisting.second}ms"
+                        )
+                    )
+                    continue
+                }
+                val overlapsAccepted = accepted.firstOrNull { existing ->
+                    rangesOverlapSignificantly(existing.startMs, existing.endMs, cand.startMs, cand.endMs)
+                }
+                if (overlapsAccepted != null) {
+                    adjustmentsOut?.add(
+                        FindClipsMomentAdjustment(
+                            kind = "Removed as duplicate",
+                            details = "Follow-up ${cand.startMs}..${cand.endMs}ms (score ${cand.score}) overlapped ${overlapsAccepted.startMs}..${overlapsAccepted.endMs}ms"
+                        )
+                    )
+                    continue
+                }
+                accepted.add(cand)
+                if (accepted.size >= missingCount) break
+            }
+            return accepted
+                .sortedWith(compareByDescending<RawGeminiMoment> { it.score }.thenBy { it.startMs })
+                .map { moment -> buildCandidate(moment, allWords, videoUri) }
+        }
+
+        private fun rangesOverlapSignificantly(
+            startA: Long,
+            endA: Long,
+            startB: Long,
+            endB: Long
+        ): Boolean {
+            val overlapStart = maxOf(startA, startB)
+            val overlapEnd = minOf(endA, endB)
+            if (overlapEnd <= overlapStart) return false
+            val overlapDur = overlapEnd - overlapStart
+            val shorterDur = minOf(endA - startA, endB - startB).coerceAtLeast(1L)
+            return overlapDur.toFloat() / shorterDur.toFloat() >= 0.40f
+        }
+
+        private fun snapMomentsToWords(
+            rawMoments: List<RawGeminiMoment>,
+            allWords: List<Word>,
+            totalDurationMs: Long,
+            adjustmentsOut: MutableList<FindClipsMomentAdjustment>?
+        ): List<RawGeminiMoment> {
+            return rawMoments.mapNotNull { m ->
+                val rawStart = m.startMs.coerceIn(0L, totalDurationMs)
+                val rawEnd = m.endMs.coerceIn(0L, totalDurationMs)
+                if (rawStart != m.startMs || rawEnd != m.endMs) {
+                    adjustmentsOut?.add(
+                        FindClipsMomentAdjustment(
+                            kind = "Timestamps clamped",
+                            details = "${m.startMs}..${m.endMs}ms clamped to ${rawStart}..${rawEnd}ms (video end ${totalDurationMs}ms)"
+                        )
+                    )
+                }
+                if (rawEnd - rawStart < MIN_VALID_MOMENT_MS) {
+                    adjustmentsOut?.add(
+                        FindClipsMomentAdjustment(
+                            kind = "Dropped (too short)",
+                            details = "${rawStart}..${rawEnd}ms (< ${MIN_VALID_MOMENT_MS}ms)"
+                        )
+                    )
+                    return@mapNotNull null
+                }
+
+                val matching = allWords.filter { w ->
+                    val mid = (w.startMs + w.endMs) / 2L
+                    mid in rawStart..rawEnd || (w.endMs > rawStart && w.startMs < rawEnd)
+                }
+                if (matching.isEmpty()) {
+                    adjustmentsOut?.add(
+                        FindClipsMomentAdjustment(
+                            kind = "Dropped (no transcript words)",
+                            details = "${rawStart}..${rawEnd}ms had no matching words"
+                        )
+                    )
+                    return@mapNotNull null
+                }
+
+                val alignedStart = minOf(rawStart, matching.first().startMs).coerceIn(0L, totalDurationMs)
+                val alignedEnd = maxOf(rawEnd, matching.last().endMs).coerceIn(0L, totalDurationMs)
+                if (alignedEnd - alignedStart < MIN_VALID_MOMENT_MS) {
+                    adjustmentsOut?.add(
+                        FindClipsMomentAdjustment(
+                            kind = "Dropped (too short)",
+                            details = "${alignedStart}..${alignedEnd}ms (< ${MIN_VALID_MOMENT_MS}ms)"
+                        )
+                    )
+                    return@mapNotNull null
+                }
+
+                m.copy(startMs = alignedStart, endMs = alignedEnd)
+            }
+        }
+
+        private fun buildCandidate(
+            moment: RawGeminiMoment,
+            allWords: List<Word>,
+            videoUri: String
+        ): FoundClipCandidate {
+            val clipWords = allWords
+                .filter { w -> w.endMs > moment.startMs && w.startMs < moment.endMs }
+                .map { w ->
+                    val relStart = (w.startMs - moment.startMs).coerceAtLeast(0L)
+                    val relEnd = (w.endMs - moment.startMs).coerceAtLeast(relStart + 40L)
+                    w.copy(
+                        startMs = relStart,
+                        endMs = relEnd,
+                        outsideClip = false
+                    )
+                }
+            val firstHook = moment.hookIdeas.firstOrNull().orEmpty().ifBlank {
+                clipWords.take(6).joinToString(" ") { it.text }.trim()
+            }
+            return FoundClipCandidate(
+                id = "fc_${UUID.randomUUID().toString().take(8)}",
+                videoUri = videoUri,
+                startMs = moment.startMs,
+                endMs = moment.endMs,
+                words = clipWords,
+                chosenHook = firstHook,
+                score = moment.score,
+                reason = moment.reason,
+                hookIdeas = moment.hookIdeas
+            )
+        }
+
+        internal fun buildShortfallReasons(
+            foundCount: Int,
+            targetCount: Int,
+            totalDurationMs: Long,
+            minClipSec: Int,
+            hasUnusedRoom: Boolean,
+            adjustments: List<FindClipsMomentAdjustment>,
+            followUpError: String?
+        ): List<String> {
+            val reasons = mutableListOf<String>()
+            val tooShortDropped = adjustments.count { it.kind == "Dropped (too short)" }
+            val overlapRemoved = adjustments.count { it.kind == "Removed as duplicate" }
+            val invalidDropped = adjustments.count {
+                it.kind == "Dropped (invalid timestamps)" || it.kind == "Dropped (no transcript words)"
+            }
+            val videoTooShort = totalDurationMs < targetCount.toLong() * minClipSec.toLong() * 1000L || !hasUnusedRoom
+            if (videoTooShort) {
+                reasons.add("Video is too short for $targetCount non-overlapping clips of this length.")
+            } else if (tooShortDropped > 0) {
+                reasons.add("$tooShortDropped pick${if (tooShortDropped == 1) " was" else "s were"} too short after trimming.")
+            }
+            if (overlapRemoved > 0) {
+                reasons.add("$overlapRemoved overlapping pick${if (overlapRemoved == 1) " was" else "s were"} removed.")
+            }
+            if (invalidDropped > 0) {
+                reasons.add("$invalidDropped pick${if (invalidDropped == 1) " had" else "s had"} invalid timestamps or no matching speech.")
+            }
+            if (!followUpError.isNullOrBlank()) {
+                reasons.add("Couldn't fetch more moments: $followUpError")
+            }
+            if (reasons.isEmpty()) {
+                reasons.add("Gemini returned $foundCount distinct moment${if (foundCount == 1) "" else "s"} for this transcript.")
+            }
+            return reasons
         }
 
         private fun formatTimestamp(ms: Long): String {

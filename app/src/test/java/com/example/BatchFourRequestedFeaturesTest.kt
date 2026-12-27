@@ -340,12 +340,28 @@ class BatchFourRequestedFeaturesTest {
         }
         composeTestRule.waitForIdle()
 
-        composeTestRule.onNodeWithTag("layout_color_section").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithTag("layout_color_brightness_slider").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithTag("layout_color_contrast_slider").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithTag("layout_color_saturation_slider").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithTag("layout_color_warmth_slider").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithTag("layout_color_reset_button").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("layout_tab_color").performClick()
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("layout_color_section").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("layout_color_reset_button").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("layout_color_brightness_slider").assertIsDisplayed()
+
+        composeTestRule.onNodeWithTag("color_chip_contrast").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("layout_color_contrast_slider").assertIsDisplayed()
+
+        composeTestRule.onNodeWithTag("color_chip_saturation").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("layout_color_saturation_slider").assertIsDisplayed()
+
+        composeTestRule.onNodeWithTag("color_chip_temperature").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("layout_color_warmth_slider").assertIsDisplayed()
+
+        composeTestRule.onNodeWithTag("color_chip_tint").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("layout_color_tint_slider").assertIsDisplayed()
 
         val customColor = ColorAdjustments(
             brightness = 0.25f,
@@ -370,7 +386,7 @@ class BatchFourRequestedFeaturesTest {
         assertEquals(customColor, persisted!!.settings.colorAdjustments)
 
         // Reset button restores neutral defaults and clears active effects
-        composeTestRule.onNodeWithTag("layout_color_reset_button").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("layout_color_reset_button").performClick()
         composeTestRule.waitForIdle()
         assertTrue(vm.currentJob.value!!.settings.colorAdjustments.isDefault)
         assertTrue(vm.clipPlayer.activeVideoEffects.value.isEmpty())

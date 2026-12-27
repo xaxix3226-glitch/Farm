@@ -67,6 +67,7 @@ import com.example.ui.theme.DividerColor
 import com.example.ui.theme.ErrorRed
 import com.example.ui.theme.Ground
 import com.example.ui.theme.OnAccent
+import com.example.ui.theme.OnError
 import com.example.ui.theme.Raised
 import com.example.ui.theme.Surface
 import com.example.ui.theme.TextPrimary
@@ -388,7 +389,7 @@ fun AllFontsHalfSheet(
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (isBundled && isHidden) Accent else ErrorRed,
-                        contentColor = if (isBundled && isHidden) OnAccent else TextPrimary
+                        contentColor = if (isBundled && isHidden) OnAccent else OnError
                     )
                 ) {
                     Icon(

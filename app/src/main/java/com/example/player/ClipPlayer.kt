@@ -446,6 +446,7 @@ class ClipPlayer(private val context: Context) {
     private fun handlePlaybackBounds(currentPos: Long) {
         if (pauseCutSkipRanges.isNotEmpty()) {
             val nowWall = SystemClock.elapsedRealtime()
+            val approachingCut = pauseCutSkipRanges.firstOrNull { currentPos in (it.first - 25L)..it.first }
             val hitCut = pauseCutSkipRanges.firstOrNull { currentPos >= it.first && currentPos < it.last - 15L }
             if (hitCut != null) {
                 val endMs = clipBounds?.second
@@ -458,14 +459,27 @@ class ClipPlayer(private val context: Context) {
                 if (!alreadyJumpingThere) {
                     lastSkipJumpTargetMs = hitCut.last
                     lastSkipJumpWallMs = nowWall
+                    exoPlayer.volume = 0f
                     seekTo(hitCut.last)
+                    playerScope.launch {
+                        delay(18L)
+                        exoPlayer.volume = savedUserVolume
+                    }
                     return
                 }
+            } else if (approachingCut != null) {
+                val dist = (approachingCut.first - currentPos).coerceIn(0L, 25L)
+                exoPlayer.volume = savedUserVolume * (dist / 25f)
+            } else if (abs(exoPlayer.volume - savedUserVolume) > 0.02f &&
+                (nowWall - lastSkipJumpWallMs) > 30L
+            ) {
+                exoPlayer.volume = savedUserVolume
             }
         }
 
         clipBounds?.let { (start, end) ->
             if (currentPos >= end) {
+                exoPlayer.volume = savedUserVolume
                 if (isLoopingClip) {
                     seekTo(start)
                 } else {

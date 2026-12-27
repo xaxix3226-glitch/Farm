@@ -168,6 +168,7 @@ data class FindClipsJobRecord(
     val clipLength: ClipLengthOption = ClipLengthOption.MEDIUM,
     val clipLengths: Set<ClipLengthOption> = emptySet(),
     val lookForQuery: String = "",
+    val videoDescription: String = "",
     val whisperModelId: String = "fast",
     val overallProgressPercent: Int = 0,
     val currentStep: FindClipsStep = FindClipsStep.READING_AUDIO,
@@ -175,6 +176,9 @@ data class FindClipsJobRecord(
     val errorMessage: String? = null,
     val isKeyError: Boolean = false,
     val candidates: List<FoundClipCandidate> = emptyList(),
+    val targetClipCount: Int = 0,
+    val shortfallReasons: List<String> = emptyList(),
+    val followUpError: String? = null,
     val startedAtMs: Long = 0L,
     val updatedAtMs: Long = 0L
 ) {
@@ -183,6 +187,8 @@ data class FindClipsJobRecord(
     }
 
     companion object {
+        const val MAX_VIDEO_DESCRIPTION_LENGTH = 150
+
         fun defaultSteps(): List<FindClipsStepProgress> =
             FindClipsStep.entries.map { FindClipsStepProgress(step = it) }
     }

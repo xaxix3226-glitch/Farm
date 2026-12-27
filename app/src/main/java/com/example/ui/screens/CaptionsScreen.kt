@@ -51,12 +51,21 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
-import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
-import androidx.compose.material3.TabRowDefaults
-import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Mood
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.Surface
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -107,6 +116,7 @@ import com.example.ui.components.LayoutPreviewFrame
 import com.example.ui.components.TranscriptionSettingsSheet
 import com.example.ui.screens.captions.AllFontsHalfSheet
 import com.example.ui.screens.captions.ColorSlotSelection
+import com.example.ui.screens.captions.EffectsTabContent
 import com.example.ui.screens.captions.FontTabContent
 import com.example.ui.screens.captions.HighlightTabContent
 import com.example.ui.screens.captions.TemplatesTabStripContent
@@ -116,8 +126,9 @@ import com.example.ui.theme.DividerColor
 import com.example.ui.theme.ErrorRed
 import com.example.ui.theme.Ground
 import com.example.ui.theme.OnAccent
+import com.example.ui.theme.OnError
 import com.example.ui.theme.Raised
-import com.example.ui.theme.Surface
+import com.example.ui.theme.SurfaceDark
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.util.FontRepository
@@ -137,6 +148,11 @@ import kotlin.math.abs
 @Composable
 fun CaptionsScreen(
     viewModel: MainViewModel,
+    onBack: () -> Unit = { viewModel.prevStep() },
+    onClose: (() -> Unit)? = null,
+    onContinue: () -> Unit = { viewModel.nextStep() },
+    onSaveAsTemplate: (() -> Unit)? = null,
+    isBatchClipEdit: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -158,6 +174,7 @@ fun CaptionsScreen(
     val pendingModeSwitchTarget by viewModel.pendingModeSwitchTarget.collectAsState()
     val canUndoPauseCuts by viewModel.canUndoPauseCuts.collectAsState()
     val lastAppliedPauseCutCount by viewModel.lastAppliedPauseCutCount.collectAsState()
+    val removePausesTrayState by viewModel.removePausesTrayState.collectAsState()
     val isColorHoldToCompare by viewModel.isColorHoldToCompare.collectAsState()
 
     val currentJob = job ?: return
@@ -181,7 +198,9 @@ fun CaptionsScreen(
     }
 
     val coroutineScope = rememberCoroutineScope()
-    var selectedTabIndex by rememberSaveable { mutableIntStateOf(0) }
+    // Active tool in tray; tapping the active tool closes the tray (null).
+    var selectedToolId by rememberSaveable { mutableStateOf<String?>("templates") }
+    var showOverflowMenu by remember { mutableStateOf(false) }
     var showFontSheet by remember { mutableStateOf(false) }
     var showEditWordsSheet by remember { mutableStateOf(false) }
     val editWordsSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -240,7 +259,7 @@ fun CaptionsScreen(
 
     LaunchedEffect(settings.quality) {
         if (viewModel.whisperModelManager.selectedModelId.value != settings.quality) {
-            viewModel.whisperModelManager.selectModel(settings.quality)
+            viewModel.whisperModelManager.selectModel(settings.quality, persist = false)
         }
     }
 
@@ -249,6 +268,10 @@ fun CaptionsScreen(
             delay(500L)
             showCenterSnapGuide = false
         }
+    }
+
+    LaunchedEffect(activeClip.id, activeClip.pauseCuts.size) {
+        viewModel.syncRemovePausesTrayForClip(activeClip.id)
     }
 
     val activeClipStatus = remember(activeClip.id, activeClip.words, activeClip.transcriptHash, activeClip.hasManualTranscriptEdits, clipTranscriptionStatuses, clipTranscriptionState) {
@@ -261,6 +284,8 @@ fun CaptionsScreen(
         }
     }
     val isDownloadTranscriptEnabled = activeClipStatus == MainViewModel.ClipTranscriptionStatus.READY
+    val isCaptionsReady = activeClipStatus == MainViewModel.ClipTranscriptionStatus.READY &&
+        activeClip.words.any { !it.outsideClip }
     val previewWords = remember(activeClip.id, activeClip.words, clipTranscriptionState) {
         val runningForActiveClip = (clipTranscriptionState as? MainViewModel.ClipTranscriptionState.Running)
             ?.takeIf { it.clipId == activeClip.id }
@@ -313,250 +338,320 @@ fun CaptionsScreen(
         modifier = modifier
             .fillMaxSize()
             .background(Ground)
+            .statusBarsPadding()
+            .navigationBarsPadding()
             .testTag("captions_screen"),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        // COMPACT HEADER STRIP (~50dp so >=50% height preview is guaranteed)
+        // 1. ONE COMPACT TOP BAR: back, "Captions", CC, 😊, Model, ⋮, ×
+        val isOnlineMode = settings.mode == TranscriptionMode.ONLINE_CLOUD
+        val modelDotColor = when {
+            isOnlineMode && !networkStatus.isOnline -> ErrorRed
+            isOnlineMode && networkStatus.isCellular && !settings.allowMobileData -> Amber
+            !isOnlineMode && !downloadedModelIds.contains(settings.quality) -> Amber
+            else -> null
+        }
+
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 2.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            IconButton(
+                onClick = onBack,
+                modifier = Modifier
+                    .size(48.dp)
+                    .testTag("wizard_back_button")
             ) {
-                Text(
-                    text = "Captions",
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = TextPrimary
-                )
-                Switch(
-                    checked = settings.enabled,
-                    onCheckedChange = { viewModel.toggleCaptions(it) },
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = Ground,
-                        checkedTrackColor = Accent,
-                        uncheckedThumbColor = TextSecondary,
-                        uncheckedTrackColor = Raised
-                    ),
-                    modifier = Modifier.testTag("captions_enabled_switch")
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = "Back",
+                    tint = TextPrimary,
+                    modifier = Modifier.size(20.dp)
                 )
             }
 
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                if (currentJob.clips.size > 1 && !currentJob.isBatch) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Text(
-                            text = "Apply to all clips",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = TextSecondary
-                        )
-                        Switch(
-                            checked = currentJob.studioApplyToAllClips,
-                            onCheckedChange = { viewModel.toggleStudioApplyToAll(it) },
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = Ground,
-                                checkedTrackColor = Accent,
-                                uncheckedThumbColor = TextSecondary,
-                                uncheckedTrackColor = Raised
-                            ),
-                            modifier = Modifier.testTag("captions_apply_all_switch")
-                        )
-                    }
-                }
+            Text(
+                text = "Captions",
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+                color = TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 4.dp)
+            )
 
-                val isOnlineMode = settings.mode == TranscriptionMode.ONLINE_CLOUD
-                val isSelectedModelDownloaded = downloadedModelIds.contains(settings.quality)
-                val pillIcon = when {
-                    isOnlineMode -> when (networkStatus) {
-                        NetworkStatus.ONLINE_WIFI -> Icons.Default.Wifi
-                        NetworkStatus.ONLINE_CELLULAR -> Icons.Default.SignalCellularAlt
-                        NetworkStatus.ONLINE_OTHER -> Icons.Default.Cloud
-                        NetworkStatus.OFFLINE -> Icons.Default.CloudOff
-                    }
-                    isSelectedModelDownloaded -> Icons.Default.CheckCircle
-                    else -> Icons.Default.CloudDownload
-                }
-                val pillTint = when {
-                    isOnlineMode && !networkStatus.isOnline -> ErrorRed
-                    isOnlineMode && networkStatus.isCellular && !settings.allowMobileData -> Amber
-                    else -> Accent
-                }
+            // CC (Captions on/off) pill button with 48dp touch target
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .clickable { viewModel.toggleCaptions(!settings.enabled) }
+                    .testTag("captions_enabled_switch"),
+                contentAlignment = Alignment.Center
+            ) {
                 Box(
                     modifier = Modifier
-                        .size(48.dp)
                         .clip(RoundedCornerShape(10.dp))
-                        .background(Surface)
-                        .border(1.dp, DividerColor, RoundedCornerShape(10.dp))
-                        .clickable { showTranscriptionSheet = true }
-                        .testTag("manage_whisper_models_button"),
+                        .background(if (settings.enabled) Accent else Raised)
+                        .border(1.dp, if (settings.enabled) Accent else DividerColor, RoundedCornerShape(10.dp))
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "CC",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = if (settings.enabled) OnAccent else TextSecondary
+                    )
+                }
+            }
+
+            // Emojis on/off pill button with 48dp touch target
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .clickable { viewModel.setEmojisEnabled(!settings.emojisEnabled) }
+                    .testTag("captions_emojis_switch"),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (settings.emojisEnabled) Amber else Raised)
+                        .border(1.dp, if (settings.emojisEnabled) Amber else DividerColor, RoundedCornerShape(10.dp))
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = pillIcon,
-                        contentDescription = "Manage transcription engine and models",
-                        tint = pillTint,
+                        imageVector = Icons.Default.Mood,
+                        contentDescription = if (settings.emojisEnabled) "Emojis on" else "Emojis off",
+                        tint = if (settings.emojisEnabled) OnAccent else TextSecondary,
                         modifier = Modifier.size(18.dp)
                     )
                 }
             }
-        }
 
-        // Visible Emojis on/off switch + Download transcript action
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text(
-                    text = "Emojis",
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = TextPrimary
-                )
-                Switch(
-                    checked = settings.emojisEnabled,
-                    onCheckedChange = { viewModel.setEmojisEnabled(it) },
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = Ground,
-                        checkedTrackColor = Accent,
-                        uncheckedThumbColor = TextSecondary,
-                        uncheckedTrackColor = Raised
-                    ),
-                    modifier = Modifier.testTag("captions_emojis_switch")
-                )
-            }
-
-            OutlinedButton(
-                onClick = { viewModel.exportClipTranscriptPdf(activeClip.id) },
-                enabled = isDownloadTranscriptEnabled,
-                shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, if (isDownloadTranscriptEnabled) Accent else DividerColor),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+            // Model / Transcription button with 48dp touch target
+            Box(
                 modifier = Modifier
-                    .defaultMinSize(minHeight = 48.dp)
-                    .testTag("captions_download_transcript_button")
+                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                    .clickable { showTranscriptionSheet = true }
+                    .testTag("manage_whisper_models_button"),
+                contentAlignment = Alignment.Center
             ) {
-                Icon(
-                    imageVector = Icons.Default.Download,
-                    contentDescription = "Download transcript",
-                    tint = if (isDownloadTranscriptEnabled) Accent else TextSecondary,
-                    modifier = Modifier.size(16.dp)
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = "Download transcript",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = if (isDownloadTranscriptEnabled) Accent else TextSecondary
-                )
-            }
-        }
-
-        // Per-clip status strip (waiting / transcribing / ready); click any clip to open & edit
-        LazyRow(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 2.dp)
-                .testTag("captions_clips_strip"),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            items(currentJob.clips, key = { it.id }) { clip ->
-                val isSelected = clip.id == activeClip.id
-                val clipStatus = clipTranscriptionStatuses[clip.id] ?: when {
-                    (clipTranscriptionState as? MainViewModel.ClipTranscriptionState.Running)?.clipId == clip.id ->
-                        MainViewModel.ClipTranscriptionStatus.TRANSCRIBING
-                    clip.hasManualTranscriptEdits || clip.transcriptHash != null || clip.words.any { !it.outsideClip } ->
-                        MainViewModel.ClipTranscriptionStatus.READY
-                    else -> MainViewModel.ClipTranscriptionStatus.WAITING
-                }
-                val statusColor = when (clipStatus) {
-                    MainViewModel.ClipTranscriptionStatus.READY -> Accent
-                    MainViewModel.ClipTranscriptionStatus.TRANSCRIBING -> Amber
-                    MainViewModel.ClipTranscriptionStatus.WAITING -> TextSecondary
-                }
                 Row(
                     modifier = Modifier
-                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                         .clip(RoundedCornerShape(10.dp))
-                        .background(if (isSelected) Raised else Surface)
-                        .border(
-                            width = if (isSelected) 1.5.dp else 1.dp,
-                            color = if (isSelected) Accent else DividerColor,
-                            shape = RoundedCornerShape(10.dp)
-                        )
-                        .clickable { viewModel.setActiveClip(clip.id) }
-                        .padding(horizontal = 10.dp, vertical = 6.dp)
-                        .testTag("captions_clip_chip_${clip.id}"),
+                        .background(Raised)
+                        .border(1.dp, DividerColor, RoundedCornerShape(10.dp))
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
+                    if (modelDotColor != null) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(androidx.compose.foundation.shape.CircleShape)
+                                .background(modelDotColor)
+                        )
+                    }
                     Text(
-                        text = clip.title.ifBlank { clip.id },
+                        text = "Model",
                         fontSize = 12.sp,
-                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                        color = if (isSelected) TextPrimary else TextSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        fontWeight = FontWeight.SemiBold,
+                        color = TextPrimary,
+                        maxLines = 1
                     )
-                    Box(
+                }
+            }
+
+            // Overflow ⋮ menu
+            Box {
+                IconButton(
+                    onClick = { showOverflowMenu = true },
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("editor_overflow_menu_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.MoreVert,
+                        contentDescription = "Captions menu",
+                        tint = TextPrimary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                DropdownMenu(
+                    expanded = showOverflowMenu,
+                    onDismissRequest = { showOverflowMenu = false },
+                    containerColor = Raised
+                ) {
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = "Download transcript",
+                                color = if (isDownloadTranscriptEnabled) TextPrimary else TextSecondary
+                            )
+                        },
+                        enabled = isDownloadTranscriptEnabled,
+                        trailingIcon = {
+                            Icon(
+                                imageVector = Icons.Default.Download,
+                                contentDescription = "Download transcript",
+                                tint = if (isDownloadTranscriptEnabled) Accent else TextSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        },
+                        onClick = {
+                            showOverflowMenu = false
+                            viewModel.exportClipTranscriptPdf(activeClip.id)
+                        },
+                        modifier = Modifier.testTag("captions_download_transcript_button")
+                    )
+
+                    if (currentJob.clips.size > 1 && !currentJob.isBatch) {
+                        val applyAll = currentJob.studioApplyToAllClips
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = if (applyAll) "Apply to all clips (On)" else "Apply to all clips",
+                                    color = if (applyAll) Accent else TextPrimary
+                                )
+                            },
+                            trailingIcon = if (applyAll) {
+                                {
+                                    Icon(
+                                        imageVector = Icons.Default.Check,
+                                        contentDescription = "Apply to all clips enabled",
+                                        tint = Accent,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            } else null,
+                            onClick = {
+                                viewModel.toggleStudioApplyToAll(!applyAll)
+                                showOverflowMenu = false
+                            },
+                            modifier = Modifier.testTag("captions_apply_all_switch")
+                        )
+                    }
+
+                    if (onSaveAsTemplate != null) {
+                        DropdownMenuItem(
+                            text = { Text("Save as template", color = TextPrimary) },
+                            onClick = {
+                                showOverflowMenu = false
+                                onSaveAsTemplate()
+                            },
+                            modifier = Modifier.testTag("editor_save_as_template_item")
+                        )
+                    }
+                }
+            }
+
+            if (onClose != null && !isBatchClipEdit) {
+                IconButton(
+                    onClick = onClose,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("wizard_close_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Close",
+                        tint = TextPrimary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+        }
+
+        // Clip chips — shown ONLY when there is more than one clip
+        if (currentJob.clips.size > 1) {
+            LazyRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 2.dp)
+                    .testTag("captions_clips_strip"),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                items(currentJob.clips, key = { it.id }) { clip ->
+                    val isSelected = clip.id == activeClip.id
+                    val clipStatus = clipTranscriptionStatuses[clip.id] ?: when {
+                        (clipTranscriptionState as? MainViewModel.ClipTranscriptionState.Running)?.clipId == clip.id ->
+                            MainViewModel.ClipTranscriptionStatus.TRANSCRIBING
+                        clip.hasManualTranscriptEdits || clip.transcriptHash != null || clip.words.any { !it.outsideClip } ->
+                            MainViewModel.ClipTranscriptionStatus.READY
+                        else -> MainViewModel.ClipTranscriptionStatus.WAITING
+                    }
+                    val statusColor = when (clipStatus) {
+                        MainViewModel.ClipTranscriptionStatus.READY -> Accent
+                        MainViewModel.ClipTranscriptionStatus.TRANSCRIBING -> Amber
+                        MainViewModel.ClipTranscriptionStatus.WAITING -> TextSecondary
+                    }
+                    Row(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(statusColor.copy(alpha = 0.16f))
-                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (isSelected) Raised else SurfaceDark)
+                            .border(
+                                width = if (isSelected) 1.5.dp else 1.dp,
+                                color = if (isSelected) Accent else DividerColor,
+                                shape = RoundedCornerShape(10.dp)
+                            )
+                            .clickable { viewModel.setActiveClip(clip.id) }
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                            .testTag("captions_clip_chip_${clip.id}"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Text(
-                            text = clipStatus.label,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = statusColor,
+                            text = clip.title.ifBlank { clip.id },
+                            fontSize = 12.sp,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                            color = if (isSelected) TextPrimary else TextSecondary,
                             maxLines = 1,
-                            modifier = Modifier.testTag("captions_clip_status_${clip.id}")
+                            overflow = TextOverflow.Ellipsis
                         )
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(statusColor.copy(alpha = 0.16f))
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = clipStatus.label,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = statusColor,
+                                maxLines = 1,
+                                modifier = Modifier.testTag("captions_clip_status_${clip.id}")
+                            )
+                        }
                     }
                 }
             }
         }
 
-        // VIDEO PREVIEW (>= 54% height) + 3-TAB CONTROLS + OVERLAY HALF FONT PICKER
+        // 2. LARGE VIDEO PREVIEW filling all free space + COLLAPSIBLE TRAY + 4 TOOLS + CONTINUE
         BoxWithConstraints(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
         ) {
-            val previewHeightDp = (maxHeight * 0.56f).coerceAtLeast(200.dp)
-            val halfSheetMaxHeightDp = (maxHeight * 0.44f).coerceAtLeast(180.dp)
+            val halfSheetMaxHeightDp = (maxHeight * 0.45f).coerceAtLeast(180.dp)
 
             Column(modifier = Modifier.fillMaxSize()) {
-                // LIVE VIDEO PREVIEW (centered 9:16 phone-shaped frame, collapsed or expanded)
+                // LIVE VIDEO PREVIEW (fills all remaining vertical space)
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .then(
-                            if (isPreviewExpanded) {
-                                Modifier.weight(1f)
-                            } else {
-                                Modifier.height(previewHeightDp)
-                            }
-                        ),
+                        .weight(1f),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Box(
@@ -861,7 +956,7 @@ fun CaptionsScreen(
                                     .fillMaxWidth()
                                     .shadow(6.dp, RoundedCornerShape(10.dp))
                                     .clip(RoundedCornerShape(10.dp))
-                                    .background(Surface.copy(alpha = 0.96f))
+                                    .background(SurfaceDark.copy(alpha = 0.96f))
                                     .border(1.dp, Amber.copy(alpha = 0.7f), RoundedCornerShape(10.dp))
                                     .padding(horizontal = 10.dp, vertical = 4.dp)
                                     .testTag("captions_font_warning_banner"),
@@ -912,7 +1007,7 @@ fun CaptionsScreen(
                                     .fillMaxWidth()
                                     .shadow(6.dp, RoundedCornerShape(10.dp))
                                     .clip(RoundedCornerShape(10.dp))
-                                    .background(Surface.copy(alpha = 0.96f))
+                                    .background(SurfaceDark.copy(alpha = 0.96f))
                                     .border(1.dp, Amber.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
                                     .padding(horizontal = 10.dp, vertical = 6.dp)
                                     .testTag("transcription_missing_key_banner"),
@@ -954,11 +1049,7 @@ fun CaptionsScreen(
                                     Text("On-device", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
                                 }
                             }
-                        } else if (clipTranscriptionState is MainViewModel.ClipTranscriptionState.Running ||
-                            clipTranscriptionState is MainViewModel.ClipTranscriptionState.Error ||
-                            isCancelledState ||
-                            isEmptySuccess
-                        ) {
+                        } else if (isCancelledState || isEmptySuccess) {
                             CaptionsStatusBanner(
                                 state = clipTranscriptionState,
                                 onRetry = { startTranscriptionFlow() },
@@ -974,7 +1065,7 @@ fun CaptionsScreen(
                                     .fillMaxWidth()
                                     .shadow(4.dp, RoundedCornerShape(10.dp))
                                     .clip(RoundedCornerShape(10.dp))
-                                    .background(Surface.copy(alpha = 0.96f))
+                                    .background(SurfaceDark.copy(alpha = 0.96f))
                                     .border(1.dp, Accent.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
                                     .padding(horizontal = 10.dp, vertical = 4.dp)
                                     .testTag("pause_cuts_undo_banner"),
@@ -1011,7 +1102,7 @@ fun CaptionsScreen(
                                         .fillMaxWidth()
                                         .shadow(4.dp, RoundedCornerShape(10.dp))
                                         .clip(RoundedCornerShape(10.dp))
-                                        .background(Surface.copy(alpha = 0.94f))
+                                        .background(SurfaceDark.copy(alpha = 0.94f))
                                         .border(1.dp, Accent.copy(alpha = 0.4f), RoundedCornerShape(10.dp))
                                         .padding(horizontal = 10.dp, vertical = 6.dp)
                                         .testTag("gemini_status_banner"),
@@ -1039,7 +1130,7 @@ fun CaptionsScreen(
                                         .fillMaxWidth()
                                         .shadow(4.dp, RoundedCornerShape(10.dp))
                                         .clip(RoundedCornerShape(10.dp))
-                                        .background(Surface.copy(alpha = 0.94f))
+                                        .background(SurfaceDark.copy(alpha = 0.94f))
                                         .border(1.dp, Amber.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
                                         .padding(horizontal = 10.dp, vertical = 4.dp)
                                         .testTag("gemini_status_banner"),
@@ -1077,7 +1168,7 @@ fun CaptionsScreen(
                                         .fillMaxWidth()
                                         .shadow(4.dp, RoundedCornerShape(10.dp))
                                         .clip(RoundedCornerShape(10.dp))
-                                        .background(Surface.copy(alpha = 0.94f))
+                                        .background(SurfaceDark.copy(alpha = 0.94f))
                                         .border(1.dp, ErrorRed.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
                                         .padding(horizontal = 10.dp, vertical = 4.dp)
                                         .testTag("gemini_status_banner"),
@@ -1125,173 +1216,389 @@ fun CaptionsScreen(
                     }
                     }
 
-                    if (settings.enabled && hasPreviewWords) {
-                        Text(
-                            text = "Drag to move · Pinch to resize",
-                            fontSize = 10.sp,
-                            color = TextSecondary,
-                            modifier = Modifier.padding(top = 2.dp, bottom = 6.dp)
-                        )
+                    if (!isPreviewExpanded) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = if (settings.enabled && hasPreviewWords) {
+                                    "Drag to move · Pinch to resize"
+                                } else {
+                                    ""
+                                },
+                                fontSize = 10.sp,
+                                color = TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+
+                            val isPausesOpen = selectedToolId == "pauses"
+                            val hasActiveCuts = activeClip.pauseCuts.isNotEmpty()
+                            Surface(
+                                onClick = {
+                                    selectedToolId = if (isPausesOpen) null else "pauses"
+                                    if (selectedToolId != null) {
+                                        showFontSheet = false
+                                    }
+                                },
+                                enabled = isCaptionsReady,
+                                shape = RoundedCornerShape(10.dp),
+                                color = when {
+                                    !isCaptionsReady -> Raised.copy(alpha = 0.45f)
+                                    isPausesOpen -> Accent
+                                    hasActiveCuts -> Accent.copy(alpha = 0.16f)
+                                    else -> Raised
+                                },
+                                border = BorderStroke(
+                                    1.dp,
+                                    when {
+                                        !isCaptionsReady -> DividerColor.copy(alpha = 0.5f)
+                                        isPausesOpen || hasActiveCuts -> Accent
+                                        else -> DividerColor
+                                    }
+                                ),
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .testTag("captions_remove_pauses_button")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = "Remove pauses",
+                                        fontSize = 12.sp,
+                                        fontWeight = if (isPausesOpen || hasActiveCuts) FontWeight.Bold else FontWeight.SemiBold,
+                                        color = when {
+                                            !isCaptionsReady -> TextSecondary.copy(alpha = 0.65f)
+                                            isPausesOpen -> OnAccent
+                                            hasActiveCuts -> Accent
+                                            else -> TextPrimary
+                                        },
+                                        maxLines = 1
+                                    )
+                                    if (hasActiveCuts && isCaptionsReady) {
+                                        val cutSecs = String.format(
+                                            java.util.Locale.US,
+                                            "%.1fs",
+                                            activeClip.pauseCuts.sumOf { it.durationMs } / 1000f
+                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(if (isPausesOpen) OnAccent.copy(alpha = 0.16f) else Accent.copy(alpha = 0.22f))
+                                                .padding(horizontal = 5.dp, vertical = 1.dp)
+                                        ) {
+                                            Text(
+                                                text = "-$cutSecs",
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (isPausesOpen) OnAccent else Accent
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
-                // 3-TAB BOTTOM PANEL: Templates | Font | Highlight
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .then(
-                            if (isPreviewExpanded) {
-                                Modifier
-                            } else {
-                                Modifier.weight(1f)
-                            }
-                        )
-                        .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
-                        .background(Surface)
-                        .border(
-                            width = 1.dp,
-                            color = DividerColor,
-                            shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)
-                        )
-                        .testTag("captions_bottom_sheet")
-                ) {
-                    val tabTitles = listOf("Templates", "Font", "Highlight")
-                    TabRow(
-                        selectedTabIndex = selectedTabIndex,
-                        containerColor = Surface,
-                        contentColor = Accent,
-                        indicator = { tabPositions ->
-                            TabRowDefaults.SecondaryIndicator(
-                                modifier = Modifier.tabIndicatorOffset(tabPositions[selectedTabIndex]),
-                                height = 2.5.dp,
-                                color = Accent
-                            )
-                        }
+                // Thin transcribing progress line with percentage OR compact error bar with Retry
+                val runningState = clipTranscriptionState as? MainViewModel.ClipTranscriptionState.Running
+                val errorState = clipTranscriptionState as? MainViewModel.ClipTranscriptionState.Error
+                if (runningState != null) {
+                    val pct = (runningState.progress * 100f).toInt().coerceIn(0, 100)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 4.dp)
+                            .testTag("captions_slim_banner"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        tabTitles.forEachIndexed { idx, title ->
-                            Tab(
-                                selected = selectedTabIndex == idx,
-                                onClick = { selectedTabIndex = idx },
-                                text = {
-                                    Text(
-                                        text = title,
-                                        fontSize = 13.sp,
-                                        fontWeight = if (selectedTabIndex == idx) FontWeight.Bold else FontWeight.Medium,
-                                        color = if (selectedTabIndex == idx) Accent else TextSecondary,
-                                        maxLines = 1
-                                    )
-                                },
-                                modifier = Modifier
-                                    .height(48.dp)
-                                    .testTag("captions_tab_${title.lowercase()}")
-                            )
-                        }
-                    }
-
-                    if (!isPreviewExpanded) {
-                        Box(
+                        LinearProgressIndicator(
+                            progress = { runningState.progress.coerceIn(0f, 1f) },
+                            color = Accent,
+                            trackColor = DividerColor,
                             modifier = Modifier
                                 .weight(1f)
-                                .fillMaxWidth()
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                        )
+                        Text(
+                            text = "$pct%",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Accent
+                        )
+                    }
+                } else if (errorState != null && !errorState.isMissingKey) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 4.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(ErrorRed.copy(alpha = 0.14f))
+                            .border(1.dp, ErrorRed.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                            .testTag("captions_slim_banner"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = errorState.message,
+                            fontSize = 11.sp,
+                            color = ErrorRed,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            onClick = { startTranscriptionFlow() },
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag("captions_slim_banner_retry")
                         ) {
-                            when (selectedTabIndex) {
-                                0 -> TemplatesTabStripContent(
-                                    selectedTemplateId = activeTemplateId,
-                                    activeOverrides = activeOverrides,
-                                    previewWords = previewWords,
-                                    hasWords = hasPreviewWords,
-                                    isTranscribing = activeClipStatus == MainViewModel.ClipTranscriptionStatus.TRANSCRIBING,
-                                    captionCustomNotice = captionCustomNotice,
-                                    isRemovePunctuationEnabled = resolvedBehavior.removePunctuation,
-                                    onSelectTemplate = { tpl -> viewModel.setCaptionTemplate(tpl.id) },
-                                    onSelectStylePreset = { styleId -> viewModel.applyStylePreset(styleId) },
-                                    onToggleRemovePunctuation = { enabled -> viewModel.setRemovePunctuation(enabled) },
-                                    onSelectLookEffect = { effId -> viewModel.selectLookEffect(effId) },
-                                    onLookEffectStrengthChange = { str -> viewModel.setLookEffectStrength(str) },
-                                    onSelectMotionEffect = { motId -> viewModel.setMotionEffect(motId) },
-                                    onMotionIntensityChange = { intensity -> viewModel.setMotionIntensity(intensity) },
-                                    onSelectBubblePreset = { bubId -> viewModel.selectBubblePreset(bubId) },
-                                    onResetAllOverrides = { viewModel.resetAllCaptionOverrides() },
-                                    onDismissNotice = { viewModel.dismissCaptionCustomNotice() },
-                                    onTranscribeNow = { startTranscriptionFlow() },
-                                    onAddManualWords = {
-                                        manualCaptionDraft = ""
-                                        showManualCaptionDialog = true
-                                    },
-                                    onSelectBuildUpEmphasisColor = { isGreen ->
-                                        viewModel.setBuildUpFadeEmphasisColor(isGreen)
-                                    },
-                                    onToggleTightWordReadabilityShadow = { enabled ->
-                                        viewModel.setTightWordReadabilityShadow(enabled)
-                                    }
-                                )
+                            Text("Retry", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Accent)
+                        }
+                    }
+                }
 
-                                1 -> FontTabContent(
-                                    activeTemplate = activeTemplate,
-                                    activeOverrides = activeOverrides,
-                                    resolvedFontId = currentFontId,
-                                    brandColors = brandColors,
-                                    onSelectFont = { fontId -> viewModel.setCaptionFont(fontId) },
-                                    onOpenAllFonts = { showFontSheet = true },
-                                    onUpdatePrimaryColor = { argb -> viewModel.updatePrimaryColor(argb) },
-                                    onUpdatePrimaryGradient = { t, b -> viewModel.updatePrimaryGradient(t, b) },
-                                    onUpdateSecondaryColor = { argb -> viewModel.updateSecondaryColor(argb) },
-                                    onResetPrimaryColor = { viewModel.resetPrimaryColorToTemplate() },
-                                    onResetSecondaryColor = { viewModel.resetSecondaryColorToTemplate() },
-                                    onSwapPrimarySecondary = { viewModel.swapPrimarySecondary() },
-                                    onRelinkSecondary = { viewModel.relinkSecondaryToPrimary() },
-                                    onSelectPair = { p, s -> viewModel.applyColorPair(p, s) },
-                                    onSelectHighlightTransition = { mode -> viewModel.setHighlightTransition(mode) },
-                                    onSizeScaleChange = { scale -> viewModel.setCaptionSizeScale(scale) },
-                                    onOpacityChange = { opacity -> viewModel.setCaptionTextOpacity(opacity) },
-                                    onWordSpacingChange = { spacing -> viewModel.setCaptionWordSpacing(spacing) },
-                                    onLetterSpacingChange = { em -> viewModel.setCaptionLetterSpacing(em) },
-                                    onSelectCase = { textCase -> viewModel.setCaptionTextCase(textCase) },
-                                    onToggleBold = { bold -> viewModel.setCaptionBold(bold) },
-                                    onToggleItalic = { italic -> viewModel.setCaptionItalic(italic) },
-                                    onToggleShadow = { enabled -> viewModel.setCaptionShadowEnabled(enabled) },
-                                    onShadowOverride = { c, op, blur, dx, dy -> viewModel.setCaptionShadowOverride(c, op, blur, dx, dy) },
-                                    onStrokeChange = { c, w -> viewModel.setCaptionStrokeOverride(c, w) },
-                                    onGlowToggle = { en -> viewModel.setGlowEnabled(en) },
-                                    onGlowColorChange = { c -> viewModel.setGlowColor(c) },
-                                    onGlowStrengthChange = { str -> viewModel.setGlowStrength(str) },
-                                    onGlowLinkedToggle = { linked -> viewModel.setGlowLinkedToText(linked) },
-                                    onSelectBubble = { bubId -> viewModel.selectBubblePreset(bubId) },
-                                    onBackgroundChange = { c, op -> viewModel.setBackgroundColorAndOpacity(color = c, opacity = op) },
-                                    onCurveChange = { curve -> viewModel.setCaptionCurveAmount(curve) },
-                                    onAddBrandColor = { argb -> viewModel.addBrandColor(argb) },
-                                    onRemoveBrandColor = { argb -> viewModel.removeBrandColor(argb) },
-                                    onRequestEyedropper = { slot -> eyedropperSlotTarget = slot },
-                                    onResetPosition = { viewModel.resetCaptionPosition() },
-                                    onResetAllOverrides = { viewModel.resetAllCaptionOverrides() }
-                                )
+                // 3. COLLAPSIBLE TRAY ABOVE TOOLS (tapping active tool closes it)
+                if (!isPreviewExpanded && selectedToolId != null) {
+                    val trayMaxHeight = if (selectedToolId == "font") 248.dp else 196.dp
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = SurfaceDark,
+                        border = BorderStroke(1.dp, DividerColor),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 4.dp)
+                            .heightIn(max = trayMaxHeight)
+                            .testTag("captions_bottom_sheet")
+                    ) {
+                        when (selectedToolId) {
+                            "templates" -> TemplatesTabStripContent(
+                                selectedTemplateId = activeTemplateId,
+                                activeOverrides = activeOverrides,
+                                previewWords = previewWords,
+                                hasWords = hasPreviewWords,
+                                isTranscribing = activeClipStatus == MainViewModel.ClipTranscriptionStatus.TRANSCRIBING,
+                                captionCustomNotice = captionCustomNotice,
+                                isRemovePunctuationEnabled = resolvedBehavior.removePunctuation,
+                                onSelectTemplate = { tpl -> viewModel.setCaptionTemplate(tpl.id) },
+                                onSelectStylePreset = { styleId -> viewModel.applyStylePreset(styleId) },
+                                onToggleRemovePunctuation = { enabled -> viewModel.setRemovePunctuation(enabled) },
+                                onSelectLookEffect = { effId -> viewModel.selectLookEffect(effId) },
+                                onLookEffectStrengthChange = { str -> viewModel.setLookEffectStrength(str) },
+                                onSelectMotionEffect = { motId -> viewModel.setMotionEffect(motId) },
+                                onMotionIntensityChange = { intensity -> viewModel.setMotionIntensity(intensity) },
+                                onSelectBubblePreset = { bubId -> viewModel.selectBubblePreset(bubId) },
+                                onResetAllOverrides = { viewModel.resetAllCaptionOverrides() },
+                                onDismissNotice = { viewModel.dismissCaptionCustomNotice() },
+                                onTranscribeNow = { startTranscriptionFlow() },
+                                onAddManualWords = {
+                                    manualCaptionDraft = ""
+                                    showManualCaptionDialog = true
+                                },
+                                onSelectBuildUpEmphasisColor = { isGreen ->
+                                    viewModel.setBuildUpFadeEmphasisColor(isGreen)
+                                },
+                                onToggleTightWordReadabilityShadow = { enabled ->
+                                    viewModel.setTightWordReadabilityShadow(enabled)
+                                }
+                            )
 
-                                else -> HighlightTabContent(
-                                    words = previewWords,
-                                    activeTemplate = activeTemplate,
-                                    activeOverrides = activeOverrides,
-                                    brandColors = brandColors,
-                                    isTranscribing = activeClipStatus == MainViewModel.ClipTranscriptionStatus.TRANSCRIBING,
-                                    onToggleWordHighlight = { wordIndex ->
-                                        viewModel.toggleWordHighlightSimple(activeClip.id, wordIndex)
+                            "font" -> FontTabContent(
+                                activeTemplate = activeTemplate,
+                                activeOverrides = activeOverrides,
+                                resolvedFontId = currentFontId,
+                                brandColors = brandColors,
+                                onSelectFont = { fontId -> viewModel.setCaptionFont(fontId) },
+                                onOpenAllFonts = { showFontSheet = true },
+                                onUpdatePrimaryColor = { argb -> viewModel.updatePrimaryColor(argb) },
+                                onUpdatePrimaryGradient = { t, b -> viewModel.updatePrimaryGradient(t, b) },
+                                onUpdateSecondaryColor = { argb -> viewModel.updateSecondaryColor(argb) },
+                                onResetPrimaryColor = { viewModel.resetPrimaryColorToTemplate() },
+                                onResetSecondaryColor = { viewModel.resetSecondaryColorToTemplate() },
+                                onSwapPrimarySecondary = { viewModel.swapPrimarySecondary() },
+                                onRelinkSecondary = { viewModel.relinkSecondaryToPrimary() },
+                                onSelectPair = { p, s -> viewModel.applyColorPair(p, s) },
+                                onSelectHighlightTransition = { mode -> viewModel.setHighlightTransition(mode) },
+                                onSizeScaleChange = { scale -> viewModel.setCaptionSizeScale(scale) },
+                                onOpacityChange = { opacity -> viewModel.setCaptionTextOpacity(opacity) },
+                                onWordSpacingChange = { spacing -> viewModel.setCaptionWordSpacing(spacing) },
+                                onLetterSpacingChange = { em -> viewModel.setCaptionLetterSpacing(em) },
+                                onSelectCase = { textCase -> viewModel.setCaptionTextCase(textCase) },
+                                onToggleBold = { bold -> viewModel.setCaptionBold(bold) },
+                                onToggleItalic = { italic -> viewModel.setCaptionItalic(italic) },
+                                onToggleShadow = { enabled -> viewModel.setCaptionShadowEnabled(enabled) },
+                                onShadowOverride = { c, op, blur, dx, dy -> viewModel.setCaptionShadowOverride(c, op, blur, dx, dy) },
+                                onStrokeChange = { c, w -> viewModel.setCaptionStrokeOverride(c, w) },
+                                onGlowToggle = { en -> viewModel.setGlowEnabled(en) },
+                                onGlowColorChange = { c -> viewModel.setGlowColor(c) },
+                                onGlowStrengthChange = { str -> viewModel.setGlowStrength(str) },
+                                onGlowLinkedToggle = { linked -> viewModel.setGlowLinkedToText(linked) },
+                                onSelectBubble = { bubId -> viewModel.selectBubblePreset(bubId) },
+                                onBackgroundChange = { c, op -> viewModel.setBackgroundColorAndOpacity(color = c, opacity = op) },
+                                onCurveChange = { curve -> viewModel.setCaptionCurveAmount(curve) },
+                                onAddBrandColor = { argb -> viewModel.addBrandColor(argb) },
+                                onRemoveBrandColor = { argb -> viewModel.removeBrandColor(argb) },
+                                onRequestEyedropper = { slot -> eyedropperSlotTarget = slot },
+                                onResetPosition = { viewModel.resetCaptionPosition() },
+                                onResetAllOverrides = { viewModel.resetAllCaptionOverrides() }
+                            )
+
+                            "highlight" -> HighlightTabContent(
+                                words = previewWords,
+                                activeTemplate = activeTemplate,
+                                activeOverrides = activeOverrides,
+                                brandColors = brandColors,
+                                isTranscribing = activeClipStatus == MainViewModel.ClipTranscriptionStatus.TRANSCRIBING,
+                                onToggleWordHighlight = { wordIndex ->
+                                    viewModel.toggleWordHighlightSimple(activeClip.id, wordIndex)
+                                },
+                                onSelectHighlightColor = { argb -> viewModel.setCaptionHighlightColor(argb) },
+                                onSelectHighlightTransition = { mode -> viewModel.setHighlightTransition(mode) },
+                                onAddBrandColor = { argb -> viewModel.addBrandColor(argb) },
+                                onRemoveBrandColor = { argb -> viewModel.removeBrandColor(argb) },
+                                onRequestEyedropper = { eyedropperSlotTarget = ColorSlotSelection.SECONDARY },
+                                onOpenEditWordsSheet = { showEditWordsSheet = true },
+                                onTranscribeNow = { startTranscriptionFlow() },
+                                onAddManualWords = {
+                                    manualCaptionDraft = ""
+                                    showManualCaptionDialog = true
+                                }
+                            )
+
+                            "effects" -> EffectsTabContent(
+                                activeTemplate = activeTemplate,
+                                activeOverrides = activeOverrides,
+                                brandColors = brandColors,
+                                isRemovePunctuationEnabled = resolvedBehavior.removePunctuation,
+                                onToggleRemovePunctuation = { enabled -> viewModel.setRemovePunctuation(enabled) },
+                                onSelectStylePreset = { styleId -> viewModel.applyStylePreset(styleId) },
+                                onSelectLookEffect = { effId -> viewModel.selectLookEffect(effId) },
+                                onLookEffectStrengthChange = { str -> viewModel.setLookEffectStrength(str) },
+                                onSelectMotionEffect = { motId -> viewModel.setMotionEffect(motId) },
+                                onMotionIntensityChange = { intensity -> viewModel.setMotionIntensity(intensity) },
+                                onSelectBubblePreset = { bubId -> viewModel.selectBubblePreset(bubId) },
+                                onStrokeChange = { c, w -> viewModel.setCaptionStrokeOverride(c, w) },
+                                onGlowToggle = { en -> viewModel.setGlowEnabled(en) },
+                                onGlowColorChange = { c -> viewModel.setGlowColor(c) },
+                                onGlowStrengthChange = { str -> viewModel.setGlowStrength(str) },
+                                onGlowLinkedToggle = { linked -> viewModel.setGlowLinkedToText(linked) },
+                                onBackgroundChange = { c, op -> viewModel.setBackgroundColorAndOpacity(color = c, opacity = op) },
+                                onShadowToggle = { enabled -> viewModel.setCaptionShadowEnabled(enabled) },
+                                onShadowOverride = { c, op, blur, dx, dy -> viewModel.setCaptionShadowOverride(c, op, blur, dx, dy) },
+                                onCurveChange = { curve -> viewModel.setCaptionCurveAmount(curve) },
+                                onAddBrandColor = { argb -> viewModel.addBrandColor(argb) },
+                                onRemoveBrandColor = { argb -> viewModel.removeBrandColor(argb) }
+                            )
+
+                            "pauses" -> {
+                                val resolvedTrayState = if (removePausesTrayState.clipId == activeClip.id) {
+                                    removePausesTrayState
+                                } else {
+                                    MainViewModel.RemovePausesTrayUiState(
+                                        clipId = activeClip.id,
+                                        selectedOption = if (activeClip.pauseCuts.isEmpty()) {
+                                            MainViewModel.PauseRemovalOption.OFF
+                                        } else {
+                                            MainViewModel.PauseRemovalOption.BALANCED
+                                        },
+                                        cutCount = activeClip.pauseCuts.size,
+                                        removedMs = activeClip.pauseCuts.sumOf { it.durationMs }
+                                    )
+                                }
+                                RemovePausesTrayContent(
+                                    trayState = resolvedTrayState,
+                                    isCaptionsReady = isCaptionsReady,
+                                    canUndo = canUndoPauseCuts,
+                                    onSelectOption = { option ->
+                                        viewModel.selectPauseRemovalOption(activeClip.id, option)
                                     },
-                                    onSelectHighlightColor = { argb -> viewModel.setCaptionHighlightColor(argb) },
-                                    onSelectHighlightTransition = { mode -> viewModel.setHighlightTransition(mode) },
-                                    onAddBrandColor = { argb -> viewModel.addBrandColor(argb) },
-                                    onRemoveBrandColor = { argb -> viewModel.removeBrandColor(argb) },
-                                    onRequestEyedropper = { eyedropperSlotTarget = ColorSlotSelection.SECONDARY },
-                                    onOpenEditWordsSheet = { showEditWordsSheet = true },
-                                    onTranscribeNow = { startTranscriptionFlow() },
-                                    onAddManualWords = {
-                                        manualCaptionDraft = ""
-                                        showManualCaptionDialog = true
-                                    }
+                                    onUndo = { viewModel.undoPauseCuts(activeClip.id) },
+                                    onReviewCuts = { viewModel.openTightenPausesForClip(activeClip.id) },
+                                    onRetry = { viewModel.retryPauseRemovalAnalysis(activeClip.id) }
                                 )
                             }
                         }
-                    } else {
-                        Spacer(modifier = Modifier.height(6.dp))
                     }
+                }
+
+                // 4. TOOLS BAR: Templates | Font | Highlight | Effects
+                if (!isPreviewExpanded) {
+                    val tools = listOf(
+                        "templates" to "Templates",
+                        "font" to "Font",
+                        "highlight" to "Highlight",
+                        "effects" to "Effects"
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        tools.forEach { (id, label) ->
+                            val isActive = selectedToolId == id
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (isActive) Accent else Raised,
+                                border = BorderStroke(1.dp, if (isActive) Accent else DividerColor),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable {
+                                        selectedToolId = if (isActive) null else id
+                                        if (selectedToolId == null) {
+                                            showFontSheet = false
+                                        }
+                                    }
+                                    .testTag("captions_tab_$id")
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(
+                                        text = label,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (isActive) FontWeight.Bold else FontWeight.SemiBold,
+                                        color = if (isActive) OnAccent else TextPrimary,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 5. CONTINUE BUTTON
+                Button(
+                    onClick = onContinue,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Accent,
+                        contentColor = OnAccent
+                    ),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp)
+                        .padding(bottom = 10.dp)
+                        .height(50.dp)
+                        .testTag("wizard_continue_button")
+                ) {
+                    Text(
+                        text = "Continue",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
             }
 
@@ -1313,7 +1620,7 @@ fun CaptionsScreen(
     if (showManualCaptionDialog) {
         AlertDialog(
             onDismissRequest = { showManualCaptionDialog = false },
-            containerColor = Surface,
+            containerColor = SurfaceDark,
             title = {
                 Text("Add captions manually", fontWeight = FontWeight.Bold, color = TextPrimary)
             },
@@ -1368,7 +1675,7 @@ fun CaptionsScreen(
     if (pendingRegenerateClipId != null) {
         AlertDialog(
             onDismissRequest = { viewModel.dismissRegenerateWarning() },
-            containerColor = Surface,
+            containerColor = SurfaceDark,
             title = {
                 Text("Manual edits will be lost", fontWeight = FontWeight.Bold, color = TextPrimary)
             },
@@ -1389,7 +1696,7 @@ fun CaptionsScreen(
                     }
                     Button(
                         onClick = { viewModel.confirmOverwriteAndRegenerate() },
-                        colors = ButtonDefaults.buttonColors(containerColor = ErrorRed, contentColor = TextPrimary),
+                        colors = ButtonDefaults.buttonColors(containerColor = ErrorRed, contentColor = OnError),
                         modifier = Modifier.testTag("confirm_regenerate_button")
                     ) {
                         Text("Overwrite", fontWeight = FontWeight.Bold)
@@ -1414,11 +1721,13 @@ fun CaptionsScreen(
         }
         TranscriptionSettingsSheet(
             modelManager = viewModel.whisperModelManager,
+            downloadQueue = viewModel.whisperDownloadQueue,
             customWords = currentJob.settings.customWords,
             onCustomWordsChange = { viewModel.setCustomWords(it) },
             onDownloadModel = { viewModel.downloadWhisperModel(it) },
             onDeleteModel = { viewModel.deleteWhisperModel(it) },
             onSelectModel = { viewModel.selectWhisperModel(it) },
+            onCancelDownload = { viewModel.cancelWhisperModelDownload(it) },
             onDismiss = {
                 showTranscriptionSheet = false
                 if (isChooserOpen) viewModel.dismissPendingTranscription()
@@ -1433,7 +1742,10 @@ fun CaptionsScreen(
             transcriptionMode = settings.mode,
             onSelectTranscriptionMode = { viewModel.setTranscriptionMode(it) },
             allowMobileData = settings.allowMobileData,
-            onToggleAllowMobileData = { viewModel.setAllowMobileData(it) },
+            onToggleAllowMobileData = { enabled ->
+                viewModel.setAllowMobileData(enabled)
+                viewModel.whisperDownloadQueue.setNetworkPreference(enabled, rescheduleActiveQueue = true)
+            },
             networkStatus = networkStatus,
             micDictationState = micDictationState,
             onStartMicDictation = { viewModel.startMicDictation(appendToCustomWords = true) },
@@ -1480,7 +1792,7 @@ fun CaptionsScreen(
     applyAllConfirmCount?.let { count ->
         AlertDialog(
             onDismissRequest = { viewModel.dismissApplyAllConfirm() },
-            containerColor = Surface,
+            containerColor = SurfaceDark,
             title = {
                 Text("Replace style on all captions?", fontWeight = FontWeight.Bold, color = TextPrimary)
             },
@@ -1515,7 +1827,7 @@ fun CaptionsScreen(
     if (pendingModeSwitchTarget != null) {
         AlertDialog(
             onDismissRequest = { viewModel.dismissModeSwitchConfirmation() },
-            containerColor = Surface,
+            containerColor = SurfaceDark,
             title = {
                 Text("Replace edited captions?", fontWeight = FontWeight.Bold, color = TextPrimary)
             },
@@ -1529,7 +1841,7 @@ fun CaptionsScreen(
             confirmButton = {
                 Button(
                     onClick = { viewModel.confirmModeSwitchAndRetranscribe() },
-                    colors = ButtonDefaults.buttonColors(containerColor = ErrorRed, contentColor = TextPrimary),
+                    colors = ButtonDefaults.buttonColors(containerColor = ErrorRed, contentColor = OnError),
                     modifier = Modifier.testTag("mode_switch_anyway_button")
                 ) {
                     Text("Switch anyway", fontWeight = FontWeight.Bold)
@@ -1547,3 +1859,163 @@ fun CaptionsScreen(
         )
     }
 }
+
+@Composable
+private fun RemovePausesTrayContent(
+    trayState: MainViewModel.RemovePausesTrayUiState,
+    isCaptionsReady: Boolean,
+    canUndo: Boolean,
+    onSelectOption: (MainViewModel.PauseRemovalOption) -> Unit,
+    onUndo: () -> Unit,
+    onReviewCuts: () -> Unit,
+    onRetry: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+            .testTag("captions_remove_pauses_tray"),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = trayState.summaryText,
+                fontSize = 12.sp,
+                fontWeight = if (trayState.cutCount > 0 || trayState.errorMessage != null) FontWeight.SemiBold else FontWeight.Medium,
+                color = when {
+                    trayState.errorMessage != null -> ErrorRed
+                    trayState.cutCount > 0 -> Accent
+                    else -> TextSecondary
+                },
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("captions_pauses_summary_text")
+            )
+
+            if (trayState.isAnalyzing) {
+                CircularProgressIndicator(
+                    color = Accent,
+                    strokeWidth = 2.dp,
+                    modifier = Modifier
+                        .padding(start = 8.dp)
+                        .size(16.dp)
+                )
+            } else if (trayState.errorMessage != null) {
+                TextButton(
+                    onClick = onRetry,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("captions_pauses_retry_button")
+                ) {
+                    Text(
+                        text = "Retry",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Accent
+                    )
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            MainViewModel.PauseRemovalOption.entries.forEach { option ->
+                val selected = trayState.selectedOption == option
+                val chipEnabled = isCaptionsReady && !trayState.isAnalyzing
+                Surface(
+                    onClick = { onSelectOption(option) },
+                    enabled = chipEnabled,
+                    shape = RoundedCornerShape(10.dp),
+                    color = when {
+                        !chipEnabled && !selected -> Raised.copy(alpha = 0.5f)
+                        selected -> Accent
+                        else -> Raised
+                    },
+                    border = BorderStroke(
+                        1.dp,
+                        if (selected) Accent else DividerColor
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("captions_pause_option_${option.name.lowercase()}")
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(
+                            text = option.label,
+                            fontSize = 12.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                            color = when {
+                                selected -> OnAccent
+                                chipEnabled -> TextPrimary
+                                else -> TextSecondary
+                            },
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedButton(
+                onClick = onUndo,
+                enabled = canUndo && !trayState.isAnalyzing,
+                border = BorderStroke(
+                    1.dp,
+                    if (canUndo && !trayState.isAnalyzing) Accent else DividerColor
+                ),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                modifier = Modifier
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("captions_pauses_undo_button")
+            ) {
+                Text(
+                    text = "Undo",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (canUndo && !trayState.isAnalyzing) TextPrimary else TextSecondary
+                )
+            }
+
+            Button(
+                onClick = onReviewCuts,
+                enabled = isCaptionsReady && !trayState.isAnalyzing,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Raised,
+                    contentColor = TextPrimary,
+                    disabledContainerColor = Raised.copy(alpha = 0.5f),
+                    disabledContentColor = TextSecondary
+                ),
+                border = BorderStroke(1.dp, if (isCaptionsReady && !trayState.isAnalyzing) Accent.copy(alpha = 0.65f) else DividerColor),
+                shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .testTag("captions_pauses_review_button")
+            ) {
+                Text(
+                    text = "Review cuts",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1
+                )
+            }
+        }
+    }
+}
+

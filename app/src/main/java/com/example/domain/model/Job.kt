@@ -177,15 +177,18 @@ sealed class Layout {
     ) : Layout()
 }
 
-fun Layout.toCanvasLayout(): Layout.Canvas = when (this) {
+fun Layout.toCanvasLayout(
+    srcW: Int = 0,
+    srcH: Int = 0,
+    dstW: Int = 0,
+    dstH: Int = 0
+): Layout.Canvas = when (this) {
     is Layout.Canvas -> this
     is Layout.Fit -> {
         val w = resolvedWindow()
         Layout.Canvas(
             window = w.copy(
-                panX = w.panX.coerceIn(0f, 1f),
-                panY = w.panY.coerceIn(0f, 1f),
-                scale = w.scale.coerceAtLeast(1f),
+                scale = (if (w.scale.isFinite()) w.scale else 1f).coerceAtLeast(1f),
                 cornerRadiusDp = w.cornerRadiusDp.coerceIn(0f, 40f)
             ),
             background = background
@@ -193,11 +196,23 @@ fun Layout.toCanvasLayout(): Layout.Canvas = when (this) {
     }
     is Layout.Fill -> {
         val w = resolvedWindow()
+        val fillScale = if (srcW > 0 && srcH > 0 && dstW > 0 && dstH > 0) {
+            val baseCover = com.example.util.computeCanvasPlacement(
+                window = VideoWindow(scale = 1f, panX = 0.5f, panY = 0.5f),
+                srcW = srcW,
+                srcH = srcH,
+                dstW = dstW,
+                dstH = dstH
+            ).coverScale
+            (if (w.scale.isFinite()) w.scale else 1f).coerceAtLeast(1f) * baseCover
+        } else {
+            (if (w.scale.isFinite()) w.scale else 1f).coerceAtLeast(1f)
+        }
         Layout.Canvas(
             window = VideoWindow(
-                panX = w.panX.coerceIn(0f, 1f),
-                panY = w.panY.coerceIn(0f, 1f),
-                scale = 100f, // clamps to full frame cover in computeCanvasPlacement
+                panX = if (w.panX.isFinite()) w.panX else 0.5f,
+                panY = if (w.panY.isFinite()) w.panY else 0.5f,
+                scale = fillScale,
                 cornerRadiusDp = 0f
             ),
             background = Background.None
@@ -450,7 +465,8 @@ fun computeClipSettingsHash(clip: Clip, settings: JobSettings): String {
     )
     val captionSummary = "${settings.captionSettings.enabled}:${settings.captionSettings.emojisEnabled}:$resolvedTemplateId:${settings.captionSettings.activeVariantId}:${settings.captionSettings.fontIdOverride}:${settings.captionSettings.syncMs}:${settings.captionSettings.sizeScale}:${settings.captionSettings.positionX}:${settings.captionSettings.positionY}:${settings.captionSettings.censorProfanity}:${settings.captionSettings.wordsPerCaption}:${settings.captionSettings.languageCode}:${settings.captionSettings.showPunctuation}:${settings.captionSettings.removePunctuation}:${settings.captionSettings.autoContrast}:$breaksSummary:${clip.captionStyleOverrides ?: settings.captionStyleOverrides}:${settings.captionSettings.templateVariants[resolvedTemplateId]}:$resolvedBehavior"
     val encodingSummary = "${settings.sharpeningMode}:${settings.sharpeningCustomPct}:${settings.encodingQuality}:${settings.useHevc}:${settings.performanceMode}:${settings.basicFramingSafe}"
-    val base = "${clip.startMs}-${clip.endMs}-$layoutSummary-$colorSummary-$captionSummary-$audioSummary-$hookSummary-$encodingSummary-${settings.aspect}-${settings.resolution}-${settings.textCardsEnabled}-${settings.textCardsPace}-$wordSummary-$cardsSummary"
+    val pauseCutsSummary = clip.pauseCuts.joinToString(",") { "${it.startMs}:${it.endMs}" }
+    val base = "${clip.startMs}-${clip.endMs}-$layoutSummary-$colorSummary-$captionSummary-$audioSummary-$hookSummary-$encodingSummary-$pauseCutsSummary-${settings.aspect}-${settings.resolution}-${settings.textCardsEnabled}-${settings.textCardsPace}-$wordSummary-$cardsSummary"
     return base.hashCode().toString()
 }
 

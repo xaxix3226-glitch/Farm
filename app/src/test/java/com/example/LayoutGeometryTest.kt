@@ -5,6 +5,7 @@ import com.example.domain.model.Background
 import com.example.domain.model.Layout
 import com.example.domain.model.NormRect
 import com.example.domain.model.VideoWindow
+import com.example.domain.model.toCanvasLayout
 import com.example.util.LayerType
 import com.example.util.computeWindowLayer
 import com.example.util.cropRegionToFill
@@ -290,7 +291,7 @@ class LayoutGeometryTest {
     }
 
     @Test
-    fun testCanvasLayout_coverScaleAndPinchClamping() {
+    fun testCanvasLayout_unlimitedScaleAndTenPercentOverlapBounds() {
         val overScaled = com.example.util.computeCanvasPlacement(
             window = VideoWindow(scale = 99f, panX = 0.5f, panY = 0.5f),
             srcW = 1920,
@@ -298,35 +299,62 @@ class LayoutGeometryTest {
             dstW = 1080,
             dstH = 1920
         )
-        // coverScale for 16:9 inside 9:16 is 1920 / 607.5 = 3.1605
+        // coverScale for 16:9 inside 9:16 is 1920 / 607.5 = 3.1605, kept as reference
         assertEquals(1920f / 607.5f, overScaled.coverScale, 0.01f)
-        assertEquals(overScaled.coverScale, overScaled.clampedScale, 0.001f)
-        assertEquals(1920f, overScaled.dstHeight, 1f)
-        assertTrue(overScaled.dstWidth >= 1080f)
+        // No upper clamp: scale=99 stays 99
+        assertEquals(99f, overScaled.clampedScale, 0.001f)
+        assertEquals(1080f * 99f, overScaled.dstWidth, 1f)
+        assertEquals(607.5f * 99f, overScaled.dstHeight, 1f)
+        // Centered at panX=0.5, panY=0.5
+        assertEquals(0.5f, overScaled.clampedCenterNormX, 0.001f)
+        assertEquals(0.5f, overScaled.clampedCenterNormY, 0.001f)
 
-        // When zoomed wider than frame (at coverScale), extreme pan cannot expose an empty edge
-        val pannedLeftEdge = com.example.util.computeCanvasPlacement(
-            window = VideoWindow(scale = overScaled.coverScale, panX = 0f, panY = 0f),
+        // Minimum scale remains 1.0
+        val underScaled = com.example.util.computeCanvasPlacement(
+            window = VideoWindow(scale = 0.25f, panX = 0.5f, panY = 0.5f),
             srcW = 1920,
             srcH = 1080,
             dstW = 1080,
             dstH = 1920
         )
-        assertTrue("Left edge must not expose empty space (<= 0)", pannedLeftEdge.dstLeft <= 0.5f)
-        assertTrue("Right edge must not expose empty space (>= 1080)", pannedLeftEdge.dstRight >= 1079.5f)
-        assertTrue("Top edge must not expose empty space (<= 0)", pannedLeftEdge.dstTop <= 0.5f)
-        assertTrue("Bottom edge must not expose empty space (>= 1920)", pannedLeftEdge.dstBottom >= 1919.5f)
+        assertEquals(1.0f, underScaled.clampedScale, 0.001f)
 
-        // When fitted vertically (scale = 1.0), vertical pan stays strictly inside frame [0..1920]
-        val fittedMovedTop = com.example.util.computeCanvasPlacement(
-            window = VideoWindow(scale = 1.0f, panX = 0.5f, panY = 0.0f),
+        // Extreme pan allowed past frame edges, keeping >= 10% of frame width and height covered by video
+        val pannedFarLeftTop = com.example.util.computeCanvasPlacement(
+            window = VideoWindow(scale = overScaled.coverScale, panX = -50f, panY = -50f),
             srcW = 1920,
             srcH = 1080,
             dstW = 1080,
             dstH = 1920
         )
-        assertEquals(0f, fittedMovedTop.dstTop, 0.5f)
-        assertEquals(607.5f, fittedMovedTop.dstBottom, 0.5f)
+        assertEquals("Right edge stops at 10% of frame width", 1080f * 0.10f, pannedFarLeftTop.dstRight, 0.5f)
+        assertEquals("Bottom edge stops at 10% of frame height", 1920f * 0.10f, pannedFarLeftTop.dstBottom, 0.5f)
+
+        val pannedFarRightBottom = com.example.util.computeCanvasPlacement(
+            window = VideoWindow(scale = overScaled.coverScale, panX = 50f, panY = 50f),
+            srcW = 1920,
+            srcH = 1080,
+            dstW = 1080,
+            dstH = 1920
+        )
+        assertEquals("Left edge stops at 90% of frame width", 1080f * 0.90f, pannedFarRightBottom.dstLeft, 0.5f)
+        assertEquals("Top edge stops at 90% of frame height", 1920f * 0.90f, pannedFarRightBottom.dstTop, 0.5f)
+
+        // Even at fitted scale=1.0, extreme pan leaves >= 10% width and height showing video
+        val fittedFarLeftTop = com.example.util.computeCanvasPlacement(
+            window = VideoWindow(scale = 1.0f, panX = -20f, panY = -20f),
+            srcW = 1920,
+            srcH = 1080,
+            dstW = 1080,
+            dstH = 1920
+        )
+        assertTrue(fittedFarLeftTop.dstRight >= 1080f * 0.10f - 0.5f)
+        assertTrue(fittedFarLeftTop.dstBottom >= 1920f * 0.10f - 0.5f)
+
+        // Legacy Layout.Fill converts to exact coverScale (not 100f)
+        val fillConverted = Layout.Fill(panX = 0.5f, panY = 0.5f, scale = 1.0f)
+            .toCanvasLayout(srcW = 1920, srcH = 1080, dstW = 1080, dstH = 1920)
+        assertEquals(overScaled.coverScale, fillConverted.window.scale, 0.01f)
     }
 
     @Test
@@ -366,8 +394,10 @@ class LayoutGeometryTest {
         ).coverScale
         assertEquals((1920f / (1080f * 1080f / 1920f)), cover, 0.01f)
 
+        val vidH = 1080f * cover
+        val topAlignedPanY = (vidH * 0.5f) / 1080f
         val topPlacement = com.example.util.computeCanvasPlacement(
-            window = VideoWindow(scale = cover, panX = 0.5f, panY = 0f),
+            window = VideoWindow(scale = cover, panX = 0.5f, panY = topAlignedPanY),
             srcW = 1080,
             srcH = 1920,
             dstW = 1920,
@@ -377,10 +407,10 @@ class LayoutGeometryTest {
         assertEquals(1920f, topPlacement.dstRight, 0.5f)
         assertEquals(0f, topPlacement.dstTop, 0.5f)
         assertEquals(topPlacement.dstHeight, topPlacement.dstBottom, 0.5f)
-        assertEquals(0f, topPlacement.clampedCenterNormY, 0.001f)
 
+        val bottomAlignedPanY = (1080f - vidH * 0.5f) / 1080f
         val bottomPlacement = com.example.util.computeCanvasPlacement(
-            window = VideoWindow(scale = cover, panX = 0.5f, panY = 1f),
+            window = VideoWindow(scale = cover, panX = 0.5f, panY = bottomAlignedPanY),
             srcW = 1080,
             srcH = 1920,
             dstW = 1920,
@@ -388,20 +418,18 @@ class LayoutGeometryTest {
         )
         assertEquals(1080f, bottomPlacement.dstBottom, 0.5f)
         assertEquals(1080f - bottomPlacement.dstHeight, bottomPlacement.dstTop, 0.5f)
-        assertEquals(1f, bottomPlacement.clampedCenterNormY, 0.001f)
 
-        val midPlacement = com.example.util.computeCanvasPlacement(
-            window = VideoWindow(scale = cover, panX = 0.5f, panY = 0.25f),
+        // Preview rect (computeCanvasPlacement) and export rect (layoutRects FOREGROUND) must match exactly even above coverScale
+        val zoomedWindow = VideoWindow(scale = cover * 2.2f, panX = 0.2f, panY = 1.15f)
+        val previewPlacement = com.example.util.computeCanvasPlacement(
+            window = zoomedWindow,
             srcW = 1080,
             srcH = 1920,
             dstW = 1920,
             dstH = 1080
         )
-        assertEquals(0.25f, midPlacement.clampedCenterNormY, 0.001f)
-
-        // Preview rect (computeCanvasPlacement) and export rect (layoutRects FOREGROUND) must match exactly
         val exportCalc = layoutRects(
-            layout = Layout.Canvas(window = VideoWindow(scale = cover, panX = 0.5f, panY = 0.25f)),
+            layout = Layout.Canvas(window = zoomedWindow),
             srcW = 1080,
             srcH = 1920,
             dstW = 1920,
@@ -409,24 +437,26 @@ class LayoutGeometryTest {
             aspect = AspectRatio.SIXTEEN_NINE
         )
         val fg = exportCalc.layers.first { it.type == LayerType.FOREGROUND }
-        assertEquals(midPlacement.dstLeft, fg.dstLeft, 0.01f)
-        assertEquals(midPlacement.dstTop, fg.dstTop, 0.01f)
-        assertEquals(midPlacement.dstRight, fg.dstRight, 0.01f)
-        assertEquals(midPlacement.dstBottom, fg.dstBottom, 0.01f)
+        assertEquals(previewPlacement.dstLeft, fg.dstLeft, 0.01f)
+        assertEquals(previewPlacement.dstTop, fg.dstTop, 0.01f)
+        assertEquals(previewPlacement.dstRight, fg.dstRight, 0.01f)
+        assertEquals(previewPlacement.dstBottom, fg.dstBottom, 0.01f)
     }
 
     @Test
     fun testCanvasLayout_sixteenNineInNineSixteen_pansLeftToRight() {
         val cover = com.example.util.computeCanvasPlacement(
-            window = VideoWindow(scale = 99f),
+            window = VideoWindow(scale = 1.0f),
             srcW = 1920,
             srcH = 1080,
             dstW = 1080,
             dstH = 1920
         ).coverScale
+        val vidW = 1080f * cover
 
+        val leftAlignedPanX = (vidW * 0.5f) / 1080f
         val leftEdge = com.example.util.computeCanvasPlacement(
-            window = VideoWindow(scale = cover, panX = 0f, panY = 0.5f),
+            window = VideoWindow(scale = cover, panX = leftAlignedPanX, panY = 0.5f),
             srcW = 1920,
             srcH = 1080,
             dstW = 1080,
@@ -434,10 +464,10 @@ class LayoutGeometryTest {
         )
         assertEquals(0f, leftEdge.dstLeft, 0.5f)
         assertEquals(leftEdge.dstWidth, leftEdge.dstRight, 0.5f)
-        assertEquals(0f, leftEdge.clampedCenterNormX, 0.001f)
 
+        val rightAlignedPanX = (1080f - vidW * 0.5f) / 1080f
         val rightEdge = com.example.util.computeCanvasPlacement(
-            window = VideoWindow(scale = cover, panX = 1f, panY = 0.5f),
+            window = VideoWindow(scale = cover, panX = rightAlignedPanX, panY = 0.5f),
             srcW = 1920,
             srcH = 1080,
             dstW = 1080,
@@ -445,6 +475,5 @@ class LayoutGeometryTest {
         )
         assertEquals(1080f, rightEdge.dstRight, 0.5f)
         assertEquals(1080f - rightEdge.dstWidth, rightEdge.dstLeft, 0.5f)
-        assertEquals(1f, rightEdge.clampedCenterNormX, 0.001f)
     }
 }

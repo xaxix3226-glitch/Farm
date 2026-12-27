@@ -114,10 +114,9 @@ class TranscriptionModalTest {
         composeTestRule.onNodeWithTag("transcription_settings_sheet").assertIsDisplayed()
         composeTestRule.onNodeWithTag("mode_online_cloud").assertExists()
         composeTestRule.onNodeWithTag("allow_mobile_data_switch").assertExists()
-        composeTestRule.onNodeWithTag("selected_whisper_model_card").assertExists()
-        composeTestRule.onNodeWithTag("change_whisper_model_button").performClick()
+        composeTestRule.onNodeWithTag("mode_on_device_whisper").performClick()
         composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithTag("whisper_model_picker_sheet").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("selected_whisper_model_card").assertExists()
         composeTestRule.onNodeWithTag("model_card_fast").assertExists()
         composeTestRule.onNodeWithTag("model_card_accurate").assertExists()
         composeTestRule.onNodeWithTag("model_card_best").assertExists()
@@ -139,7 +138,7 @@ class TranscriptionModalTest {
         composeTestRule.onNodeWithTag("manage_whisper_models_button").performClick()
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("selected_whisper_model_card").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("change_whisper_model_button").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("model_card_fast").assertIsDisplayed()
 
         assertEquals("fast", viewModel.whisperModelManager.selectedModelId.value)
         assertEquals("fast", viewModel.currentJob.value?.settings?.captionSettings?.quality)
@@ -253,26 +252,17 @@ class TranscriptionModalTest {
                         manager.selectModel(it)
                     },
                     onDismiss = {},
-                    sheetState = sheetState
+                    sheetState = sheetState,
+                    transcriptionMode = TranscriptionMode.ON_DEVICE_WHISPER
                 )
             }
         }
-
-        composeTestRule.onNodeWithTag("change_whisper_model_button")
-            .performScrollTo()
-            .performClick()
-        composeTestRule.waitForIdle()
 
         composeTestRule.onNodeWithTag("model_card_fast")
             .performScrollTo()
             .performClick()
         composeTestRule.waitForIdle()
         assertEquals("fast", selectedId)
-
-        composeTestRule.onNodeWithTag("change_whisper_model_button")
-            .performScrollTo()
-            .performClick()
-        composeTestRule.waitForIdle()
 
         composeTestRule.onNodeWithTag("delete_model_fast")
             .performScrollTo()

@@ -81,17 +81,25 @@ import com.example.ui.theme.DividerColor
 import com.example.ui.theme.ErrorRed
 import com.example.ui.theme.Ground
 import com.example.ui.theme.OnAccent
+import com.example.ui.theme.OnError
 import com.example.ui.theme.Raised
-import com.example.ui.theme.Surface
+import com.example.ui.theme.SurfaceDark
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.TextTertiary
 import com.example.util.NetworkStatus
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.material3.Surface
+import com.example.domain.transcription.QueuedModelStatus
+import com.example.domain.transcription.WhisperModelDownloadQueue
+import kotlin.math.roundToInt
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TranscriptionSettingsSheet(
     modelManager: WhisperModelManager,
+    downloadQueue: WhisperModelDownloadQueue? = null,
     customWords: String = "",
     onCustomWordsChange: (String) -> Unit = {},
     onDownloadModel: (String) -> Unit,
@@ -115,19 +123,24 @@ fun TranscriptionSettingsSheet(
     onOpenSettings: () -> Unit = {}
 ) {
     val context = LocalContext.current
+    val resolvedQueue = remember(context, downloadQueue) {
+        downloadQueue ?: WhisperModelDownloadQueue.getInstance(context)
+    }
     val selectedModelId by modelManager.selectedModelId.collectAsState()
-    val downloadStates by modelManager.downloadStates.collectAsState()
-    val activeDownloadIds by modelManager.activeDownloadIds.collectAsState()
     val downloadedModelIds by modelManager.downloadedModelIds.collectAsState()
+    val downloadStates by modelManager.downloadStates.collectAsState()
+    val queueStatuses by resolvedQueue.modelStatuses.collectAsState()
+    val waitingForNetwork by resolvedQueue.waitingForNetwork.collectAsState()
+    val waitingReason by resolvedQueue.waitingForNetworkReason.collectAsState()
+
     val selectedModel = modelManager.findModel(selectedModelId)
     val isSelectedDownloaded = downloadedModelIds.contains(selectedModel.id)
-    val isAnyDownloadRunning = activeDownloadIds.isNotEmpty() ||
-        downloadStates.values.any { it is ModelDownloadState.Downloading || it is ModelDownloadState.Verifying }
 
-    var showModelPickerSheet by remember { mutableStateOf(false) }
-    var lastTouchedModelId by remember { mutableStateOf<String?>(null) }
-
+    var showCustomWords by remember { mutableStateOf(false) }
+    var pendingDownloadModelId by remember { mutableStateOf<String?>(null) }
+    var lowStorageMessage by remember { mutableStateOf<String?>(null) }
     var micPermissionError by remember { mutableStateOf<String?>(null) }
+
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -156,10 +169,51 @@ fun TranscriptionSettingsSheet(
         }
     }
 
+    fun requestDownload(modelId: String) {
+        if (downloadQueue != null) {
+            val storage = resolvedQueue.checkStorageForModels(listOf(modelId))
+            if (!storage.hasEnoughSpace) {
+                lowStorageMessage = storage.message ?: "Not enough free storage."
+                return
+            }
+            if (!resolvedQueue.hasAskedNetworkPreference()) {
+                pendingDownloadModelId = modelId
+                return
+            }
+        }
+        onDownloadModel(modelId)
+    }
+
+    if (pendingDownloadModelId != null) {
+        val targetId = pendingDownloadModelId!!
+        NetworkPreferenceAskDialog(
+            onWifiOnly = {
+                pendingDownloadModelId = null
+                resolvedQueue.setNetworkPreference(false, rescheduleActiveQueue = false)
+                onToggleAllowMobileData(false)
+                onDownloadModel(targetId)
+            },
+            onAllowMobileData = {
+                pendingDownloadModelId = null
+                resolvedQueue.setNetworkPreference(true, rescheduleActiveQueue = false)
+                onToggleAllowMobileData(true)
+                onDownloadModel(targetId)
+            },
+            onDismiss = { pendingDownloadModelId = null }
+        )
+    }
+
+    if (lowStorageMessage != null) {
+        LowStorageWarningDialog(
+            message = lowStorageMessage.orEmpty(),
+            onDismiss = { lowStorageMessage = null }
+        )
+    }
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = Surface,
+        containerColor = SurfaceDark,
         dragHandle = null
     ) {
         Column(
@@ -167,55 +221,47 @@ fun TranscriptionSettingsSheet(
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 12.dp)
-                .testTag("transcription_settings_sheet")
+                .padding(horizontal = 16.dp, vertical = 14.dp)
+                .testTag("transcription_settings_sheet"),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Header
+            // Header: "Transcription" + ×
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.Default.Tune,
-                        contentDescription = null,
-                        tint = Accent,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "Transcription & Network",
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = TextPrimary
-                    )
-                }
-
+                Text(
+                    text = "Transcription",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TextPrimary
+                )
                 IconButton(
                     onClick = onDismiss,
                     modifier = Modifier
-                        .minimumInteractiveComponentSize()
+                        .size(48.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Raised)
                         .testTag("transcription_sheet_close_button")
                 ) {
                     Icon(
                         imageVector = Icons.Default.Close,
                         contentDescription = "Close transcription settings",
-                        tint = TextSecondary,
-                        modifier = Modifier.size(20.dp)
+                        tint = TextPrimary,
+                        modifier = Modifier.size(18.dp)
                     )
                 }
             }
 
             if (!promptNotice.isNullOrBlank()) {
-                Spacer(modifier = Modifier.height(6.dp))
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(10.dp))
                         .background(Raised)
                         .border(1.dp, Accent.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
-                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
                 ) {
                     Text(
                         text = promptNotice,
@@ -226,277 +272,414 @@ fun TranscriptionSettingsSheet(
                 }
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
-
-            // Mode Selector: Online (Mobile data & Wi-Fi) vs On-Device
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(Raised)
-                    .padding(10.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+            // Segmented toggle: Online | On-device
+            val isOnlineMode = transcriptionMode == TranscriptionMode.ONLINE_CLOUD
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text(
-                    text = "Transcription Mode",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = TextPrimary
-                )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (isOnlineMode) Accent else Raised,
+                    border = BorderStroke(1.dp, if (isOnlineMode) Accent else DividerColor),
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { onSelectTranscriptionMode(TranscriptionMode.ONLINE_CLOUD) }
+                        .testTag("mode_online_cloud")
                 ) {
-                    val isOnlineMode = transcriptionMode == TranscriptionMode.ONLINE_CLOUD
-                    Row(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (isOnlineMode) Surface else Ground)
-                            .border(
-                                width = if (isOnlineMode) 1.5.dp else 1.dp,
-                                color = if (isOnlineMode) Accent else DividerColor,
-                                shape = RoundedCornerShape(10.dp)
-                            )
-                            .clickable { onSelectTranscriptionMode(TranscriptionMode.ONLINE_CLOUD) }
-                            .padding(horizontal = 10.dp)
-                            .testTag("mode_online_cloud"),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.Center
+                    Box(
+                        modifier = Modifier.padding(horizontal = 18.dp),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Cloud,
-                            contentDescription = null,
-                            tint = if (isOnlineMode) Accent else TextSecondary,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = "Online",
-                            fontSize = 12.sp,
-                            fontWeight = if (isOnlineMode) FontWeight.Bold else FontWeight.Medium,
-                            color = if (isOnlineMode) Accent else TextPrimary
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (isOnlineMode) OnAccent else TextPrimary
                         )
                     }
-
-                    Row(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (!isOnlineMode) Surface else Ground)
-                            .border(
-                                width = if (!isOnlineMode) 1.5.dp else 1.dp,
-                                color = if (!isOnlineMode) Accent else DividerColor,
-                                shape = RoundedCornerShape(10.dp)
-                            )
-                            .clickable { onSelectTranscriptionMode(TranscriptionMode.ON_DEVICE_WHISPER) }
-                            .padding(horizontal = 10.dp)
-                            .testTag("mode_on_device_whisper"),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.Center
+                }
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (!isOnlineMode) Accent else Raised,
+                    border = BorderStroke(1.dp, if (!isOnlineMode) Accent else DividerColor),
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { onSelectTranscriptionMode(TranscriptionMode.ON_DEVICE_WHISPER) }
+                        .testTag("mode_on_device_whisper")
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = 18.dp),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.PhoneAndroid,
-                            contentDescription = null,
-                            tint = if (!isOnlineMode) Accent else TextSecondary,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = "On-device",
-                            fontSize = 12.sp,
-                            fontWeight = if (!isOnlineMode) FontWeight.Bold else FontWeight.Medium,
-                            color = if (!isOnlineMode) Accent else TextPrimary
-                        )
-                    }
-                }
-
-                // Allow Mobile Data Toggle
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                        Text(
-                            text = "Use mobile data",
                             fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = TextPrimary
-                        )
-                        Text(
-                            text = "Allow cellular data for online transcripts, mic speech & downloads",
-                            fontSize = 11.sp,
-                            color = TextSecondary
+                            fontWeight = FontWeight.Bold,
+                            color = if (!isOnlineMode) OnAccent else TextPrimary
                         )
                     }
-                    Switch(
-                        checked = allowMobileData,
-                        onCheckedChange = onToggleAllowMobileData,
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = Ground,
-                            checkedTrackColor = Accent,
-                            uncheckedThumbColor = TextSecondary,
-                            uncheckedTrackColor = Surface
-                        ),
-                        modifier = Modifier.testTag("allow_mobile_data_switch")
-                    )
                 }
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
-
-            // Live Network Status Banner
-            val statusIcon = when (networkStatus) {
-                NetworkStatus.ONLINE_WIFI -> Icons.Default.Wifi
-                NetworkStatus.ONLINE_CELLULAR -> Icons.Default.SignalCellularAlt
-                NetworkStatus.ONLINE_OTHER -> Icons.Default.Cloud
-                NetworkStatus.OFFLINE -> Icons.Default.CloudOff
-            }
-            val statusColor = when {
-                !networkStatus.isOnline -> ErrorRed
-                networkStatus.isCellular && !allowMobileData -> Amber
-                else -> Accent
-            }
-            val statusMessage = when {
-                !networkStatus.isOnline ->
-                    "You're offline. Connect to mobile data or Wi-Fi for online transcription, mic voice input, or downloads."
-                networkStatus.isCellular && allowMobileData ->
-                    "Mobile data connected — online transcripts, mic input & downloads will use cellular data."
-                networkStatus.isCellular && !allowMobileData ->
-                    "On mobile data (cellular disabled). Enable \"Use mobile data\" above or connect to Wi-Fi."
-                else ->
-                    "Wi-Fi connected — ready for online transcripts, mic input & model downloads."
-            }
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(Raised)
-                    .padding(horizontal = 10.dp, vertical = 8.dp)
-                    .testTag("sheet_network_status_banner"),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(statusIcon, contentDescription = null, tint = statusColor, modifier = Modifier.size(16.dp))
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = statusMessage,
-                    fontSize = 11.sp,
-                    color = if (networkStatus.isOnline) TextSecondary else ErrorRed,
-                    lineHeight = 15.sp
-                )
-            }
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            // Custom Words Box with Online Mic Dictation Button
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(Raised)
-                    .padding(10.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+            if (waitingForNetwork && !isOnlineMode) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = Amber.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, Amber.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = "Custom Words (Names, Brands, Terms)",
+                        text = waitingReason ?: "Waiting for network. Downloads will resume automatically.",
                         fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = TextPrimary
-                    )
-                    Text(
-                        text = "Mic requires online",
-                        fontSize = 10.sp,
-                        color = TextTertiary
+                        color = Amber,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
                     )
                 }
+            }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+            // Inline compact model list when On-device is selected (backed by shared Prompt 6 queue)
+            if (!isOnlineMode) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("selected_whisper_model_card"),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    OutlinedTextField(
-                        value = customWords,
-                        onValueChange = onCustomWordsChange,
-                        placeholder = { Text("e.g. Clip Farm, TikTok, Alex", fontSize = 12.sp, color = TextTertiary) },
-                        singleLine = true,
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(52.dp)
-                            .testTag("sheet_custom_words_input"),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = TextPrimary,
-                            unfocusedTextColor = TextPrimary,
-                            focusedBorderColor = Accent,
-                            unfocusedBorderColor = DividerColor
-                        )
-                    )
+                    modelManager.availableModels.forEach { model ->
+                        val isSelected = model.id == selectedModel.id
+                        val isDownloaded = downloadedModelIds.contains(model.id)
+                        val rawQueueStatus = queueStatuses[model.id]
+                        val directState = downloadStates[model.id]
+                        val queueStatus = when {
+                            directState is ModelDownloadState.Downloading &&
+                                (rawQueueStatus == null || rawQueueStatus is QueuedModelStatus.NotDownloaded || rawQueueStatus is QueuedModelStatus.Queued) ->
+                                QueuedModelStatus.Downloading(
+                                    directState.progressFraction,
+                                    directState.bytesDownloaded,
+                                    directState.totalBytes
+                                )
+                            directState is ModelDownloadState.Verifying &&
+                                (rawQueueStatus == null || rawQueueStatus is QueuedModelStatus.NotDownloaded || rawQueueStatus is QueuedModelStatus.Queued) ->
+                                QueuedModelStatus.Verifying
+                            isDownloaded -> QueuedModelStatus.Downloaded
+                            rawQueueStatus != null -> rawQueueStatus
+                            directState is ModelDownloadState.Error -> QueuedModelStatus.Failed(directState.message)
+                            else -> QueuedModelStatus.NotDownloaded
+                        }
+                        val sizeMb = resolvedQueue.formatSizeMb(model.estimatedSizeBytes)
+                        val shortNote = when (model.id) {
+                            WhisperModelManager.MODEL_ID_TINY -> "fastest"
+                            WhisperModelManager.MODEL_ID_BASE -> "basic"
+                            WhisperModelManager.MODEL_ID_SMALL -> "recommended"
+                            WhisperModelManager.MODEL_ID_MEDIUM -> "slow"
+                            else -> model.speedNote
+                        }
 
-                    val isListening = micDictationState is MainViewModel.MicDictationState.Listening
-                    val isProcessingMic = micDictationState is MainViewModel.MicDictationState.ProcessingOnline
-                    IconButton(
-                        onClick = { triggerMicAction() },
-                        enabled = !isProcessingMic,
-                        modifier = Modifier
-                            .size(48.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(if (isListening) ErrorRed else Surface)
-                            .border(1.dp, if (isListening) ErrorRed else DividerColor, RoundedCornerShape(12.dp))
-                            .testTag("sheet_mic_dictate_button")
-                    ) {
-                        when {
-                            isProcessingMic -> CircularProgressIndicator(
-                                color = Accent,
-                                modifier = Modifier.size(18.dp),
-                                strokeWidth = 2.dp
-                            )
-                            isListening -> Icon(
-                                imageVector = Icons.Default.Stop,
-                                contentDescription = "Stop microphone dictation",
-                                tint = OnAccent,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            else -> Icon(
-                                imageVector = Icons.Default.Mic,
-                                contentDescription = "Dictate custom words using online microphone",
-                                tint = Accent,
-                                modifier = Modifier.size(20.dp)
-                            )
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isSelected && isDownloaded) Accent else Raised,
+                            border = BorderStroke(
+                                width = if (isSelected) 1.5.dp else 1.dp,
+                                color = if (isSelected) Accent else DividerColor
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    if (isDownloaded) {
+                                        modelManager.clearModelError(model.id)
+                                        onSelectModel(model.id)
+                                    } else if (queueStatus is QueuedModelStatus.NotDownloaded || queueStatus is QueuedModelStatus.Failed) {
+                                        requestDownload(model.id)
+                                    }
+                                }
+                                .testTag("model_card_${model.id}")
+                        ) {
+                            val onFill = isSelected && isDownloaded
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "${model.displayName} - $sizeMb, $shortNote",
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (onFill) OnAccent else TextPrimary
+                                        )
+                                        val statusText = when (queueStatus) {
+                                            is QueuedModelStatus.Downloaded -> "Downloaded"
+                                            is QueuedModelStatus.Queued -> "Queued (#${queueStatus.position})"
+                                            is QueuedModelStatus.WaitingForNetwork -> "Waiting for network"
+                                            is QueuedModelStatus.Downloading -> {
+                                                val pct = (queueStatus.progressFraction * 100f).roundToInt().coerceIn(0, 100)
+                                                val doneLabel = resolvedQueue.formatSizeMb(queueStatus.bytesDownloaded)
+                                                "Downloading $pct% ($doneLabel)"
+                                            }
+                                            is QueuedModelStatus.Verifying -> "Verifying..."
+                                            is QueuedModelStatus.Failed -> queueStatus.errorMessage
+                                            is QueuedModelStatus.NotDownloaded -> "Not downloaded"
+                                        }
+                                        Text(
+                                            text = statusText,
+                                            fontSize = 11.sp,
+                                            color = when {
+                                                onFill -> OnAccent.copy(alpha = 0.85f)
+                                                queueStatus is QueuedModelStatus.Failed -> ErrorRed
+                                                queueStatus is QueuedModelStatus.WaitingForNetwork -> Amber
+                                                queueStatus is QueuedModelStatus.Downloaded ||
+                                                    queueStatus is QueuedModelStatus.Downloading ||
+                                                    queueStatus is QueuedModelStatus.Queued ||
+                                                    queueStatus is QueuedModelStatus.Verifying -> Accent
+                                                else -> TextSecondary
+                                            }
+                                        )
+                                    }
+
+                                    when (queueStatus) {
+                                        is QueuedModelStatus.NotDownloaded -> {
+                                            Button(
+                                                onClick = { requestDownload(model.id) },
+                                                colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = OnAccent),
+                                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                                shape = RoundedCornerShape(8.dp),
+                                                modifier = Modifier
+                                                    .defaultMinSize(minHeight = 48.dp)
+                                                    .testTag("download_model_${model.id}")
+                                            ) {
+                                                Text("Download", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                            }
+                                        }
+                                        is QueuedModelStatus.Queued -> {
+                                            OutlinedButton(
+                                                onClick = { onCancelDownload(model.id) },
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                                shape = RoundedCornerShape(8.dp),
+                                                modifier = Modifier
+                                                    .defaultMinSize(minHeight = 48.dp)
+                                                    .testTag("cancel_download_model_${model.id}")
+                                            ) {
+                                                Text("Remove", fontSize = 11.sp, color = TextPrimary)
+                                            }
+                                        }
+                                        is QueuedModelStatus.WaitingForNetwork,
+                                        is QueuedModelStatus.Downloading,
+                                        is QueuedModelStatus.Verifying -> {
+                                            OutlinedButton(
+                                                onClick = { onCancelDownload(model.id) },
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                                shape = RoundedCornerShape(8.dp),
+                                                modifier = Modifier
+                                                    .defaultMinSize(minHeight = 48.dp)
+                                                    .testTag("cancel_download_model_${model.id}")
+                                            ) {
+                                                Text("Cancel", fontSize = 11.sp, color = ErrorRed, fontWeight = FontWeight.SemiBold)
+                                            }
+                                        }
+                                        is QueuedModelStatus.Failed -> {
+                                            Button(
+                                                onClick = { requestDownload(model.id) },
+                                                colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = OnAccent),
+                                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                                shape = RoundedCornerShape(8.dp),
+                                                modifier = Modifier
+                                                    .defaultMinSize(minHeight = 48.dp)
+                                                    .testTag("retry_download_model_${model.id}")
+                                            ) {
+                                                Text("Retry", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                            }
+                                        }
+                                        is QueuedModelStatus.Downloaded -> {
+                                            IconButton(
+                                                onClick = { onDeleteModel(model.id) },
+                                                modifier = Modifier
+                                                    .size(48.dp)
+                                                    .testTag("delete_model_${model.id}")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Delete,
+                                                    contentDescription = "Delete ${model.displayName}",
+                                                    tint = if (onFill) OnAccent else ErrorRed,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if (queueStatus is QueuedModelStatus.Downloading) {
+                                    LinearProgressIndicator(
+                                        progress = { queueStatus.progressFraction.coerceIn(0f, 1f) },
+                                        color = Accent,
+                                        trackColor = DividerColor,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(4.dp)
+                                            .clip(RoundedCornerShape(2.dp))
+                                    )
+                                } else if (queueStatus is QueuedModelStatus.Verifying) {
+                                    LinearProgressIndicator(
+                                        color = Accent,
+                                        trackColor = DividerColor,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(4.dp)
+                                            .clip(RoundedCornerShape(2.dp))
+                                    )
+                                }
+                            }
                         }
                     }
                 }
+            }
 
-                if (micPermissionError != null) {
-                    Text(micPermissionError!!, fontSize = 11.sp, color = ErrorRed)
+            // Use mobile data compact pill button (matching recording)
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = if (allowMobileData) Accent else Raised,
+                border = BorderStroke(1.dp, if (allowMobileData) Accent else DividerColor),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = 48.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable {
+                        val next = !allowMobileData
+                        onToggleAllowMobileData(next)
+                        resolvedQueue.setNetworkPreference(next, rescheduleActiveQueue = true)
+                    }
+                    .testTag("allow_mobile_data_switch")
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (allowMobileData) "Use mobile data" else "Wi-Fi only (tap to use mobile data)",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (allowMobileData) OnAccent else TextPrimary
+                    )
                 }
+            }
 
-                when (micDictationState) {
-                    is MainViewModel.MicDictationState.Listening -> {
-                        Text(
+            // Custom words and mic compact expandable button
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = Raised,
+                border = BorderStroke(1.dp, DividerColor),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = 48.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable { showCustomWords = !showCustomWords }
+                    .testTag("sheet_custom_words_toggle")
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "Custom words and mic",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = TextPrimary
+                    )
+                }
+            }
+
+            if (showCustomWords) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Raised)
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = customWords,
+                            onValueChange = onCustomWordsChange,
+                            placeholder = { Text("e.g. Clip Farm, TikTok, Alex", fontSize = 12.sp, color = TextTertiary) },
+                            singleLine = true,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("sheet_custom_words_input"),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedTextColor = TextPrimary,
+                                unfocusedTextColor = TextPrimary,
+                                focusedBorderColor = Accent,
+                                unfocusedBorderColor = DividerColor
+                            )
+                        )
+                        val isListening = micDictationState is MainViewModel.MicDictationState.Listening
+                        val isProcessingMic = micDictationState is MainViewModel.MicDictationState.ProcessingOnline
+                        IconButton(
+                            onClick = { triggerMicAction() },
+                            enabled = !isProcessingMic,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (isListening) ErrorRed else SurfaceDark)
+                                .border(1.dp, if (isListening) ErrorRed else DividerColor, RoundedCornerShape(12.dp))
+                                .testTag("sheet_mic_dictate_button")
+                        ) {
+                            when {
+                                isProcessingMic -> CircularProgressIndicator(
+                                    color = Accent,
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp
+                                )
+                                isListening -> Icon(
+                                    imageVector = Icons.Default.Stop,
+                                    contentDescription = "Stop microphone dictation",
+                                    tint = OnError,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                else -> Icon(
+                                    imageVector = Icons.Default.Mic,
+                                    contentDescription = "Dictate custom words using online microphone",
+                                    tint = Accent,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    if (micPermissionError != null) {
+                        Text(micPermissionError!!, fontSize = 11.sp, color = ErrorRed)
+                    }
+                    when (micDictationState) {
+                        is MainViewModel.MicDictationState.Listening -> Text(
                             text = micDictationState.prompt,
                             fontSize = 11.sp,
                             color = Accent,
                             fontWeight = FontWeight.Medium
                         )
-                    }
-                    is MainViewModel.MicDictationState.ProcessingOnline -> {
-                        Text(
+                        is MainViewModel.MicDictationState.ProcessingOnline -> Text(
                             text = "Sending mic audio online (${networkStatus.label})...",
                             fontSize = 11.sp,
                             color = Accent
                         )
-                    }
-                    is MainViewModel.MicDictationState.Error -> {
-                        Row(
+                        is MainViewModel.MicDictationState.Error -> Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
@@ -509,238 +692,20 @@ fun TranscriptionSettingsSheet(
                             )
                             IconButton(
                                 onClick = onDismissMicStatus,
-                                modifier = Modifier.size(32.dp)
+                                modifier = Modifier.size(48.dp)
                             ) {
-                                Icon(Icons.Default.Close, contentDescription = "Dismiss mic error", tint = TextSecondary, modifier = Modifier.size(14.dp))
+                                Icon(Icons.Default.Close, contentDescription = "Dismiss mic error", tint = TextSecondary, modifier = Modifier.size(16.dp))
                             }
                         }
-                    }
-                    is MainViewModel.MicDictationState.Success -> {
-                        Text(
+                        is MainViewModel.MicDictationState.Success -> Text(
                             text = "Added from mic: ${micDictationState.text}",
                             fontSize = 11.sp,
                             color = Accent
                         )
-                    }
-                    MainViewModel.MicDictationState.Idle -> Unit
-                }
-            }
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            Text(
-                text = "On-Device Whisper Model",
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = TextSecondary
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-
-            // Compact Selected Model Card
-            val selectedDiskBytes = if (isSelectedDownloaded) modelManager.getModelSizeBytes(selectedModel.id) else 0L
-            val selectedDisplaySize = modelManager.formatModelSizeMb(
-                if (selectedDiskBytes > 0L) selectedDiskBytes else selectedModel.estimatedSizeBytes
-            )
-            val activeDownloadEntry = downloadStates.entries.firstOrNull { (_, state) ->
-                state is ModelDownloadState.Downloading || state is ModelDownloadState.Verifying
-            } ?: activeDownloadIds.firstOrNull()?.let { id ->
-                id to (downloadStates[id] ?: ModelDownloadState.Downloading(0f, 0L, modelManager.findModel(id).estimatedSizeBytes))
-            }?.let { pair ->
-                object : Map.Entry<String, ModelDownloadState> {
-                    override val key: String = pair.first
-                    override val value: ModelDownloadState = pair.second
-                }
-            }
-            val prioritizedErrorId = lastTouchedModelId?.takeIf { downloadStates[it] is ModelDownloadState.Error }
-                ?: selectedModel.id.takeIf { downloadStates[it] is ModelDownloadState.Error }
-                ?: downloadStates.entries.firstOrNull { it.value is ModelDownloadState.Error }?.key
-            val prioritizedErrorState = prioritizedErrorId?.let { downloadStates[it] as? ModelDownloadState.Error }
-
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(Raised)
-                    .border(1.dp, DividerColor, RoundedCornerShape(12.dp))
-                    .padding(12.dp)
-                    .testTag("selected_whisper_model_card"),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = selectedModel.displayName,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = TextPrimary,
-                                modifier = Modifier.testTag("selected_whisper_model_name")
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = if (isSelectedDownloaded) selectedDisplaySize else "~$selectedDisplaySize",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = TextSecondary,
-                                modifier = Modifier.testTag("selected_whisper_model_size")
-                            )
-                            if (isSelectedDownloaded) {
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Icon(
-                                    imageVector = Icons.Default.CheckCircle,
-                                    contentDescription = "Downloaded",
-                                    tint = Accent,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                            }
-                        }
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = if (isSelectedDownloaded) {
-                                "${selectedModel.speedNote} • Downloaded"
-                            } else {
-                                "${selectedModel.speedNote} • Not downloaded"
-                            },
-                            fontSize = 11.sp,
-                            color = TextSecondary
-                        )
-                    }
-
-                    OutlinedButton(
-                        onClick = { showModelPickerSheet = true },
-                        shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                        modifier = Modifier
-                            .defaultMinSize(minHeight = 48.dp)
-                            .testTag("change_whisper_model_button")
-                    ) {
-                        Text(
-                            text = "Change",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = Accent
-                        )
-                    }
-                }
-
-                if (activeDownloadEntry != null) {
-                    val downloadingModel = modelManager.findModel(activeDownloadEntry.key)
-                    val dlState = activeDownloadEntry.value
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            when (dlState) {
-                                is ModelDownloadState.Downloading -> {
-                                    LinearProgressIndicator(
-                                        progress = { dlState.progressFraction },
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(6.dp)
-                                            .clip(RoundedCornerShape(3.dp)),
-                                        color = Accent,
-                                        trackColor = Surface
-                                    )
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    val dlMb = dlState.bytesDownloaded / (1024 * 1024)
-                                    val totMb = if (dlState.totalBytes > 0L) dlState.totalBytes / (1024 * 1024) else downloadingModel.estimatedSizeBytes / (1024 * 1024)
-                                    Text(
-                                        text = "Downloading ${downloadingModel.displayName}: ${(dlState.progressFraction * 100).toInt()}% ($dlMb / $totMb MB)",
-                                        fontSize = 11.sp,
-                                        color = Accent
-                                    )
-                                }
-                                is ModelDownloadState.Verifying -> {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        CircularProgressIndicator(color = Accent, modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text("Verifying ${downloadingModel.displayName}...", fontSize = 11.sp, color = Accent)
-                                    }
-                                }
-                                else -> Unit
-                            }
-                        }
-
-                        OutlinedButton(
-                            onClick = { onCancelDownload(downloadingModel.id) },
-                            shape = RoundedCornerShape(8.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                            modifier = Modifier
-                                .defaultMinSize(minHeight = 48.dp)
-                                .testTag("selected_card_cancel_download_button")
-                        ) {
-                            Text("Cancel", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
-                        }
-                    }
-                } else if (prioritizedErrorId != null && prioritizedErrorState != null) {
-                    val failedModel = modelManager.findModel(prioritizedErrorId)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(Surface)
-                            .border(1.dp, ErrorRed.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(Icons.Default.Error, contentDescription = null, tint = ErrorRed, modifier = Modifier.size(16.dp))
-                        Text(
-                            text = "${failedModel.displayName}: ${prioritizedErrorState.message}",
-                            fontSize = 11.sp,
-                            color = ErrorRed,
-                            modifier = Modifier.weight(1f)
-                        )
-                        if (prioritizedErrorState.canRetry) {
-                            OutlinedButton(
-                                onClick = {
-                                    lastTouchedModelId = failedModel.id
-                                    if (modelManager.isModelDownloaded(failedModel.id)) {
-                                        modelManager.clearModelError(failedModel.id)
-                                        onSelectModel(failedModel.id)
-                                    } else {
-                                        onDownloadModel(failedModel.id)
-                                    }
-                                },
-                                enabled = !isAnyDownloadRunning,
-                                shape = RoundedCornerShape(8.dp),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                modifier = Modifier
-                                    .defaultMinSize(minHeight = 48.dp)
-                                    .testTag("selected_card_retry_button")
-                            ) {
-                                Text("Retry", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Accent)
-                            }
-                        }
-                    }
-                } else if (!isSelectedDownloaded && onContinuePendingAction == null) {
-                    Button(
-                        onClick = {
-                            lastTouchedModelId = selectedModel.id
-                            onDownloadModel(selectedModel.id)
-                        },
-                        enabled = !isAnyDownloadRunning,
-                        shape = RoundedCornerShape(8.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = OnAccent),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                            .testTag("selected_card_download_button")
-                    ) {
-                        Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Download ${selectedModel.displayName} (~$selectedDisplaySize)", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        MainViewModel.MicDictationState.Idle -> Unit
                     }
                 }
             }
-
-            Spacer(modifier = Modifier.height(10.dp))
 
             if (transcriptionMode == TranscriptionMode.ONLINE_CLOUD && !hasTranscriptionKey) {
                 Column(
@@ -789,12 +754,10 @@ fun TranscriptionSettingsSheet(
                         }
                     }
                 }
-                Spacer(modifier = Modifier.height(6.dp))
             }
 
-            // Primary action when triggered as pre-transcription / pre-queue chooser
+            // Primary action when triggered as pre-transcription chooser
             if (onContinuePendingAction != null) {
-                Spacer(modifier = Modifier.height(4.dp))
                 val canProceedOnline = transcriptionMode == TranscriptionMode.ONLINE_CLOUD &&
                     hasTranscriptionKey &&
                     networkStatus.isOnline && (!networkStatus.isCellular || allowMobileData)
@@ -843,40 +806,12 @@ fun TranscriptionSettingsSheet(
                             color = TextPrimary,
                             lineHeight = 16.sp
                         )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            if (networkStatus.isCellular && !allowMobileData) {
-                                Button(
-                                    onClick = { onToggleAllowMobileData(true) },
-                                    shape = RoundedCornerShape(10.dp),
-                                    colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = OnAccent),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(48.dp)
-                                        .testTag("enable_mobile_data_button")
-                                ) {
-                                    Text("Use Mobile Data", fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                                }
-                            }
-                            OutlinedButton(
-                                onClick = { onSelectTranscriptionMode(TranscriptionMode.ON_DEVICE_WHISPER) },
-                                shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(48.dp)
-                                    .testTag("switch_to_on_device_button")
-                            ) {
-                                Text("Use On-Device", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
-                            }
-                        }
                     }
                 } else {
-                    val selectedDisplayName = selectedModel.displayName
-                    val selectedModelState = downloadStates[selectedModel.id] ?: ModelDownloadState.Idle
-                    val isDownloadingSelected = selectedModelState is ModelDownloadState.Downloading ||
-                        selectedModelState is ModelDownloadState.Verifying
+                    val selectedStatus = queueStatuses[selectedModel.id] ?: QueuedModelStatus.NotDownloaded
+                    val isBusy = selectedStatus is QueuedModelStatus.Downloading ||
+                        selectedStatus is QueuedModelStatus.Verifying ||
+                        selectedStatus is QueuedModelStatus.Queued
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -888,189 +823,17 @@ fun TranscriptionSettingsSheet(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = if (isDownloadingSelected) {
-                                "Downloading $selectedDisplayName... Wait for download to finish or switch to Online mode."
+                            text = if (isBusy) {
+                                "Waiting for ${selectedModel.displayName} download to finish, or switch to Online mode."
                             } else {
-                                "Download $selectedDisplayName above to transcribe on-device, or switch to Online mode."
+                                "Download ${selectedModel.displayName} above to transcribe on-device, or switch to Online mode."
                             },
                             fontSize = 12.sp,
                             color = TextPrimary,
                             lineHeight = 16.sp
                         )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            if (!isDownloadingSelected) {
-                                Button(
-                                    onClick = {
-                                        lastTouchedModelId = selectedModel.id
-                                        onDownloadModel(selectedModel.id)
-                                    },
-                                    enabled = !isAnyDownloadRunning,
-                                    shape = RoundedCornerShape(10.dp),
-                                    colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = OnAccent),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(48.dp)
-                                        .testTag("quick_download_selected_model_button")
-                                ) {
-                                    Text("Download Model", fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                                }
-                            }
-                            OutlinedButton(
-                                onClick = { onSelectTranscriptionMode(TranscriptionMode.ONLINE_CLOUD) },
-                                shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(48.dp)
-                                    .testTag("quick_switch_online_button")
-                            ) {
-                                Text("Switch to Online", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
-                            }
-                        }
                     }
                 }
-                Spacer(modifier = Modifier.height(6.dp))
-            }
-
-            // Engine Note
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(Icons.Default.Cloud, contentDescription = null, tint = TextTertiary, modifier = Modifier.size(16.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = if (transcriptionMode == TranscriptionMode.ONLINE_CLOUD) {
-                        "Online mode transcribes speech over mobile data or Wi-Fi—no local model weights required."
-                    } else {
-                        "On-device mode downloads Whisper weights once over mobile data or Wi-Fi."
-                    },
-                    fontSize = 11.sp,
-                    color = TextTertiary
-                )
-            }
-        }
-    }
-
-    if (showModelPickerSheet) {
-        val pickerSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        WhisperModelPickerBottomSheet(
-            modelManager = modelManager,
-            selectedModelId = selectedModel.id,
-            downloadedModelIds = downloadedModelIds,
-            downloadStates = downloadStates,
-            isAnyDownloadRunning = isAnyDownloadRunning,
-            sheetState = pickerSheetState,
-            onSelectDownloadedModel = { modelId ->
-                lastTouchedModelId = modelId
-                modelManager.clearModelError(modelId)
-                onSelectModel(modelId)
-                showModelPickerSheet = false
-            },
-            onDownloadModel = { modelId ->
-                lastTouchedModelId = modelId
-                onDownloadModel(modelId)
-            },
-            onCancelDownload = { modelId ->
-                onCancelDownload(modelId)
-            },
-            onDeleteModel = { modelId ->
-                onDeleteModel(modelId)
-            },
-            onDismiss = { showModelPickerSheet = false }
-        )
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun WhisperModelPickerBottomSheet(
-    modelManager: WhisperModelManager,
-    selectedModelId: String,
-    downloadedModelIds: Set<String>,
-    downloadStates: Map<String, ModelDownloadState>,
-    isAnyDownloadRunning: Boolean,
-    sheetState: SheetState,
-    onSelectDownloadedModel: (String) -> Unit,
-    onDownloadModel: (String) -> Unit,
-    onCancelDownload: (String) -> Unit,
-    onDeleteModel: (String) -> Unit,
-    onDismiss: () -> Unit
-) {
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = Surface,
-        dragHandle = null
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .navigationBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 12.dp)
-                .testTag("whisper_model_picker_sheet")
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    text = "Choose Whisper Model",
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = TextPrimary
-                )
-                IconButton(
-                    onClick = onDismiss,
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .testTag("whisper_model_picker_close_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Close model chooser",
-                        tint = TextSecondary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            modelManager.availableModels.forEach { model ->
-                val isSelected = model.id == selectedModelId
-                val isDownloaded = downloadedModelIds.contains(model.id)
-                val modelSizeBytes = modelManager.getModelSizeBytes(model.id)
-                val sizeLabel = modelManager.formatModelSizeMb(
-                    if (isDownloaded && modelSizeBytes > 0L) modelSizeBytes else model.estimatedSizeBytes
-                )
-                val activeState = downloadStates[model.id] ?: ModelDownloadState.Idle
-
-                ModelSelectionCard(
-                    model = model,
-                    sizeLabel = sizeLabel,
-                    isSelected = isSelected,
-                    isDownloaded = isDownloaded,
-                    downloadState = activeState,
-                    isAnyDownloadRunning = isAnyDownloadRunning,
-                    onSelect = {
-                        if (isDownloaded) {
-                            onSelectDownloadedModel(model.id)
-                        } else if (!isAnyDownloadRunning) {
-                            onDownloadModel(model.id)
-                        }
-                    },
-                    onDownload = { onDownloadModel(model.id) },
-                    onCancelDownload = { onCancelDownload(model.id) },
-                    onDelete = { onDeleteModel(model.id) }
-                )
-                Spacer(modifier = Modifier.height(8.dp))
             }
         }
     }
@@ -1093,7 +856,7 @@ fun ModelSelectionCard(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
-            .background(if (isSelected) Raised else Surface)
+            .background(if (isSelected) Raised else SurfaceDark)
             .border(
                 width = if (isSelected) 1.5.dp else 1.dp,
                 color = if (isSelected) Accent else DividerColor,
@@ -1209,7 +972,7 @@ fun ModelSelectionCard(
                                     .height(6.dp)
                                     .clip(RoundedCornerShape(3.dp)),
                                 color = Accent,
-                                trackColor = Surface
+                                trackColor = SurfaceDark
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             val dlMb = downloadState.bytesDownloaded / (1024 * 1024)

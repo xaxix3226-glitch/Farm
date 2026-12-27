@@ -61,6 +61,7 @@ import com.example.player.ClipPlayer
 import com.example.ui.theme.AccentYellow
 import com.example.ui.theme.BackgroundDark
 import com.example.ui.theme.DividerColor
+import com.example.ui.theme.OnAccent
 import com.example.ui.theme.SurfaceDark
 import com.example.ui.theme.SurfaceHighlight
 import com.example.ui.theme.SurfaceVariantDark
@@ -148,7 +149,7 @@ fun PlaceSpeakersDialog(
                         },
                         colors = ButtonDefaults.buttonColors(
                             containerColor = AccentYellow,
-                            contentColor = Color.Black
+                            contentColor = OnAccent
                         ),
                         shape = RoundedCornerShape(8.dp),
                         modifier = Modifier.testTag("save_speakers_button")

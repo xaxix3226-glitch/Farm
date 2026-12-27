@@ -85,6 +85,7 @@ import com.example.ui.theme.TextPrimary
 import com.example.util.AppErrorReporter
 import com.example.util.AppErrorSeverity
 import com.example.util.BackgroundStorageHelper
+import com.example.util.computeCanvasPanBounds
 import com.example.util.computeCanvasPlacement
 import com.example.util.normalizeQuarterRotation
 import kotlinx.coroutines.CancellationException
@@ -131,6 +132,7 @@ fun LayoutPreviewFrame(
     onSampledLuminance: ((Float) -> Unit)? = null,
     colorAdjustments: ColorAdjustments = ColorAdjustments(),
     colorCompareOff: Boolean = false,
+    onHoldToCompareChanged: ((Boolean) -> Unit)? = null,
     flashes: List<HookFlash> = emptyList(),
     previewEditedTimeMs: Long = 0L,
     flashPreviewOverride: Pair<Long, Float>? = null,
@@ -140,7 +142,14 @@ fun LayoutPreviewFrame(
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
 
-    val canvasLayout = remember(layout) { layout.toCanvasLayout() }
+    val canvasLayout = remember(layout, sourceWidth, sourceHeight, aspect) {
+        layout.toCanvasLayout(
+            srcW = sourceWidth,
+            srcH = sourceHeight,
+            dstW = aspect.width,
+            dstH = aspect.height
+        )
+    }
     val activeBg = canvasLayout.background
     val activeWindow = canvasLayout.window
 
@@ -149,6 +158,10 @@ fun LayoutPreviewFrame(
     var blurBackgroundBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
     var guideCenterX by remember { mutableStateOf(false) }
     var guideCenterY by remember { mutableStateOf(false) }
+    var guideEdgeLeft by remember { mutableStateOf(false) }
+    var guideEdgeRight by remember { mutableStateOf(false) }
+    var guideEdgeTop by remember { mutableStateOf(false) }
+    var guideEdgeBottom by remember { mutableStateOf(false) }
     var activeTouchPoints by remember { mutableStateOf<List<Offset>>(emptyList()) }
 
     // Load & blur Background.Image on background dispatcher
@@ -514,13 +527,14 @@ fun LayoutPreviewFrame(
         val latestOnUpdateWindow by rememberUpdatedState(onUpdateWindow)
         val latestOnTogglePlayPause by rememberUpdatedState(onTogglePlayPause)
         val latestOnGestureActive by rememberUpdatedState(onGestureActiveChanged)
+        val latestOnHoldToCompare by rememberUpdatedState(onHoldToCompareChanged)
         val latestSrcW by rememberUpdatedState(sourceWidth)
         val latestSrcH by rememberUpdatedState(sourceHeight)
 
         if (interactive && onUpdateWindow != null) {
-            val touchSlopPx = LocalContext.current.let {
-                android.view.ViewConfiguration.get(it).scaledTouchSlop.toFloat()
-            }
+            val viewConfig = LocalContext.current.let { android.view.ViewConfiguration.get(it) }
+            val touchSlopPx = viewConfig.scaledTouchSlop.toFloat()
+            val longPressTimeoutMs = android.view.ViewConfiguration.getLongPressTimeout().toLong()
             val snapThresholdPx = with(density) { 8.dp.toPx() }
 
             Box(
@@ -530,124 +544,227 @@ fun LayoutPreviewFrame(
                         awaitEachGesture {
                             val firstDown = awaitFirstDown(requireUnconsumed = false)
                             var isDragOrPinch = false
+                            var holdTriggered = false
                             var totalMove = Offset.Zero
-                            var rawPanX = latestWindow.panX
-                            var rawPanY = latestWindow.panY
-                            var snappedX = false
-                            var snappedY = false
+                            val initPlace = computeCanvasPlacement(
+                                window = latestWindow,
+                                srcW = latestSrcW,
+                                srcH = latestSrcH,
+                                dstW = frameW,
+                                dstH = frameH
+                            )
+                            var rawScale = initPlace.clampedScale
+                            var rawCx = initPlace.dstLeft + initPlace.dstWidth * 0.5f
+                            var rawCy = initPlace.dstTop + initPlace.dstHeight * 0.5f
+                            var snapKeyX = 0 // 0=none, 1=center, 2=left, 3=right
+                            var snapKeyY = 0 // 0=none, 1=center, 2=top, 3=bottom
+                            var lastPressedCount = 1
+                            val downUptimeMs = firstDown.uptimeMillis
 
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                val pressedChanges = event.changes.filter { it.pressed }
-                                if (pressedChanges.isEmpty()) {
-                                    activeTouchPoints = emptyList()
-                                    if (!isDragOrPinch && !firstDown.isConsumed) {
-                                        latestOnTogglePlayPause()
-                                    }
-                                    guideCenterX = false
-                                    guideCenterY = false
-                                    break
-                                }
+                            fun clearGuides() {
+                                guideCenterX = false
+                                guideCenterY = false
+                                guideEdgeLeft = false
+                                guideEdgeRight = false
+                                guideEdgeTop = false
+                                guideEdgeBottom = false
+                            }
 
-                                activeTouchPoints = pressedChanges.map { it.position }
-                                val pressedCount = pressedChanges.size
-                                val zoomChange = if (pressedCount >= 2) event.calculateZoom() else 1f
-                                val panChange = event.calculatePan()
-
-                                if (!isDragOrPinch) {
-                                    totalMove += panChange
-                                    val centroidDist = totalMove.getDistance()
-                                    if (centroidDist > touchSlopPx || (pressedCount >= 2 && abs(zoomChange - 1f) > 0.015f)) {
-                                        isDragOrPinch = true
-                                        latestOnGestureActive?.invoke(true)
-                                    }
-                                }
-
-                                if (isDragOrPinch) {
-                                    event.changes.forEach { if (it.positionChanged()) it.consume() }
-
-                                    val curWin = latestWindow
-                                    val curPlace = computeCanvasPlacement(
-                                        window = curWin,
-                                        srcW = latestSrcW,
-                                        srcH = latestSrcH,
-                                        dstW = frameW,
-                                        dstH = frameH
-                                    )
-
-                                    val nextScale = if (pressedCount >= 2) {
-                                        (curPlace.clampedScale * zoomChange).coerceIn(1.0f, curPlace.coverScale)
-                                    } else {
-                                        curPlace.clampedScale
-                                    }
-
-                                    val overflowX = curPlace.dstWidth - frameW.toFloat()
-                                    val overflowY = curPlace.dstHeight - frameH.toFloat()
-                                    val panDeltaX = if (overflowX > 0.01f) {
-                                        -panChange.x / overflowX
-                                    } else {
-                                        panChange.x / frameW.toFloat()
-                                    }
-                                    val panDeltaY = if (overflowY > 0.01f) {
-                                        -panChange.y / overflowY
-                                    } else {
-                                        panChange.y / frameH.toFloat()
-                                    }
-                                    rawPanX = (rawPanX + panDeltaX).coerceIn(0f, 1f)
-                                    rawPanY = (rawPanY + panDeltaY).coerceIn(0f, 1f)
-
-                                    val candidatePlace = computeCanvasPlacement(
-                                        window = curWin.copy(
-                                            scale = nextScale,
-                                            panX = rawPanX,
-                                            panY = rawPanY
-                                        ),
-                                        srcW = latestSrcW,
-                                        srcH = latestSrcH,
-                                        dstW = frameW,
-                                        dstH = frameH
-                                    )
-                                    rawPanX = candidatePlace.clampedCenterNormX
-                                    rawPanY = candidatePlace.clampedCenterNormY
-
-                                    val canSnapX = candidatePlace.dstWidth <= frameW - 1f
-                                    val canSnapY = candidatePlace.dstHeight <= frameH - 1f
-                                    val threshX = snapThresholdPx / frameW.toFloat()
-                                    val threshY = snapThresholdPx / frameH.toFloat()
-
-                                    val outX = if (pressedCount == 1 && canSnapX && abs(rawPanX - 0.5f) <= threshX) {
-                                        if (!snappedX) {
-                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            try {
+                                while (true) {
+                                    val canWaitForHold =
+                                        !isDragOrPinch &&
+                                            !holdTriggered &&
+                                            latestOnHoldToCompare != null &&
+                                            lastPressedCount == 1
+                                    val event = if (canWaitForHold) {
+                                        val elapsed = (android.os.SystemClock.uptimeMillis() - downUptimeMs).coerceAtLeast(0L)
+                                        val remaining = (longPressTimeoutMs - elapsed).coerceAtLeast(1L)
+                                        val timedEvent = withTimeoutOrNull(remaining) {
+                                            awaitPointerEvent()
                                         }
-                                        snappedX = true
-                                        guideCenterX = true
-                                        0.5f
-                                    } else {
-                                        snappedX = false
-                                        guideCenterX = false
-                                        rawPanX
-                                    }
-
-                                    val outY = if (pressedCount == 1 && canSnapY && abs(rawPanY - 0.5f) <= threshY) {
-                                        if (!snappedY) {
-                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        if (timedEvent == null) {
+                                            holdTriggered = true
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            latestOnHoldToCompare?.invoke(true)
+                                            continue
                                         }
-                                        snappedY = true
-                                        guideCenterY = true
-                                        0.5f
+                                        timedEvent
                                     } else {
-                                        snappedY = false
-                                        guideCenterY = false
-                                        rawPanY
+                                        awaitPointerEvent()
                                     }
 
-                                    latestOnUpdateWindow?.invoke(
-                                        curWin.copy(
-                                            scale = nextScale,
-                                            panX = outX,
-                                            panY = outY
+                                    val pressedChanges = event.changes.filter { it.pressed }
+                                    if (pressedChanges.isEmpty()) {
+                                        activeTouchPoints = emptyList()
+                                        if (!isDragOrPinch && !holdTriggered && !firstDown.isConsumed) {
+                                            latestOnTogglePlayPause()
+                                        }
+                                        clearGuides()
+                                        break
+                                    }
+
+                                    val pressedCount = pressedChanges.size
+                                    lastPressedCount = pressedCount
+                                    val zoomChange = if (pressedCount >= 2) event.calculateZoom() else 1f
+                                    val panChange = event.calculatePan()
+
+                                    if (!isDragOrPinch) {
+                                        totalMove += panChange
+                                        val centroidDist = totalMove.getDistance()
+                                        if (centroidDist > touchSlopPx || (pressedCount >= 2 && abs(zoomChange - 1f) > 0.015f)) {
+                                            if (holdTriggered) {
+                                                holdTriggered = false
+                                                latestOnHoldToCompare?.invoke(false)
+                                            }
+                                            val startPlace = computeCanvasPlacement(
+                                                window = latestWindow,
+                                                srcW = latestSrcW,
+                                                srcH = latestSrcH,
+                                                dstW = frameW,
+                                                dstH = frameH
+                                            )
+                                            rawScale = startPlace.clampedScale
+                                            rawCx = startPlace.dstLeft + startPlace.dstWidth * 0.5f
+                                            rawCy = startPlace.dstTop + startPlace.dstHeight * 0.5f
+                                            isDragOrPinch = true
+                                            latestOnGestureActive?.invoke(true)
+                                        }
+                                    }
+
+                                    if (isDragOrPinch) {
+                                        activeTouchPoints = pressedChanges.map { it.position }
+                                        event.changes.forEach { if (it.positionChanged()) it.consume() }
+
+                                        val curWin = latestWindow
+                                        val fitPlace = computeCanvasPlacement(
+                                            window = curWin.copy(scale = 1.0f),
+                                            srcW = latestSrcW,
+                                            srcH = latestSrcH,
+                                            dstW = frameW,
+                                            dstH = frameH
                                         )
-                                    )
+                                        val prevScale = rawScale
+                                        val nextScale = if (pressedCount >= 2 && zoomChange.isFinite() && zoomChange > 0f) {
+                                            (prevScale * zoomChange).coerceAtLeast(1.0f)
+                                        } else {
+                                            prevScale.coerceAtLeast(1.0f)
+                                        }
+                                        val zoomRatio = if (prevScale > 0.0001f) nextScale / prevScale else 1f
+
+                                        if (pressedCount >= 2) {
+                                            val prevCentroid = event.calculateCentroid(useCurrent = false)
+                                            val anchor = if (prevCentroid != Offset.Unspecified) {
+                                                prevCentroid
+                                            } else {
+                                                Offset(frameW * 0.5f, frameH * 0.5f)
+                                            }
+                                            rawCx = (anchor.x + panChange.x) - (anchor.x - rawCx) * zoomRatio
+                                            rawCy = (anchor.y + panChange.y) - (anchor.y - rawCy) * zoomRatio
+                                        } else {
+                                            rawCx += panChange.x
+                                            rawCy += panChange.y
+                                        }
+
+                                        val vidW = fitPlace.fitWidth * nextScale
+                                        val vidH = fitPlace.fitHeight * nextScale
+                                        val bounds = computeCanvasPanBounds(
+                                            vidW = vidW,
+                                            vidH = vidH,
+                                            dstW = frameW.toFloat(),
+                                            dstH = frameH.toFloat()
+                                        )
+                                        rawScale = nextScale
+                                        rawCx = rawCx.coerceIn(bounds.minCx, bounds.maxCx)
+                                        rawCy = rawCy.coerceIn(bounds.minCy, bounds.maxCy)
+
+                                        // Gentle non-trapping snap: center + frame edges (never overwrites rawCx/rawCy)
+                                        val frameWF = frameW.toFloat()
+                                        val frameHF = frameH.toFloat()
+                                        val centerXTarget = frameWF * 0.5f
+                                        val leftEdgeTarget = vidW * 0.5f
+                                        val rightEdgeTarget = frameWF - vidW * 0.5f
+                                        val centerYTarget = frameHF * 0.5f
+                                        val topEdgeTarget = vidH * 0.5f
+                                        val bottomEdgeTarget = frameHF - vidH * 0.5f
+
+                                        var outCx = rawCx
+                                        var nextSnapX = 0
+                                        var bestDistX = snapThresholdPx
+                                        if (pressedCount == 1) {
+                                            val dCenter = abs(rawCx - centerXTarget)
+                                            val dLeft = abs(rawCx - leftEdgeTarget)
+                                            val dRight = abs(rawCx - rightEdgeTarget)
+                                            if (dCenter <= bestDistX) {
+                                                bestDistX = dCenter
+                                                outCx = centerXTarget
+                                                nextSnapX = 1
+                                            }
+                                            if (dLeft < bestDistX) {
+                                                bestDistX = dLeft
+                                                outCx = leftEdgeTarget
+                                                nextSnapX = 2
+                                            }
+                                            if (dRight < bestDistX) {
+                                                outCx = rightEdgeTarget
+                                                nextSnapX = 3
+                                            }
+                                        }
+                                        if (nextSnapX != 0 && nextSnapX != snapKeyX) {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        }
+                                        snapKeyX = nextSnapX
+                                        guideCenterX = nextSnapX == 1
+                                        guideEdgeLeft = nextSnapX == 2
+                                        guideEdgeRight = nextSnapX == 3
+
+                                        var outCy = rawCy
+                                        var nextSnapY = 0
+                                        var bestDistY = snapThresholdPx
+                                        if (pressedCount == 1) {
+                                            val dCenter = abs(rawCy - centerYTarget)
+                                            val dTop = abs(rawCy - topEdgeTarget)
+                                            val dBottom = abs(rawCy - bottomEdgeTarget)
+                                            if (dCenter <= bestDistY) {
+                                                bestDistY = dCenter
+                                                outCy = centerYTarget
+                                                nextSnapY = 1
+                                            }
+                                            if (dTop < bestDistY) {
+                                                bestDistY = dTop
+                                                outCy = topEdgeTarget
+                                                nextSnapY = 2
+                                            }
+                                            if (dBottom < bestDistY) {
+                                                outCy = bottomEdgeTarget
+                                                nextSnapY = 3
+                                            }
+                                        }
+                                        if (nextSnapY != 0 && nextSnapY != snapKeyY) {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        }
+                                        snapKeyY = nextSnapY
+                                        guideCenterY = nextSnapY == 1
+                                        guideEdgeTop = nextSnapY == 2
+                                        guideEdgeBottom = nextSnapY == 3
+
+                                        latestOnUpdateWindow?.invoke(
+                                            curWin.copy(
+                                                scale = nextScale,
+                                                panX = (outCx.coerceIn(bounds.minCx, bounds.maxCx)) / frameWF,
+                                                panY = (outCy.coerceIn(bounds.minCy, bounds.maxCy)) / frameHF
+                                            )
+                                        )
+                                    }
+                                }
+                            } finally {
+                                clearGuides()
+                                if (isDragOrPinch) {
+                                    latestOnGestureActive?.invoke(false)
+                                }
+                                if (holdTriggered) {
+                                    holdTriggered = false
+                                    latestOnHoldToCompare?.invoke(false)
                                 }
                             }
                         }
@@ -704,25 +821,59 @@ fun LayoutPreviewFrame(
             }
         }
 
-        // Faint center snap guide lines while dragging near center
-        if (guideCenterX || guideCenterY) {
+        // Center and frame-edge snap guide lines while dragging
+        if (guideCenterX || guideCenterY || guideEdgeLeft || guideEdgeRight || guideEdgeTop || guideEdgeBottom) {
             Canvas(modifier = Modifier.fillMaxSize()) {
-                val guideColor = Color.White.copy(alpha = 0.55f)
-                val stroke = 1.dp.toPx()
+                val centerGuideColor = Color.White.copy(alpha = 0.65f)
+                val edgeGuideColor = Accent.copy(alpha = 0.90f)
+                val centerStroke = 1.dp.toPx()
+                val edgeStroke = 2.dp.toPx()
                 if (guideCenterX) {
                     drawLine(
-                        color = guideColor,
+                        color = centerGuideColor,
                         start = Offset(size.width * 0.5f, 0f),
                         end = Offset(size.width * 0.5f, size.height),
-                        strokeWidth = stroke
+                        strokeWidth = centerStroke
                     )
                 }
                 if (guideCenterY) {
                     drawLine(
-                        color = guideColor,
+                        color = centerGuideColor,
                         start = Offset(0f, size.height * 0.5f),
                         end = Offset(size.width, size.height * 0.5f),
-                        strokeWidth = stroke
+                        strokeWidth = centerStroke
+                    )
+                }
+                if (guideEdgeLeft) {
+                    drawLine(
+                        color = edgeGuideColor,
+                        start = Offset(edgeStroke * 0.5f, 0f),
+                        end = Offset(edgeStroke * 0.5f, size.height),
+                        strokeWidth = edgeStroke
+                    )
+                }
+                if (guideEdgeRight) {
+                    drawLine(
+                        color = edgeGuideColor,
+                        start = Offset(size.width - edgeStroke * 0.5f, 0f),
+                        end = Offset(size.width - edgeStroke * 0.5f, size.height),
+                        strokeWidth = edgeStroke
+                    )
+                }
+                if (guideEdgeTop) {
+                    drawLine(
+                        color = edgeGuideColor,
+                        start = Offset(0f, edgeStroke * 0.5f),
+                        end = Offset(size.width, edgeStroke * 0.5f),
+                        strokeWidth = edgeStroke
+                    )
+                }
+                if (guideEdgeBottom) {
+                    drawLine(
+                        color = edgeGuideColor,
+                        start = Offset(0f, size.height - edgeStroke * 0.5f),
+                        end = Offset(size.width, size.height - edgeStroke * 0.5f),
+                        strokeWidth = edgeStroke
                     )
                 }
             }

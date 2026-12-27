@@ -20,6 +20,7 @@ import androidx.media3.effect.OverlayEffect
 import androidx.media3.effect.Presentation
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.EditedMediaItem
+import androidx.media3.transformer.EditedMediaItemSequence
 import androidx.media3.transformer.Effects
 import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult as TransformerExportResult
@@ -47,6 +48,7 @@ import com.example.domain.model.toCanvasLayout
 import com.example.domain.transcription.AudioExtractor
 import com.example.domain.transcription.ClipAudioRange
 import com.example.domain.transcription.CloudTranscriptionProvider
+import com.example.domain.transcription.PauseDetector
 import com.example.domain.transcription.SentenceSnapper
 import com.example.domain.transcription.WhisperProvider
 import com.example.util.AppErrorReporter
@@ -214,16 +216,36 @@ class ClipRenderEngine(
 
         val effectiveSourceUri = sourceUriString
 
-        // Measure clip loudness ONCE if normalization is ON
+        // Measure clip loudness ONCE if normalization is ON (across kept segments if pause cuts exist)
         val audioSettings = clip.audioOverride ?: settings.audioSettings
+        val keptSegments = PauseDetector.computeKeptSegments(clip.startMs, clip.endMs, clip.pauseCuts)
         val normalizationGain = if (audioSettings.normalizeLoudness && !audioSettings.muted) {
             try {
-                val pcm = AudioExtractor.extractClipAudioPcm(
-                    context = context,
-                    sourceUriString = effectiveSourceUri,
-                    startMs = clip.startMs,
-                    endMs = clip.endMs
-                )
+                val pcm = if (keptSegments.size <= 1) {
+                    AudioExtractor.extractClipAudioPcm(
+                        context = context,
+                        sourceUriString = effectiveSourceUri,
+                        startMs = keptSegments.firstOrNull()?.sourceStartMs ?: clip.startMs,
+                        endMs = keptSegments.firstOrNull()?.sourceEndMs ?: clip.endMs
+                    )
+                } else {
+                    val chunks = keptSegments.map { seg ->
+                        AudioExtractor.extractClipAudioPcm(
+                            context = context,
+                            sourceUriString = effectiveSourceUri,
+                            startMs = seg.sourceStartMs,
+                            endMs = seg.sourceEndMs
+                        )
+                    }
+                    val totalLen = chunks.sumOf { it.size }
+                    FloatArray(totalLen).also { merged ->
+                        var offset = 0
+                        for (chunk in chunks) {
+                            chunk.copyInto(merged, offset)
+                            offset += chunk.size
+                        }
+                    }
+                }
                 val lufs = LoudnessMeter.measureIntegratedLufs(pcm, 16000)
                 LoudnessMeter.computeNormalizationGainLinear(lufs)
             } catch (ce: CancellationException) {
@@ -325,46 +347,21 @@ class ClipRenderEngine(
             throw OutOfMemoryError("Out of memory while exporting ${clip.title}. Try 720p or Standard quality.")
         } catch (collapsed: CollapsedPictureException) {
             System.gc()
-            val notice = "Used basic framing because the layout effect failed"
-            Log.w(TAG, "Re-rendering clip ${clip.id} on path 'Basic framing (fallback)' ($notice)")
-            AppErrorReporter.reportNotice("ClipRenderEngine.basicFramingFallback", notice)
-            renderSinglePass(
-                sourceUriString = sourceUriString,
-                outputFileName = outputFileName,
-                label = label,
-                clip = clip,
-                settings = settings,
-                sourceWidth = sourceWidth,
-                sourceHeight = sourceHeight,
-                sourceFrameRate = sourceFrameRate,
-                initialPictureArea = initialPictureArea,
-                normalizationGain = normalizationGain,
-                existingUri = existingUri,
-                isSafeMode = false,
-                useBasicFraming = true,
-                diagnostics = ExportDiagnostics(),
-                failedRenderDiagnostics = collapsed.failedDiagnostics,
-                fallbackNotice = notice,
-                renderPathLabel = "Basic framing (fallback)",
-                shouldStop = shouldStop,
-                onProgress = onProgress
-            )
+            val message = "Export failed: rendered frame collapsed with your current framing. Please adjust framing or retry."
+            Log.e(TAG, message)
+            AppErrorReporter.report("ClipRenderEngine.collapsedPicture", collapsed, message, AppErrorSeverity.ERROR, showBanner = true)
+            throw IllegalStateException(message, collapsed)
         } catch (firstError: Throwable) {
             AppErrorReporter.report("ClipRenderEngine.primaryRender", firstError, AppErrorSeverity.WARNING, showBanner = true)
             val safeNotice = "Export switched to 720p Safe Mode after error: ${firstError.message ?: "render failed"}"
             AppErrorReporter.reportNotice("ClipRenderEngine.safeModeFallback", safeNotice)
             System.gc()
 
-            // Safe Mode retry: 720p Standard H.264, simpler Fill layout if Blur failed
+            // Safe Mode retry: 720p Standard H.264 while preserving the user's exact framing and background
             val safeSettings = settings.copy(
                 resolution = "720p",
                 encodingQuality = EncodingQualityPreset.STANDARD,
-                useHevc = false,
-                layout = when (val l = settings.layout) {
-                    is Layout.Fit -> if (l.background is Background.Blur) l.copy(background = Background.None) else l
-                    is Layout.Canvas -> if (l.background is Background.Blur) l.copy(background = Background.None) else l
-                    else -> l
-                }
+                useHevc = false
             )
             val safePathLabel = if (forceBasicFraming) "Basic framing (safe)" else "LayoutGlEffect (Safe Mode)"
             renderSinglePass(
@@ -412,7 +409,8 @@ class ClipRenderEngine(
         shouldStop: () -> Boolean,
         onProgress: (Int) -> Unit
     ): RenderedOutput {
-        val durationMs = (clip.endMs - clip.startMs).coerceAtLeast(1000L)
+        val keptSegments = PauseDetector.computeKeptSegments(clip.startMs, clip.endMs, clip.pauseCuts)
+        val durationMs = keptSegments.sumOf { it.durationMs }.coerceAtLeast(1000L)
         val ts = System.currentTimeMillis()
         val tempPartFile = File(context.cacheDir, "export_${clip.id}_${ts}.mp4.tmp")
         val finalCacheFile = File(context.cacheDir, "export_${clip.id}_${ts}.mp4")
@@ -431,14 +429,8 @@ class ClipRenderEngine(
             settings.aspect
         }
 
-        val activeLayout = if (isSafeMode || useBasicFraming) Layout.Fill() else (clip.layoutOverride ?: settings.layout)
+        val activeLayout = if (useBasicFraming) Layout.Fill() else (clip.layoutOverride ?: settings.layout)
         val audioSettings = clip.audioOverride ?: settings.audioSettings
-
-        val audioProcessor = ClipAudioProcessor(
-            settings = audioSettings,
-            normalizationGainLinear = normalizationGain,
-            clipDurationMs = durationMs
-        )
 
         val resolvedScaler = if (isSafeMode) {
             ScalerQuality.STANDARD
@@ -558,19 +550,57 @@ class ClipRenderEngine(
 
         try {
             val sourceUri = Uri.parse(sourceUriString)
-            val mediaItem = MediaItem.Builder()
-                .setUri(sourceUri)
-                .setClippingConfiguration(
-                    MediaItem.ClippingConfiguration.Builder()
-                        .setStartPositionMs(clip.startMs)
-                        .setEndPositionMs(clip.endMs.coerceAtLeast(clip.startMs + 200L))
-                        .build()
+            val compositionOrItem: Any = if (keptSegments.size <= 1) {
+                val seg = keptSegments.firstOrNull()
+                val segStart = seg?.sourceStartMs ?: clip.startMs
+                val segEnd = (seg?.sourceEndMs ?: clip.endMs).coerceAtLeast(segStart + 200L)
+                val segAudioProcessor = ClipAudioProcessor(
+                    settings = audioSettings,
+                    normalizationGainLinear = normalizationGain,
+                    clipDurationMs = durationMs
                 )
-                .build()
-
-            val editedMediaItem = EditedMediaItem.Builder(mediaItem)
-                .setEffects(Effects(listOf<AudioProcessor>(audioProcessor), videoEffects))
-                .build()
+                val mediaItem = MediaItem.Builder()
+                    .setUri(sourceUri)
+                    .setClippingConfiguration(
+                        MediaItem.ClippingConfiguration.Builder()
+                            .setStartPositionMs(segStart)
+                            .setEndPositionMs(segEnd)
+                            .build()
+                    )
+                    .build()
+                EditedMediaItem.Builder(mediaItem)
+                    .setEffects(Effects(listOf<AudioProcessor>(segAudioProcessor), videoEffects))
+                    .build()
+            } else {
+                val editedItems = keptSegments.mapIndexed { idx, seg ->
+                    val segDur = seg.durationMs.coerceAtLeast(20L)
+                    val segAudioProcessor = ClipAudioProcessor(
+                        settings = audioSettings,
+                        normalizationGainLinear = normalizationGain,
+                        clipDurationMs = segDur,
+                        applyUserFadeIn = idx == 0,
+                        applyUserFadeOut = idx == keptSegments.lastIndex,
+                        joinFadeInMs = seg.joinFadeInMs,
+                        joinFadeOutMs = seg.joinFadeOutMs
+                    )
+                    val segMediaItem = MediaItem.Builder()
+                        .setUri(sourceUri)
+                        .setClippingConfiguration(
+                            MediaItem.ClippingConfiguration.Builder()
+                                .setStartPositionMs(seg.sourceStartMs)
+                                .setEndPositionMs(seg.sourceEndMs.coerceAtLeast(seg.sourceStartMs + 50L))
+                                .build()
+                        )
+                        .build()
+                    EditedMediaItem.Builder(segMediaItem)
+                        .setEffects(Effects(listOf<AudioProcessor>(segAudioProcessor), emptyList()))
+                        .build()
+                }
+                val sequence = EditedMediaItemSequence.Builder(editedItems).build()
+                Composition.Builder(listOf(sequence))
+                    .setEffects(Effects(emptyList(), videoEffects))
+                    .build()
+            }
 
             val effectivePreset = if (isSafeMode) EncodingQualityPreset.STANDARD else settings.encodingQuality
             val effectiveUseHevc = if (isSafeMode) false else settings.useHevc
@@ -588,7 +618,8 @@ class ClipRenderEngine(
             )
 
             val transformerResult = runTransformerOnMain(
-                editedMediaItem = editedMediaItem,
+                editedMediaItem = compositionOrItem as? EditedMediaItem,
+                composition = compositionOrItem as? Composition,
                 outputFile = tempPartFile,
                 settings = settings,
                 outW = outW,
@@ -665,7 +696,7 @@ class ClipRenderEngine(
                 }
             }
 
-            val finalLayout = if (glFallbackUsed || useBasicFraming) Layout.Fill() else activeLayout
+            val finalLayout = if (useBasicFraming) Layout.Fill() else activeLayout
             val effectiveUpscale = SharpnessMeter.effectiveUpscale(
                 layout = finalLayout,
                 srcW = actualSrcW,
@@ -780,7 +811,8 @@ class ClipRenderEngine(
     }
 
     private suspend fun runTransformerOnMain(
-        editedMediaItem: EditedMediaItem,
+        editedMediaItem: EditedMediaItem?,
+        composition: Composition?,
         outputFile: File,
         settings: JobSettings,
         outW: Int,
@@ -833,7 +865,11 @@ class ClipRenderEngine(
                     cont.cancel(CancellationException("Export stopped before starting"))
                     return@suspendCancellableCoroutine
                 }
-                transformer.start(editedMediaItem, outputFile.absolutePath)
+                if (composition != null) {
+                    transformer.start(composition, outputFile.absolutePath)
+                } else {
+                    transformer.start(requireNotNull(editedMediaItem), outputFile.absolutePath)
+                }
 
                 cont.invokeOnCancellation {
                     try {

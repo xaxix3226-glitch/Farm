@@ -8,7 +8,9 @@ import androidx.media3.common.audio.BaseAudioProcessor
 import androidx.media3.common.util.UnstableApi
 import com.example.domain.model.AudioSettings
 import java.nio.ByteBuffer
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.tanh
 
 /**
@@ -16,13 +18,18 @@ import kotlin.math.tanh
  * 1. Measured K-weighted loudness normalization gain toward -14 LUFS (if enabled)
  * 2. User volume (0%..200%) and Mute
  * 3. Smooth linear fade-in (0..1s or 0.3s black fade) and fade-out (0..1s or 0.3s black fade)
- * 4. Peak limiter at -1 dBFS (0.89125f) so audio never clips.
+ * 4. Optional micro-fades at pause-cut joins so audio splices never click or pop
+ * 5. Peak limiter at -1 dBFS (0.89125f) so audio never clips.
  */
 @OptIn(UnstableApi::class)
 class ClipAudioProcessor(
     private val settings: AudioSettings,
     private val normalizationGainLinear: Float = 1.0f,
-    private val clipDurationMs: Long
+    private val clipDurationMs: Long,
+    private val applyUserFadeIn: Boolean = true,
+    private val applyUserFadeOut: Boolean = true,
+    private val joinFadeInMs: Long = 0L,
+    private val joinFadeOutMs: Long = 0L
 ) : BaseAudioProcessor() {
 
     private var processedFrames: Long = 0L
@@ -65,15 +72,22 @@ class ClipAudioProcessor(
         val totalClipFrames = ((clipDurationMs * sampleRate) / 1000L).coerceAtLeast(1L)
 
         val effectiveGain = computeEffectiveLinearGain(settings, normalizationGainLinear)
-        val fadeInFrames = computeFadeInSeconds(settings).let { (it * sampleRate).toLong() }
-        val fadeOutFrames = computeFadeOutSeconds(settings).let { (it * sampleRate).toLong() }
+        val fadeInFrames = if (applyUserFadeIn) {
+            computeFadeInSeconds(settings).let { (it * sampleRate).toLong() }
+        } else 0L
+        val fadeOutFrames = if (applyUserFadeOut) {
+            computeFadeOutSeconds(settings).let { (it * sampleRate).toLong() }
+        } else 0L
+        val joinInFrames = ((joinFadeInMs.coerceAtLeast(0L) * sampleRate) / 1000L)
+        val joinOutFrames = ((joinFadeOutMs.coerceAtLeast(0L) * sampleRate) / 1000L)
         val denoiser = cleanAudioFilter
 
         when (inputAudioFormat.encoding) {
             C.ENCODING_PCM_16BIT -> {
                 val frameCount = remaining / (2 * channels)
                 for (f in 0 until frameCount) {
-                    val env = envelopeGain(processedFrames, totalClipFrames, fadeInFrames, fadeOutFrames)
+                    val env = envelopeGain(processedFrames, totalClipFrames, fadeInFrames, fadeOutFrames) *
+                        joinEnvelopeGain(processedFrames, totalClipFrames, joinInFrames, joinOutFrames)
                     val totalGain = effectiveGain * env
                     for (c in 0 until channels) {
                         val rawSample = inputBuffer.short / 32768.0f
@@ -92,7 +106,8 @@ class ClipAudioProcessor(
             C.ENCODING_PCM_FLOAT -> {
                 val frameCount = remaining / (4 * channels)
                 for (f in 0 until frameCount) {
-                    val env = envelopeGain(processedFrames, totalClipFrames, fadeInFrames, fadeOutFrames)
+                    val env = envelopeGain(processedFrames, totalClipFrames, fadeInFrames, fadeOutFrames) *
+                        joinEnvelopeGain(processedFrames, totalClipFrames, joinInFrames, joinOutFrames)
                     val totalGain = effectiveGain * env
                     for (c in 0 until channels) {
                         val rawSample = inputBuffer.float
@@ -219,6 +234,30 @@ class ClipAudioProcessor(
         }
 
         /**
+         * Smooth raised-cosine micro-fade at pause-cut segment joins to eliminate splice clicks.
+         */
+        fun joinEnvelopeGain(
+            frameIndex: Long,
+            totalFrames: Long,
+            joinFadeInFrames: Long,
+            joinFadeOutFrames: Long
+        ): Float {
+            var gain = 1.0f
+            if (joinFadeInFrames > 0L && frameIndex < joinFadeInFrames) {
+                val t = (frameIndex.toFloat() / joinFadeInFrames.toFloat()).coerceIn(0f, 1f)
+                gain *= (0.5f * (1f - cos(PI * t).toFloat())).coerceIn(0f, 1f)
+            }
+            if (joinFadeOutFrames > 0L && totalFrames > 0L) {
+                val remaining = (totalFrames - 1L - frameIndex).coerceAtLeast(0L)
+                if (remaining < joinFadeOutFrames) {
+                    val t = (remaining.toFloat() / joinFadeOutFrames.toFloat()).coerceIn(0f, 1f)
+                    gain *= (0.5f * (1f - cos(PI * t).toFloat())).coerceIn(0f, 1f)
+                }
+            }
+            return gain
+        }
+
+        /**
          * Applies linear gain and soft-knee + hard brickwall peak limiter at -1 dBFS (~0.89125f).
          */
         fun applyGainAndLimiter(sample: Float, totalGain: Float): Float {
@@ -243,17 +282,24 @@ class ClipAudioProcessor(
             samples: FloatArray,
             sampleRate: Int,
             settings: AudioSettings,
-            normalizationGainLinear: Float
+            normalizationGainLinear: Float,
+            applyUserFadeIn: Boolean = true,
+            applyUserFadeOut: Boolean = true,
+            joinFadeInMs: Long = 0L,
+            joinFadeOutMs: Long = 0L
         ): FloatArray {
             val out = FloatArray(samples.size)
             val totalFrames = samples.size.toLong().coerceAtLeast(1L)
             val effectiveGain = computeEffectiveLinearGain(settings, normalizationGainLinear)
-            val fadeInFrames = (computeFadeInSeconds(settings) * sampleRate).toLong()
-            val fadeOutFrames = (computeFadeOutSeconds(settings) * sampleRate).toLong()
+            val fadeInFrames = if (applyUserFadeIn) (computeFadeInSeconds(settings) * sampleRate).toLong() else 0L
+            val fadeOutFrames = if (applyUserFadeOut) (computeFadeOutSeconds(settings) * sampleRate).toLong() else 0L
+            val joinInFrames = (joinFadeInMs.coerceAtLeast(0L) * sampleRate) / 1000L
+            val joinOutFrames = (joinFadeOutMs.coerceAtLeast(0L) * sampleRate) / 1000L
             val denoiser = if (settings.cleanAudio) CleanAudioFilter(sampleRate, 1) else null
 
             for (i in samples.indices) {
-                val env = envelopeGain(i.toLong(), totalFrames, fadeInFrames, fadeOutFrames)
+                val env = envelopeGain(i.toLong(), totalFrames, fadeInFrames, fadeOutFrames) *
+                    joinEnvelopeGain(i.toLong(), totalFrames, joinInFrames, joinOutFrames)
                 val cleaned = denoiser?.processSample(samples[i], 0) ?: samples[i]
                 out[i] = applyGainAndLimiter(cleaned, effectiveGain * env)
             }

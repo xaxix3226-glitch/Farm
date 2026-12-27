@@ -90,12 +90,17 @@ import com.example.ui.theme.TextSecondary
 import com.example.util.FontRepository
 import kotlin.math.roundToInt
 
-private enum class TemplateSubSection(val label: String) {
-    TEMPLATES("Templates"),
-    STYLES("Styles"),
-    EFFECTS("Effects"),
-    MOTION("Motion"),
-    BUBBLES("Bubbles")
+private enum class EffectsTrayChip(val id: String, val label: String) {
+    NONE("none", "None"),
+    STROKE("stroke", "Stroke"),
+    SHADOW("shadow", "Shadow"),
+    GLOW("glow", "Glow"),
+    BLUR("blur", "Blur"),
+    CURVE("curve", "Curve"),
+    STYLES("styles", "Styles (Aa)"),
+    BACKGROUND("background", "Background"),
+    MOTION("motion", "Motion"),
+    BUBBLES("bubbles", "Bubbles")
 }
 
 private enum class LayerWheelTarget {
@@ -134,18 +139,14 @@ fun TemplatesTabStripContent(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    var subSectionName by rememberSaveable { mutableStateOf(TemplateSubSection.TEMPLATES.name) }
-    val subSection = remember(subSectionName) {
-        TemplateSubSection.entries.find { it.name == subSectionName } ?: TemplateSubSection.TEMPLATES
-    }
     val activeTemplate = remember(selectedTemplateId) { BuiltInTemplates.getById(selectedTemplateId) }
 
     Column(
         modifier = modifier
-            .fillMaxSize()
+            .fillMaxWidth()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         if (captionCustomNotice != null) {
             Row(
@@ -154,7 +155,7 @@ fun TemplatesTabStripContent(
                     .clip(RoundedCornerShape(10.dp))
                     .background(OrangeWarningBg.copy(alpha = 0.16f))
                     .border(1.dp, OrangeWarningBg, RoundedCornerShape(10.dp))
-                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
                     .testTag("caption_custom_notice_chip"),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
@@ -170,7 +171,7 @@ fun TemplatesTabStripContent(
                     TextButton(
                         onClick = onResetAllOverrides,
                         modifier = Modifier
-                            .height(28.dp)
+                            .defaultMinSize(minHeight = 48.dp)
                             .testTag("caption_notice_reset_button")
                     ) {
                         Text("Reset", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Accent)
@@ -178,7 +179,7 @@ fun TemplatesTabStripContent(
                 } else {
                     TextButton(
                         onClick = onDismissNotice,
-                        modifier = Modifier.height(28.dp)
+                        modifier = Modifier.defaultMinSize(minHeight = 48.dp)
                     ) {
                         Text("OK", fontSize = 11.sp, color = TextPrimary)
                     }
@@ -186,41 +187,7 @@ fun TemplatesTabStripContent(
             }
         }
 
-        // Sub-section pills: Templates | Styles | Effects | Motion | Bubbles
-        LazyRow(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            items(TemplateSubSection.entries) { section ->
-                val selected = subSection == section
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = if (selected) Raised else Ground,
-                    border = BorderStroke(1.dp, if (selected) Accent else DividerColor),
-                    modifier = Modifier
-                        .height(32.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable { subSectionName = section.name }
-                        .testTag("subtab_${section.name.lowercase()}")
-                ) {
-                    Box(
-                        modifier = Modifier.padding(horizontal = 12.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = section.label,
-                            fontSize = 11.sp,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                            color = if (selected) Accent else TextPrimary
-                        )
-                    }
-                }
-            }
-        }
-
-        when (subSection) {
-            TemplateSubSection.TEMPLATES -> {
-                if (!hasWords) {
+        if (!hasWords) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -253,98 +220,67 @@ fun TemplatesTabStripContent(
                     }
                 }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "TEMPLATES",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = TextSecondary,
-                        letterSpacing = 0.8.sp
-                    )
-                    Text(
-                        text = "Scroll for more styles",
-                        fontSize = 11.sp,
-                        color = TextSecondary
-                    )
-                }
+        val userSampleTokens = remember(previewWords) {
+            previewWords
+                .filter { !it.outsideClip && it.text.isNotBlank() }
+                .take(3)
+                .map { it.text.trim() }
+        }
 
-                val gridState = rememberLazyGridState()
-                val visibleTileIndices by remember(gridState) {
-                    derivedStateOf {
-                        gridState.layoutInfo.visibleItemsInfo.map { it.index }.toSet()
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("captions_templates_strip")
+        ) {
+            items(BuiltInTemplates.TEMPLATES, key = { it.id }) { tpl ->
+                val isSelected = activeTemplate.id == tpl.id
+                val tplFontId = remember(tpl.id) {
+                    FontRepository.resolveTemplateFontId(context, tpl, reportMissing = false)
+                }
+                val typeface = remember(tplFontId) {
+                    FontRepository.resolve(context, tplFontId)
+                }
+                var animStep by remember(tpl.id) { mutableIntStateOf(0) }
+                LaunchedEffect(tpl.id) {
+                    while (isActive) {
+                        delay(260L)
+                        animStep = (animStep + 1) % 12
                     }
                 }
-                val userSampleTokens = remember(previewWords) {
-                    previewWords
-                        .filter { !it.outsideClip && it.text.isNotBlank() }
-                        .take(3)
-                        .map { it.text.trim() }
+
+                val rawTokens = if (userSampleTokens.isNotEmpty()) {
+                    userSampleTokens
+                } else {
+                    tpl.samplePhrase.split(" ").filter { it.isNotBlank() }.take(3).ifEmpty { listOf("Word", "Style") }
                 }
+                val formattedTokens = remember(rawTokens, tpl.allCaps, tpl.lowercaseOnly) {
+                    rawTokens.map { tok ->
+                        when {
+                            tpl.allCaps -> tok.uppercase()
+                            tpl.lowercaseOnly -> tok.lowercase()
+                            else -> tok
+                        }
+                    }
+                }
+                val activeTokenIdx = (animStep / 3) % formattedTokens.size
 
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(3),
-                    state = gridState,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                Column(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .height(236.dp)
-                        .testTag("captions_templates_strip")
+                        .width(106.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(if (isSelected) Accent else Ground)
+                        .border(
+                            width = if (isSelected) 1.5.dp else 1.dp,
+                            color = if (isSelected) Accent else DividerColor,
+                            shape = RoundedCornerShape(14.dp)
+                        )
+                        .clickable { onSelectTemplate(tpl) }
+                        .padding(horizontal = 6.dp, vertical = 7.dp)
+                        .testTag("studio_template_pill_${tpl.id}"),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    itemsIndexed(BuiltInTemplates.TEMPLATES, key = { _, tpl -> tpl.id }) { index, tpl ->
-                        val isSelected = activeTemplate.id == tpl.id
-                        val isTileVisible = visibleTileIndices.isEmpty() || index in visibleTileIndices
-                        val tplFontId = remember(tpl.id) {
-                            FontRepository.resolveTemplateFontId(context, tpl, reportMissing = false)
-                        }
-                        val typeface = remember(tplFontId) {
-                            FontRepository.resolve(context, tplFontId)
-                        }
-                        var animStep by remember(tpl.id) { mutableIntStateOf(0) }
-                        LaunchedEffect(isTileVisible, tpl.id) {
-                            if (!isTileVisible) return@LaunchedEffect
-                            while (isActive) {
-                                delay(220L)
-                                animStep = (animStep + 1) % 12
-                            }
-                        }
-
-                        val rawTokens = if (userSampleTokens.isNotEmpty()) {
-                            userSampleTokens
-                        } else {
-                            tpl.samplePhrase.split(" ").filter { it.isNotBlank() }.take(3).ifEmpty { listOf("Word", "Style") }
-                        }
-                        val formattedTokens = remember(rawTokens, tpl.allCaps, tpl.lowercaseOnly) {
-                            rawTokens.map { tok ->
-                                when {
-                                    tpl.allCaps -> tok.uppercase()
-                                    tpl.lowercaseOnly -> tok.lowercase()
-                                    else -> tok
-                                }
-                            }
-                        }
-                        val activeTokenIdx = (animStep / 3) % formattedTokens.size
-
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(if (isSelected) Raised else Ground)
-                                .border(
-                                    width = if (isSelected) 1.5.dp else 1.dp,
-                                    color = if (isSelected) Accent else DividerColor,
-                                    shape = RoundedCornerShape(14.dp)
-                                )
-                                .clickable { onSelectTemplate(tpl) }
-                                .padding(horizontal = 6.dp, vertical = 8.dp)
-                                .testTag("studio_template_pill_${tpl.id}"),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -513,17 +449,17 @@ fun TemplatesTabStripContent(
                                     )
                                 }
                             }
-                            Text(
-                                text = tpl.name,
-                                fontSize = 11.sp,
-                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                color = if (isSelected) Accent else TextPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
+                    Text(
+                        text = tpl.name,
+                        fontSize = 11.sp,
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                        color = if (isSelected) OnAccent else TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
+            }
+        }
 
                 if (activeTemplate.id == BuiltInTemplates.BUILD_UP_FADE_ID) {
                     val isGreen = remember(activeOverrides.emphasisColor, activeOverrides.highlightColor) {
@@ -691,49 +627,143 @@ fun TemplatesTabStripContent(
                             modifier = Modifier.testTag("tight_word_readability_shadow_switch")
                         )
                     }
-                }
-            }
+        }
+    }
+}
 
-            TemplateSubSection.STYLES -> {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    StylesAaRow(
-                        selectedStylePresetId = activeOverrides.stylePresetId,
-                        onSelectStyle = onSelectStylePreset
-                    )
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .defaultMinSize(minHeight = 48.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(com.example.ui.theme.Surface)
-                            .border(1.dp, DividerColor, RoundedCornerShape(10.dp))
-                            .clickable { onToggleRemovePunctuation(!isRemovePunctuationEnabled) }
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+/**
+ * Effects tray matching the redesigned Captions screen:
+ * Horizontal chip strip (None, Stroke, Shadow, Glow, Blur, Curve, Styles, Background, Motion, Bubbles)
+ * plus Remove punctuation toggle.
+ */
+@Composable
+fun EffectsTabContent(
+    activeTemplate: CaptionTemplate,
+    activeOverrides: CaptionStyleOverrides,
+    brandColors: List<Long>,
+    isRemovePunctuationEnabled: Boolean,
+    onToggleRemovePunctuation: (Boolean) -> Unit,
+    onSelectStylePreset: (String) -> Unit,
+    onSelectLookEffect: (String?) -> Unit,
+    onLookEffectStrengthChange: (Float) -> Unit,
+    onSelectMotionEffect: (String?) -> Unit,
+    onMotionIntensityChange: (Float) -> Unit,
+    onSelectBubblePreset: (String) -> Unit,
+    onStrokeChange: (Long?, Float?) -> Unit,
+    onGlowToggle: (Boolean) -> Unit,
+    onGlowColorChange: (Long) -> Unit,
+    onGlowStrengthChange: (Float) -> Unit,
+    onGlowLinkedToggle: (Boolean) -> Unit,
+    onBackgroundChange: (Long?, Float?) -> Unit,
+    onShadowToggle: (Boolean) -> Unit,
+    onShadowOverride: (Long?, Float?, Float?, Float?, Float?) -> Unit,
+    onCurveChange: (Float) -> Unit,
+    onAddBrandColor: (Long) -> Boolean,
+    onRemoveBrandColor: (Long) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var selectedChipId by rememberSaveable { mutableStateOf(EffectsTrayChip.NONE.id) }
+    var wheelTarget by remember { mutableStateOf<Pair<LayerWheelTarget, Long>?>(null) }
+
+    val selectedChip = remember(selectedChipId) {
+        EffectsTrayChip.entries.find { it.id == selectedChipId } ?: EffectsTrayChip.NONE
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        // Horizontal chips strip matching recording (None, Stroke, Shadow, Glow, Blur, Curve...)
+        LazyRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("captions_effects_chip_row"),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            items(EffectsTrayChip.entries, key = { it.id }) { chip ->
+                val isSelected = selectedChip == chip
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (isSelected) Accent else Ground,
+                    border = BorderStroke(1.dp, if (isSelected) Accent else DividerColor),
+                    modifier = Modifier
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable {
+                            selectedChipId = chip.id
+                            if (chip == EffectsTrayChip.NONE) {
+                                onSelectLookEffect(null)
+                                onSelectMotionEffect(null)
+                                onStrokeChange(null, 0f)
+                                onGlowToggle(false)
+                                onShadowToggle(false)
+                                onCurveChange(0f)
+                            }
+                        }
+                        .testTag("effects_chip_${chip.id}")
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = 14.dp),
+                        contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = "Remove punctuation",
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = TextPrimary
-                        )
-                        Switch(
-                            checked = isRemovePunctuationEnabled,
-                            onCheckedChange = onToggleRemovePunctuation,
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = Ground,
-                                checkedTrackColor = Accent,
-                                uncheckedThumbColor = TextSecondary,
-                                uncheckedTrackColor = Raised
-                            ),
-                            modifier = Modifier.testTag("captions_remove_punctuation_switch")
+                            text = chip.label,
+                            fontSize = 12.sp,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                            color = if (isSelected) OnAccent else TextPrimary,
+                            maxLines = 1
                         )
                     }
                 }
             }
+        }
 
-            TemplateSubSection.EFFECTS -> {
+        // Expanded control panel for the chosen effect chip
+        when (selectedChip) {
+            EffectsTrayChip.NONE -> {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 48.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Ground)
+                        .border(1.dp, DividerColor, RoundedCornerShape(10.dp))
+                        .clickable { onToggleRemovePunctuation(!isRemovePunctuationEnabled) }
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Remove punctuation",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = TextPrimary
+                    )
+                    Switch(
+                        checked = isRemovePunctuationEnabled,
+                        onCheckedChange = onToggleRemovePunctuation,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Ground,
+                            checkedTrackColor = Accent,
+                            uncheckedThumbColor = TextSecondary,
+                            uncheckedTrackColor = Raised
+                        ),
+                        modifier = Modifier.testTag("captions_remove_punctuation_switch")
+                    )
+                }
+            }
+
+            EffectsTrayChip.STYLES -> {
+                StylesAaRow(
+                    selectedStylePresetId = activeOverrides.stylePresetId,
+                    onSelectStyle = onSelectStylePreset
+                )
+            }
+
+            EffectsTrayChip.BLUR -> {
                 LookEffectsPanel(
                     selectedLookEffectId = activeOverrides.lookEffectId,
                     lookEffectEdited = activeOverrides.lookEffectEdited ?: false,
@@ -743,7 +773,8 @@ fun TemplatesTabStripContent(
                 )
             }
 
-            TemplateSubSection.MOTION -> {
+            EffectsTrayChip.MOTION,
+            EffectsTrayChip.BUBBLES -> {
                 MotionAndBubblesPanel(
                     activeTemplate = activeTemplate,
                     selectedMotionId = activeOverrides.motionEffectId,
@@ -755,51 +786,72 @@ fun TemplatesTabStripContent(
                 )
             }
 
-            TemplateSubSection.BUBBLES -> {
-                MotionAndBubblesPanel(
+            EffectsTrayChip.STROKE,
+            EffectsTrayChip.GLOW,
+            EffectsTrayChip.BACKGROUND,
+            EffectsTrayChip.SHADOW,
+            EffectsTrayChip.CURVE -> {
+                val layerKey = when (selectedChip) {
+                    EffectsTrayChip.STROKE -> "Stroke"
+                    EffectsTrayChip.GLOW -> "Glow"
+                    EffectsTrayChip.BACKGROUND -> "Background"
+                    EffectsTrayChip.SHADOW -> "Shadow"
+                    else -> "Curve"
+                }
+                LayerSubPanelsContent(
+                    layerTab = layerKey,
                     activeTemplate = activeTemplate,
-                    selectedMotionId = activeOverrides.motionEffectId,
-                    motionIntensity = activeOverrides.motionIntensity ?: 70f,
-                    selectedBubbleId = activeOverrides.bubbleId,
-                    onSelectMotion = onSelectMotionEffect,
-                    onMotionIntensityChange = onMotionIntensityChange,
-                    onSelectBubble = onSelectBubblePreset
+                    activeOverrides = activeOverrides,
+                    brandColors = brandColors,
+                    onStrokeChange = onStrokeChange,
+                    onGlowToggle = onGlowToggle,
+                    onGlowColorChange = onGlowColorChange,
+                    onGlowStrengthChange = onGlowStrengthChange,
+                    onGlowLinkedToggle = onGlowLinkedToggle,
+                    onSelectBubble = onSelectBubblePreset,
+                    onBackgroundChange = onBackgroundChange,
+                    onShadowToggle = onShadowToggle,
+                    onShadowOverride = onShadowOverride,
+                    onCurveChange = onCurveChange,
+                    onOpenColorWheelForLayer = { layer, initCol ->
+                        val target = when (layer) {
+                            "Stroke" -> LayerWheelTarget.STROKE
+                            "Glow" -> LayerWheelTarget.GLOW
+                            "Background" -> LayerWheelTarget.BACKGROUND
+                            else -> LayerWheelTarget.SHADOW
+                        }
+                        wheelTarget = target to initCol
+                    },
+                    onAddBrandColor = { col -> onAddBrandColor(col) },
+                    onRemoveBrandColor = onRemoveBrandColor
                 )
             }
         }
+    }
 
-        if (!hasWords && subSection != TemplateSubSection.TEMPLATES) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Button(
-                    onClick = onTranscribeNow,
-                    enabled = !isTranscribing,
-                    colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = OnAccent),
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(44.dp)
-                        .testTag("captions_transcribe_now_button")
-                ) {
-                    Text(
-                        text = if (isTranscribing) "Transcribing..." else "Generate captions",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold
-                    )
+    wheelTarget?.let { (target, initCol) ->
+        FullColorPickerDialog(
+            title = when (target) {
+                LayerWheelTarget.STROKE -> "Stroke colour"
+                LayerWheelTarget.GLOW -> "Glow colour"
+                LayerWheelTarget.BACKGROUND -> "Background colour"
+                LayerWheelTarget.SHADOW -> "Shadow colour"
+                else -> "Pick colour"
+            },
+            initialColor = initCol,
+            onSaveToBrandColors = onAddBrandColor,
+            onColorSelected = { picked ->
+                when (target) {
+                    LayerWheelTarget.STROKE -> onStrokeChange(picked, null)
+                    LayerWheelTarget.GLOW -> onGlowColorChange(picked)
+                    LayerWheelTarget.BACKGROUND -> onBackgroundChange(picked, null)
+                    LayerWheelTarget.SHADOW -> onShadowOverride(picked, null, null, null, null)
+                    else -> Unit
                 }
-                OutlinedButton(
-                    onClick = onAddManualWords,
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier
-                        .height(44.dp)
-                        .testTag("captions_add_manual_button")
-                ) {
-                    Text("Type text", fontSize = 12.sp, color = TextPrimary)
-                }
-            }
-        }
+                wheelTarget = null
+            },
+            onDismiss = { wheelTarget = null }
+        )
     }
 }
 
@@ -959,6 +1011,16 @@ fun FontTabContent(
             }
         }
 
+        // Size slider directly under horizontal fonts row (matching reference recording)
+        DesignSystemSlider(
+            label = "Size",
+            value = currentSizeScale,
+            onValueChange = onSizeScaleChange,
+            valueRange = 0.5f..2.0f,
+            valueText = "${(currentSizeScale * 100f).roundToInt()}%",
+            modifier = Modifier.testTag("captions_size_slider")
+        )
+
         // Layer sub-tabs: Text | Brand colors | Stroke | Glow | Background | Shadow | Curve
         val layerTabs = listOf("Text", "Brand", "Stroke", "Glow", "Background", "Shadow", "Curve")
         LazyRow(
@@ -1017,16 +1079,6 @@ fun FontTabContent(
                     onSelectHighlightTransition = onSelectHighlightTransition,
                     onAddBrandColor = { col -> onAddBrandColor(col) },
                     onRemoveBrandColor = onRemoveBrandColor
-                )
-
-                // Size slider (50% - 200%, default 100%)
-                DesignSystemSlider(
-                    label = "Size",
-                    value = currentSizeScale,
-                    onValueChange = onSizeScaleChange,
-                    valueRange = 0.5f..2.0f,
-                    valueText = "${(currentSizeScale * 100f).roundToInt()}%",
-                    modifier = Modifier.testTag("captions_size_slider")
                 )
 
                 // Opacity slider
@@ -1376,17 +1428,17 @@ fun HighlightTabContent(
                 }
             }
         } else {
-            FlowRow(
+            LazyRow(
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("captions_highlight_words_flow"),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                visibleIndexedWords.forEach { (wordIdx, word) ->
+                items(visibleIndexedWords, key = { it.first }) { (wordIdx, word) ->
                     val highlighted = word.style?.isKey == true || word.isSuggestedHighlight
                     Box(
                         modifier = Modifier
+                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                             .clip(RoundedCornerShape(10.dp))
                             .background(if (highlighted) Color(currentHighlight).copy(alpha = 0.22f) else Ground)
                             .border(
@@ -1395,8 +1447,9 @@ fun HighlightTabContent(
                                 shape = RoundedCornerShape(10.dp)
                             )
                             .clickable { onToggleWordHighlight(wordIdx) }
-                            .padding(horizontal = 10.dp, vertical = 7.dp)
-                            .testTag("highlight_word_chip_$wordIdx")
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                            .testTag("highlight_word_chip_$wordIdx"),
+                        contentAlignment = Alignment.Center
                     ) {
                         Text(
                             text = word.text.trim(),

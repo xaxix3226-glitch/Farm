@@ -1,8 +1,5 @@
 package com.example.ui.screens
 
-import android.graphics.Bitmap
-import android.graphics.Paint
-import android.graphics.Typeface
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -15,67 +12,48 @@ import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateRotation
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AutoAwesome
-import androidx.compose.material.icons.filled.Block
-import androidx.compose.material.icons.filled.Bolt
-import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.CloseFullscreen
-import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.OpenInFull
-import androidx.compose.material.icons.filled.Palette
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
-import androidx.compose.material3.TabRowDefaults
-import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -83,35 +61,24 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.nativeCanvas
-import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
-import com.example.data.repository.ThumbnailRepository
 import com.example.domain.caption.BuiltInTemplates
 import com.example.domain.caption.CaptionRenderer
 import com.example.domain.caption.HookTitleRenderer
@@ -124,23 +91,25 @@ import com.example.domain.model.ColorAdjustments
 import com.example.domain.model.FLASH_COLOR_OPTIONS
 import com.example.domain.model.FLASH_DEFAULT_INTENSITY
 import com.example.domain.model.FLASH_DURATION_SEC
-import com.example.domain.model.FLASH_MAX_DURATION_SEC
 import com.example.domain.model.FLASH_MAX_INTENSITY
-import com.example.domain.model.FLASH_MIN_DURATION_SEC
 import com.example.domain.model.FLASH_MIN_INTENSITY
-import com.example.domain.model.GeminiAnalysisStatus
-import com.example.domain.model.HookFlash
 import com.example.domain.model.HookPositionPreset
 import com.example.domain.model.HookTitle
-import com.example.domain.model.HookTitleDuration
 import com.example.domain.model.Layout
 import com.example.domain.transcription.PauseDetector
 import com.example.ui.MainViewModel
 import com.example.ui.components.AspectRatioPreviewContainer
-import com.example.ui.components.DesignSystemSlider
 import com.example.ui.components.FontPickerBottomSheet
 import com.example.ui.components.FullColorPickerDialog
 import com.example.ui.components.LayoutPreviewFrame
+import com.example.ui.screens.hook.HookEditorTool
+import com.example.ui.screens.hook.HookFlashTrayContent
+import com.example.ui.screens.hook.HookSlimTimeline
+import com.example.ui.screens.hook.HookStyleTrayContent
+import com.example.ui.screens.hook.HookTextSubTab
+import com.example.ui.screens.hook.HookTextTrayContent
+import com.example.ui.screens.hook.HookTopBar
+import com.example.ui.screens.hook.HookVerticalRail
 import com.example.ui.screens.hook.PostTextTabContent
 import com.example.ui.theme.Accent
 import com.example.ui.theme.Amber
@@ -157,19 +126,17 @@ import com.example.util.FontRepository
 import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.abs
-import kotlin.math.roundToInt
 
-private enum class HookTimingDragMode {
-    NONE,
-    RESIZE_END,
-    MOVE_BAR,
-    MOVE_FLASH,
-    SCRUB
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-fun HookScreen(viewModel: MainViewModel) {
+fun HookScreen(
+    viewModel: MainViewModel,
+    onBack: () -> Unit = { viewModel.prevStep() },
+    onClose: (() -> Unit)? = null,
+    onNext: () -> Unit = { viewModel.nextStep() },
+    onSaveAsTemplate: (() -> Unit)? = null,
+    isBatchClipEdit: Boolean = false
+) {
     val context = LocalContext.current
     val job by viewModel.currentJob.collectAsState()
     val currentPositionMs by viewModel.clipPlayer.currentPositionMs.collectAsState()
@@ -207,6 +174,13 @@ fun HookScreen(viewModel: MainViewModel) {
     var showTextColorPicker by remember { mutableStateOf(false) }
     var isPreviewExpanded by rememberSaveable { mutableStateOf(false) }
     BackHandler(enabled = isPreviewExpanded) { isPreviewExpanded = false }
+
+    // Prompt 11: One tray for the active tool; tapping active tool closes it. Text is open first.
+    var activeToolName by rememberSaveable { mutableStateOf<String?>(HookEditorTool.TEXT.name) }
+    val activeTool = activeToolName?.let { name -> HookEditorTool.entries.find { it.name == name } }
+    var selectedTextSubTabName by rememberSaveable { mutableStateOf(HookTextSubTab.IDEAS.name) }
+    val selectedTextSubTab = HookTextSubTab.entries.find { it.name == selectedTextSubTabName }
+        ?: HookTextSubTab.IDEAS
 
     var previewSize by remember { mutableStateOf(IntSize.Zero) }
     var sampledLuminance by remember(activeClip.id) { mutableStateOf<Float?>(null) }
@@ -313,10 +287,11 @@ fun HookScreen(viewModel: MainViewModel) {
             modifier = Modifier
                 .fillMaxSize()
                 .background(Ground)
+                .statusBarsPadding()
+                .navigationBarsPadding()
                 .testTag("hook_screen"),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // Expanded Top Bar: Collapse | Place your hook | Done
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -367,14 +342,13 @@ fun HookScreen(viewModel: MainViewModel) {
                     shape = RoundedCornerShape(10.dp),
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
                     modifier = Modifier
-                        .height(48.dp)
+                        .defaultMinSize(minHeight = 48.dp)
                         .testTag("hook_preview_done_button")
                 ) {
                     Text("Done", fontSize = 13.sp, fontWeight = FontWeight.Bold)
                 }
             }
 
-            // Expanded Full-Height Video Preview + Gesture Chips
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -413,7 +387,6 @@ fun HookScreen(viewModel: MainViewModel) {
                     modifier = Modifier.fillMaxSize()
                 )
 
-                // Gesture hint chips above quick placement bar
                 Row(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
@@ -427,7 +400,6 @@ fun HookScreen(viewModel: MainViewModel) {
                 }
             }
 
-            // Bottom Quick Placement Bar
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -488,684 +460,329 @@ fun HookScreen(viewModel: MainViewModel) {
         return
     }
 
-    var selectedHookScreenTab by rememberSaveable { mutableIntStateOf(0) }
+    val isImeVisible = WindowInsets.isImeVisible
 
-    Column(
+    // Prompt 11: Fixed non-scrolling layout — Top bar, Preview + Side rail, Slim timeline, Single tool tray
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(Ground)
-            .testTag("hook_screen"),
-        horizontalAlignment = Alignment.CenterHorizontally
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .imePadding()
+            .testTag("hook_screen")
     ) {
-        val hookTabs = listOf("Hook", "Post text")
-        TabRow(
-            selectedTabIndex = selectedHookScreenTab,
-            containerColor = Surface,
-            contentColor = Accent,
-            indicator = { tabPositions ->
-                TabRowDefaults.SecondaryIndicator(
-                    modifier = Modifier.tabIndicatorOffset(tabPositions[selectedHookScreenTab]),
-                    height = 2.5.dp,
-                    color = Accent
-                )
-            },
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("hook_screen_tab_row")
-        ) {
-            hookTabs.forEachIndexed { idx, title ->
-                Tab(
-                    selected = selectedHookScreenTab == idx,
-                    onClick = { selectedHookScreenTab = idx },
-                    text = {
-                        Text(
-                            text = title,
-                            fontSize = 13.sp,
-                            fontWeight = if (selectedHookScreenTab == idx) FontWeight.Bold else FontWeight.Medium,
-                            color = if (selectedHookScreenTab == idx) Accent else TextSecondary,
-                            maxLines = 1
-                        )
-                    },
-                    modifier = Modifier
-                        .height(48.dp)
-                        .testTag(if (idx == 0) "hook_tab_hook" else "hook_tab_post_text")
-                )
-            }
-        }
+        val compactForKeyboard = isImeVisible || maxHeight < 520.dp
 
-        if (selectedHookScreenTab == 1) {
-            PostTextTabContent(
-                activeClip = activeClip,
-                onGenerate = { viewModel.generatePostTextForClip(activeClip.id) },
-                onOpenSettings = { viewModel.openSettings() },
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            // 1. TOP BAR: Back, "Hook", Next
+            HookTopBar(
+                isBatchClipEdit = isBatchClipEdit,
+                onBack = onBack,
+                onNext = onNext
+            )
+
+            // 2 & 3. LARGE VIDEO PREVIEW filling free space + VERTICAL RAIL beside preview (never overlapping)
+            Row(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-            )
-        } else {
-            // 1. LIVE VIDEO PREVIEW (~38% height) with expand button + drag/pinch/twist gestures
-            Box(
-                modifier = Modifier
-                    .weight(0.38f)
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp),
-                contentAlignment = Alignment.Center
+                    .padding(start = 12.dp, top = 2.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-            HookInteractivePreview(
-                viewModel = viewModel,
-                sourceUri = currentJob.sourceUri,
-                sourceWidth = currentJob.sourceWidth,
-                sourceHeight = currentJob.sourceHeight,
-                aspect = settings.aspect,
-                activeLayout = activeLayout,
-                activeClip = activeClip,
-                hookTitle = hookTitle,
-                captionTemplate = captionTemplate,
-                captionSettings = settings.captionSettings,
-                activeOverrides = activeOverrides,
-                hookPlacement = hookPlacement,
-                previewTimeMs = previewTimeMs,
-                clipDurationMs = clipDurationMs,
-                currentPositionMs = currentPositionMs,
-                isPlaying = isPlaying,
-                resolvedAutoContrast = resolvedAutoContrast,
-                resolvedPosX = resolvedPosX,
-                resolvedPosY = resolvedPosY,
-                sampledLuminance = sampledLuminance,
-                onSampledLuminance = { sampledLuminance = it },
-                colorAdjustments = activeColor,
-                colorCompareOff = isColorHoldToCompare,
-                flashPreviewOverride = peakFlashPreview,
-                onPreviewSizeChanged = { previewSize = it },
-                isExpanded = false,
-                onExpand = { isPreviewExpanded = true },
-                modifier = Modifier.fillMaxSize()
-            )
-        }
-
-        Text(
-            text = "Drag to move \u00B7 pinch to resize \u00B7 twist to rotate",
-            fontSize = 11.sp,
-            color = TextSecondary,
-            modifier = Modifier
-                .padding(bottom = 4.dp)
-                .testTag("hook_gesture_hint_text")
-        )
-
-        if (hookPlacement.hasCollisionWarning) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .widthIn(max = 600.dp)
-                    .padding(horizontal = 16.dp, vertical = 2.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(Amber.copy(alpha = 0.16f))
-                    .border(1.dp, Amber.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
-                    .padding(horizontal = 10.dp, vertical = 8.dp)
-                    .testTag("hook_collision_warning_banner"),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Warning,
-                    contentDescription = "Hook overlaps captions",
-                    tint = Amber,
-                    modifier = Modifier.size(16.dp)
-                )
-                Text(
-                    text = hookPlacement.warningMessage
-                        ?: "Hook and captions overlap — drag the hook or captions, or tap None.",
-                    fontSize = 11.sp,
-                    color = Amber,
-                    fontWeight = FontWeight.Medium,
+                Box(
                     modifier = Modifier
                         .weight(1f)
-                        .testTag("hook_collision_warning_text")
-                )
-            }
-        }
-
-        val activeEffectsError = layoutFallbackMessage ?: videoEffectsError
-        if (activeEffectsError != null) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .widthIn(max = 600.dp)
-                    .padding(horizontal = 16.dp, vertical = 2.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(ErrorRed.copy(alpha = 0.16f))
-                    .border(1.dp, ErrorRed.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
-                    .padding(horizontal = 10.dp, vertical = 8.dp)
-                    .testTag("hook_video_effect_error_banner"),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.ErrorOutline,
-                    contentDescription = "Preview effect error",
-                    tint = ErrorRed,
-                    modifier = Modifier.size(16.dp)
-                )
-                Text(
-                    text = activeEffectsError,
-                    fontSize = 11.sp,
-                    color = ErrorRed,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.weight(1f)
-                )
-                IconButton(
-                    onClick = { viewModel.clearLayoutFallbackMessage() },
-                    modifier = Modifier.size(32.dp)
+                        .fillMaxHeight()
+                        .padding(end = 6.dp),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.Clear,
-                        contentDescription = "Dismiss error",
-                        tint = ErrorRed,
-                        modifier = Modifier.size(16.dp)
-                    )
-                }
-            }
-        }
-
-        // 2. SCROLLABLE HOOK TIMING, HOOK OPTIONS & LOOK CONTROLS
-        Column(
-            modifier = Modifier
-                .weight(0.62f)
-                .fillMaxWidth()
-                .widthIn(max = 600.dp)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            // Section 1: Hook timing card
-            HookTimingCard(
-                sourceUri = currentJob.sourceUri,
-                activeClip = activeClip,
-                hookTitle = hookTitle,
-                flashes = activeClip.hookFlashes,
-                selectedFlashId = selectedFlashId,
-                previewTimeMs = previewTimeMs,
-                clipDurationMs = clipDurationMs,
-                thumbnailRepository = viewModel.thumbnailRepository,
-                onSeekTo = { targetMs -> viewModel.clipPlayer.seekTo(targetMs) },
-                onUpdateHook = { transform -> viewModel.updateClipHookTitle(activeClip.id, transform) },
-                onSelectFlash = { flashId ->
-                    selectedFlashId = flashId
-                    if (flashId != null) {
-                        activeClip.hookFlashes.find { it.id == flashId }?.let { tapped ->
-                            triggerFlashPeakPreview(tapped.colorArgb, tapped.intensity)
-                        }
-                    }
-                },
-                onAddFlash = { colorArgb, startSec ->
-                    val chosen = colorArgb or 0xFF000000L
-                    lastFlashColorArgb = chosen
-                    val newId = viewModel.addClipHookFlash(activeClip.id, chosen, startSec)
-                    if (newId != null) {
-                        selectedFlashId = newId
-                        triggerFlashPeakPreview(chosen, FLASH_DEFAULT_INTENSITY)
-                    }
-                },
-                onMoveFlash = { flashId, newStartSec, throttle ->
-                    viewModel.moveClipHookFlash(activeClip.id, flashId, newStartSec, throttle)
-                },
-                onUpdateFlashColor = { flashId, colorArgb ->
-                    val chosen = colorArgb or 0xFF000000L
-                    lastFlashColorArgb = chosen
-                    viewModel.updateClipHookFlashColor(activeClip.id, flashId, chosen)
-                    activeClip.hookFlashes.find { it.id == flashId }?.let { flash ->
-                        triggerFlashPeakPreview(chosen, flash.intensity)
-                    }
-                },
-                onOpenFlashColorPicker = { targetId ->
-                    flashColorPickerTargetId = targetId
-                    showFlashColorPicker = true
-                },
-                onUpdateFlashIntensity = { flashId, intensity, throttle ->
-                    viewModel.updateClipHookFlashIntensity(activeClip.id, flashId, intensity, throttle)
-                    activeClip.hookFlashes.find { it.id == flashId }?.let { flash ->
-                        triggerFlashPeakPreview(flash.colorArgb, intensity)
-                    }
-                },
-                onUpdateFlashDuration = { flashId, durationSec, throttle ->
-                    viewModel.updateClipHookFlashDuration(activeClip.id, flashId, durationSec, throttle)
-                    activeClip.hookFlashes.find { it.id == flashId }?.let { flash ->
-                        triggerFlashPeakPreview(flash.colorArgb, flash.intensity)
-                    }
-                },
-                onDeleteFlash = { flashId ->
-                    viewModel.removeClipHookFlash(activeClip.id, flashId)
-                    if (selectedFlashId == flashId) {
-                        selectedFlashId = null
-                    }
-                },
-                lastFlashColorArgb = lastFlashColorArgb
-            )
-
-            // Section: Video Fade
-            val effectiveAudio = activeClip.audioOverride ?: settings.audioSettings
-            val fadeInVal = effectiveAudio.effectiveVideoFadeInSec
-            val fadeOutVal = effectiveAudio.effectiveVideoFadeOutSec
-
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(Surface)
-                    .border(1.dp, DividerColor, RoundedCornerShape(14.dp))
-                    .padding(12.dp)
-                    .testTag("hook_fade_section"),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text(
-                    text = "Fade",
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = TextPrimary
-                )
-
-                DesignSystemSlider(
-                    label = "Fade in",
-                    value = fadeInVal,
-                    onValueChange = { raw ->
-                        val rounded = ((raw * 10f).roundToInt() / 10f).coerceIn(0f, 2.0f)
-                        viewModel.updateJobAudioSettings {
-                            it.copy(
-                                videoFadeInSec = rounded,
-                                videoFadeInBlack = rounded > 0f
-                            )
-                        }
-                    },
-                    valueRange = 0f..2.0f,
-                    steps = 19,
-                    valueText = if (fadeInVal <= 0.05f) "0s (off)" else String.format(Locale.US, "%.1fs", fadeInVal),
-                    modifier = Modifier.testTag("hook_fade_in_slider")
-                )
-
-                DesignSystemSlider(
-                    label = "Fade out",
-                    value = fadeOutVal,
-                    onValueChange = { raw ->
-                        val rounded = ((raw * 10f).roundToInt() / 10f).coerceIn(0f, 2.0f)
-                        viewModel.updateJobAudioSettings {
-                            it.copy(
-                                videoFadeOutSec = rounded,
-                                videoFadeOutBlack = rounded > 0f
-                            )
-                        }
-                    },
-                    valueRange = 0f..2.0f,
-                    steps = 19,
-                    valueText = if (fadeOutVal <= 0.05f) "0s (off)" else String.format(Locale.US, "%.1fs", fadeOutVal),
-                    modifier = Modifier.testTag("hook_fade_out_slider")
-                )
-            }
-
-            // Section 2: Gemini Hook Options + Real Error Handling + Manual Input
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(Surface)
-                    .border(1.dp, DividerColor, RoundedCornerShape(14.dp))
-                    .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.AutoAwesome,
-                        contentDescription = "Hook suggestions",
-                        tint = Accent,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Text(
-                        text = "Hook options",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = TextPrimary
+                    HookInteractivePreview(
+                        viewModel = viewModel,
+                        sourceUri = currentJob.sourceUri,
+                        sourceWidth = currentJob.sourceWidth,
+                        sourceHeight = currentJob.sourceHeight,
+                        aspect = settings.aspect,
+                        activeLayout = activeLayout,
+                        activeClip = activeClip,
+                        hookTitle = hookTitle,
+                        captionTemplate = captionTemplate,
+                        captionSettings = settings.captionSettings,
+                        activeOverrides = activeOverrides,
+                        hookPlacement = hookPlacement,
+                        previewTimeMs = previewTimeMs,
+                        clipDurationMs = clipDurationMs,
+                        currentPositionMs = currentPositionMs,
+                        isPlaying = isPlaying,
+                        resolvedAutoContrast = resolvedAutoContrast,
+                        resolvedPosX = resolvedPosX,
+                        resolvedPosY = resolvedPosY,
+                        sampledLuminance = sampledLuminance,
+                        onSampledLuminance = { sampledLuminance = it },
+                        colorAdjustments = activeColor,
+                        colorCompareOff = isColorHoldToCompare,
+                        flashPreviewOverride = peakFlashPreview,
+                        onPreviewSizeChanged = { previewSize = it },
+                        isExpanded = false,
+                        onExpand = { isPreviewExpanded = true },
+                        modifier = Modifier.fillMaxSize()
                     )
                 }
 
-                OutlinedTextField(
-                    value = hookInstruction,
-                    onValueChange = { hookInstruction = it },
-                    placeholder = {
-                        Text(
-                            "Tell it what you want (e.g. more dramatic, include the lawyer's name)",
-                            color = TextSecondary,
-                            fontSize = 12.sp
-                        )
+                HookVerticalRail(
+                    activeTool = activeTool,
+                    onSelectTool = { clicked ->
+                        activeToolName = if (activeTool == clicked) null else clicked.name
                     },
-                    maxLines = 3,
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = Accent,
-                        unfocusedBorderColor = DividerColor,
-                        focusedTextColor = TextPrimary,
-                        unfocusedTextColor = TextPrimary,
-                        focusedContainerColor = Raised,
-                        unfocusedContainerColor = Raised
-                    ),
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("hook_instruction_input")
-                )
-
-                val isAnalyzing = geminiAnalysis.status == GeminiAnalysisStatus.ANALYZING
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End
-                ) {
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = Raised,
-                        border = BorderStroke(1.dp, DividerColor),
-                        modifier = Modifier
-                            .height(48.dp)
-                            .alpha(if (isAnalyzing) 0.5f else 1f)
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable(enabled = !isAnalyzing) {
-                                viewModel.regenerateGeminiHooks(activeClip.id, hookInstruction)
-                            }
-                            .testTag("hook_regenerate_button")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Refresh,
-                                contentDescription = "Regenerate hooks",
-                                tint = Accent,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Text(
-                                text = "Regenerate",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = TextPrimary
-                            )
-                        }
-                    }
-                }
-
-                when (geminiAnalysis.status) {
-                    GeminiAnalysisStatus.ANALYZING -> {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(Raised)
-                                .padding(horizontal = 12.dp, vertical = 10.dp)
-                                .testTag("hook_analyzing_indicator"),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            CircularProgressIndicator(
-                                color = Accent,
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp
-                            )
-                            Text(
-                                text = "Generating Gemini hook options...",
-                                fontSize = 12.sp,
-                                color = TextSecondary
-                            )
-                        }
-                    }
-                    GeminiAnalysisStatus.MISSING_KEY -> {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(Amber.copy(alpha = 0.14f))
-                                .border(1.dp, Amber.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
-                                .padding(10.dp)
-                                .testTag("hook_missing_key_banner"),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Key,
-                                contentDescription = "Gemini API key missing",
-                                tint = Amber,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Text(
-                                text = geminiAnalysis.errorMessage ?: "Add your Gemini API key in Settings",
-                                fontSize = 12.sp,
-                                color = TextPrimary,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("hook_missing_key_text")
-                            )
-                            Button(
-                                onClick = { viewModel.openSettings() },
-                                colors = ButtonDefaults.buttonColors(containerColor = Amber, contentColor = OnAccent),
-                                shape = RoundedCornerShape(8.dp),
-                                modifier = Modifier
-                                    .height(48.dp)
-                                    .testTag("hook_open_settings_button")
-                            ) {
-                                Text("Settings", fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                            }
-                        }
-                    }
-                    GeminiAnalysisStatus.ERROR -> {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(ErrorRed.copy(alpha = 0.14f))
-                                .border(1.dp, ErrorRed.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
-                                .padding(start = 10.dp, end = 8.dp, top = 6.dp, bottom = 6.dp)
-                                .testTag("hook_error_banner"),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.ErrorOutline,
-                                contentDescription = "Hook generation failed",
-                                tint = ErrorRed,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Text(
-                                text = geminiAnalysis.errorMessage ?: "Gemini hook generation failed.",
-                                fontSize = 12.sp,
-                                color = TextPrimary,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("hook_error_text")
-                            )
-                            OutlinedButton(
-                                onClick = { viewModel.retryGeminiAnalysis(activeClip.id) },
-                                shape = RoundedCornerShape(8.dp),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                                modifier = Modifier
-                                    .height(48.dp)
-                                    .testTag("hook_retry_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Refresh,
-                                    contentDescription = "Retry Gemini analysis",
-                                    tint = Accent,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Spacer(Modifier.width(4.dp))
-                                Text("Retry", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Accent)
-                            }
-                        }
-                    }
-                    GeminiAnalysisStatus.READY, GeminiAnalysisStatus.IDLE -> {
-                        if (geminiAnalysis.hooks.isEmpty()) {
-                            val hooksNote = geminiAnalysis.hooksErrorMessage?.takeIf { it.isNotBlank() }
-                            Text(
-                                text = hooksNote ?: "No Gemini hooks yet. Type your own below or tap Regenerate.",
-                                fontSize = 11.sp,
-                                fontWeight = if (hooksNote != null) FontWeight.SemiBold else FontWeight.Normal,
-                                color = if (hooksNote != null) Amber else TextSecondary,
-                                modifier = Modifier.testTag("hook_empty_suggestions_text")
-                            )
-                        }
-                    }
-                }
-
-                // Tappable Option Cards: "None" + each Gemini hook option
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    val isNoneSelected = !hookTitle.enabled
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = if (isNoneSelected) Accent.copy(alpha = 0.18f) else Raised,
-                        border = BorderStroke(1.5.dp, if (isNoneSelected) Accent else DividerColor),
-                        modifier = Modifier
-                            .height(64.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .clickable { viewModel.disableClipHookTitle(activeClip.id) }
-                            .testTag("hook_option_none_card")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Block,
-                                contentDescription = "No hook",
-                                tint = if (isNoneSelected) Accent else TextSecondary,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Text(
-                                text = "None",
-                                fontSize = 12.sp,
-                                fontWeight = if (isNoneSelected) FontWeight.Bold else FontWeight.Medium,
-                                color = if (isNoneSelected) Accent else TextPrimary
-                            )
-                        }
-                    }
-
-                    geminiAnalysis.hooks.forEachIndexed { idx, hook ->
-                        val isSelected = hookTitle.enabled && hookTitle.text.trim() == hook.trim()
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = if (isSelected) Accent.copy(alpha = 0.18f) else Raised,
-                            border = BorderStroke(1.5.dp, if (isSelected) Accent else DividerColor),
-                            modifier = Modifier
-                                .widthIn(min = 140.dp, max = 230.dp)
-                                .height(64.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .clickable {
-                                    viewModel.updateClipHookTitle(activeClip.id) {
-                                        it.copy(
-                                            text = hook,
-                                            enabled = true,
-                                            useCustomStyling = true
-                                        )
-                                    }
-                                }
-                                .testTag("hook_option_card_$idx")
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Text(
-                                    text = hook,
-                                    fontSize = 12.sp,
-                                    lineHeight = 15.sp,
-                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                    color = if (isSelected) Accent else TextPrimary,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                if (isSelected) {
-                                    Icon(
-                                        imageVector = Icons.Default.Check,
-                                        contentDescription = "Selected hook",
-                                        tint = Accent,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Edit selected or type your own hook manually
-                OutlinedTextField(
-                    value = hookTitle.text,
-                    onValueChange = { nextText ->
+                    onResetHookPosition = {
                         viewModel.updateClipHookTitle(activeClip.id) {
                             it.copy(
-                                text = nextText,
-                                enabled = nextText.isNotBlank(),
+                                positionPreset = HookPositionPreset.TOP,
+                                positionX = 0.5f,
+                                positionY = HookPositionPreset.TOP.defaultY,
+                                sizeScale = 1f,
+                                rotationDeg = 0f,
                                 useCustomStyling = true
                             )
                         }
                     },
-                    label = { Text("Hook text (edit or type your own)", fontSize = 11.sp) },
-                    placeholder = { Text("Type a catchy 3–7 word hook...", color = TextSecondary, fontSize = 12.sp) },
-                    singleLine = true,
-                    trailingIcon = {
-                        if (hookTitle.text.isNotEmpty()) {
-                            IconButton(
-                                onClick = {
-                                    viewModel.updateClipHookTitle(activeClip.id) {
-                                        it.copy(text = "", enabled = false)
-                                    }
-                                },
-                                modifier = Modifier
-                                    .size(48.dp)
-                                    .testTag("hook_clear_text_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Clear,
-                                    contentDescription = "Clear hook text",
-                                    tint = TextSecondary
-                                )
-                            }
-                        }
-                    },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = Accent,
-                        unfocusedBorderColor = DividerColor,
-                        focusedTextColor = TextPrimary,
-                        unfocusedTextColor = TextPrimary,
-                        focusedContainerColor = Raised,
-                        unfocusedContainerColor = Raised
-                    ),
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("hook_text_input")
+                    onSaveAsTemplate = onSaveAsTemplate,
+                    onCloseProject = onClose,
+                    isBatchClipEdit = isBatchClipEdit
                 )
             }
 
-            // Section 3: Look controls (Font, Size, Solid Text color, None/White/Black Box, Placement, Entrance Animation)
-            HookStyleControlsSection(
-                hookTitle = hookTitle,
-                currentFontLabel = currentFontLabel,
-                onUpdateHook = { transform ->
-                    viewModel.updateClipHookTitle(activeClip.id, transform)
-                },
-                onOpenFontPicker = { showFontSheet = true },
-                onPickCustomTextColor = { showTextColorPicker = true }
-            )
+            // Compact banners if overlap warning or preview effects error exists
+            if (hookPlacement.hasCollisionWarning) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 600.dp)
+                        .padding(horizontal = 12.dp, vertical = 2.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Amber.copy(alpha = 0.16f))
+                        .border(1.dp, Amber.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                        .testTag("hook_collision_warning_banner"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Warning,
+                        contentDescription = "Hook overlaps captions",
+                        tint = Amber,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = hookPlacement.warningMessage
+                            ?: "Hook and captions overlap — drag the hook or captions, or tap None.",
+                        fontSize = 11.sp,
+                        color = Amber,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 2,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("hook_collision_warning_text")
+                    )
+                }
+            }
 
-                Spacer(modifier = Modifier.height(12.dp))
+            val activeEffectsError = layoutFallbackMessage ?: videoEffectsError
+            if (activeEffectsError != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 600.dp)
+                        .padding(horizontal = 12.dp, vertical = 2.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(ErrorRed.copy(alpha = 0.16f))
+                        .border(1.dp, ErrorRed.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
+                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                        .testTag("hook_video_effect_error_banner"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.ErrorOutline,
+                        contentDescription = "Preview effect error",
+                        tint = ErrorRed,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = activeEffectsError,
+                        fontSize = 11.sp,
+                        color = ErrorRed,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 2,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(
+                        onClick = { viewModel.clearLayoutFallbackMessage() },
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Clear,
+                            contentDescription = "Dismiss error",
+                            tint = ErrorRed,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            }
+
+            // 4. SLIM TIMELINE showing hook timing and each flash
+            if (!compactForKeyboard) {
+                HookSlimTimeline(
+                    activeClip = activeClip,
+                    hookTitle = hookTitle,
+                    flashes = activeClip.hookFlashes,
+                    selectedFlashId = selectedFlashId,
+                    previewTimeMs = previewTimeMs,
+                    clipDurationMs = clipDurationMs,
+                    onSeekTo = { targetMs -> viewModel.clipPlayer.seekTo(targetMs) },
+                    onUpdateHook = { transform -> viewModel.updateClipHookTitle(activeClip.id, transform) },
+                    onSelectFlash = { flashId ->
+                        selectedFlashId = flashId
+                        if (flashId != null) {
+                            activeClip.hookFlashes.find { it.id == flashId }?.let { tapped ->
+                                triggerFlashPeakPreview(tapped.colorArgb, tapped.intensity)
+                            }
+                            activeToolName = HookEditorTool.FLASH.name
+                        }
+                    },
+                    onMoveFlash = { flashId, newStartSec, throttle ->
+                        viewModel.moveClipHookFlash(activeClip.id, flashId, newStartSec, throttle)
+                    },
+                    modifier = Modifier.padding(top = 2.dp, bottom = 6.dp)
+                )
+            }
+
+            // 5. ONE TRAY FOR THE ACTIVE TOOL (Text is open first; tapping active tool closes it)
+            if (activeTool != null) {
+                Surface(
+                    shape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp, bottomStart = 14.dp, bottomEnd = 14.dp),
+                    color = Surface,
+                    border = BorderStroke(1.dp, DividerColor),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 600.dp)
+                        .padding(start = 12.dp, end = 12.dp, bottom = 8.dp)
+                        .testTag("hook_active_tool_tray")
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        when (activeTool) {
+                            HookEditorTool.TEXT -> HookTextTrayContent(
+                                hookTitle = hookTitle,
+                                geminiAnalysis = geminiAnalysis,
+                                hookInstruction = hookInstruction,
+                                onInstructionChange = { hookInstruction = it },
+                                clipDurationMs = clipDurationMs,
+                                selectedSubTab = selectedTextSubTab,
+                                onSelectSubTab = { selectedTextSubTabName = it.name },
+                                compactForKeyboard = compactForKeyboard,
+                                onUpdateHook = { transform -> viewModel.updateClipHookTitle(activeClip.id, transform) },
+                                onDisableHook = { viewModel.disableClipHookTitle(activeClip.id) },
+                                onRegenerateHooks = { instruction -> viewModel.regenerateGeminiHooks(activeClip.id, instruction) },
+                                onRetryAnalysis = { viewModel.retryGeminiAnalysis(activeClip.id) },
+                                onOpenSettings = { viewModel.openSettings() }
+                            )
+
+                            HookEditorTool.STYLE -> HookStyleTrayContent(
+                                hookTitle = hookTitle,
+                                currentFontLabel = currentFontLabel,
+                                onUpdateHook = { transform -> viewModel.updateClipHookTitle(activeClip.id, transform) },
+                                onOpenFontPicker = { showFontSheet = true },
+                                onPickCustomTextColor = { showTextColorPicker = true }
+                            )
+
+                            HookEditorTool.FLASH -> {
+                                val effectiveAudio = activeClip.audioOverride ?: settings.audioSettings
+                                HookFlashTrayContent(
+                                    flashes = activeClip.hookFlashes,
+                                    selectedFlashId = selectedFlashId,
+                                    previewTimeMs = previewTimeMs,
+                                    clipDurationMs = clipDurationMs,
+                                    lastFlashColorArgb = lastFlashColorArgb,
+                                    fadeInSec = effectiveAudio.effectiveVideoFadeInSec,
+                                    fadeOutSec = effectiveAudio.effectiveVideoFadeOutSec,
+                                    onAddFlash = { colorArgb, startSec ->
+                                        val chosen = colorArgb or 0xFF000000L
+                                        lastFlashColorArgb = chosen
+                                        val newId = viewModel.addClipHookFlash(activeClip.id, chosen, startSec)
+                                        if (newId != null) {
+                                            selectedFlashId = newId
+                                            triggerFlashPeakPreview(chosen, FLASH_DEFAULT_INTENSITY)
+                                        }
+                                    },
+                                    onUpdateFlashColor = { flashId, colorArgb ->
+                                        val chosen = colorArgb or 0xFF000000L
+                                        lastFlashColorArgb = chosen
+                                        viewModel.updateClipHookFlashColor(activeClip.id, flashId, chosen)
+                                        activeClip.hookFlashes.find { it.id == flashId }?.let { flash ->
+                                            triggerFlashPeakPreview(chosen, flash.intensity)
+                                        }
+                                    },
+                                    onOpenFlashColorPicker = { targetId ->
+                                        flashColorPickerTargetId = targetId
+                                        showFlashColorPicker = true
+                                    },
+                                    onUpdateFlashIntensity = { flashId, intensity, throttle ->
+                                        viewModel.updateClipHookFlashIntensity(activeClip.id, flashId, intensity, throttle)
+                                        activeClip.hookFlashes.find { it.id == flashId }?.let { flash ->
+                                            triggerFlashPeakPreview(flash.colorArgb, intensity)
+                                        }
+                                    },
+                                    onUpdateFlashDuration = { flashId, durationSec, throttle ->
+                                        viewModel.updateClipHookFlashDuration(activeClip.id, flashId, durationSec, throttle)
+                                        activeClip.hookFlashes.find { it.id == flashId }?.let { flash ->
+                                            triggerFlashPeakPreview(flash.colorArgb, flash.intensity)
+                                        }
+                                    },
+                                    onDeleteFlash = { flashId ->
+                                        viewModel.removeClipHookFlash(activeClip.id, flashId)
+                                        if (selectedFlashId == flashId) {
+                                            selectedFlashId = null
+                                        }
+                                    },
+                                    onUpdateFadeIn = { rounded ->
+                                        viewModel.updateJobAudioSettings {
+                                            it.copy(
+                                                videoFadeInSec = rounded,
+                                                videoFadeInBlack = rounded > 0f
+                                            )
+                                        }
+                                    },
+                                    onUpdateFadeOut = { rounded ->
+                                        viewModel.updateJobAudioSettings {
+                                            it.copy(
+                                                videoFadeOutSec = rounded,
+                                                videoFadeOutBlack = rounded > 0f
+                                            )
+                                        }
+                                    }
+                                )
+                            }
+
+                            HookEditorTool.POST_TEXT -> {
+                                PostTextTabContent(
+                                    activeClip = activeClip,
+                                    onGenerate = { viewModel.generatePostTextForClip(activeClip.id) },
+                                    onOpenSettings = { viewModel.openSettings() },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 120.dp, max = 250.dp)
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1532,7 +1149,6 @@ private fun HookInteractivePreview(
             }
 
             if (!isExpanded) {
-                // Top-right expand button (matches CaptionsScreen pattern & PDF mockup)
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
@@ -1558,863 +1174,41 @@ private fun HookInteractivePreview(
                     }
                 }
 
-                // Compact Replay-from-0s chip
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = Ground.copy(alpha = 0.78f),
-                    border = BorderStroke(1.dp, DividerColor),
+                Box(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
-                        .padding(8.dp)
-                        .height(36.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable {
-                            viewModel.clipPlayer.seekTo(activeClip.startMs)
-                        }
-                        .testTag("hook_replay_preview_button")
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Replay,
-                            contentDescription = "Replay hook from start",
-                            tint = Accent,
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Text(
-                            text = String.format(Locale.US, "%.1fs", previewTimeMs / 1000f),
-                            fontSize = 11.sp,
-                            color = TextPrimary,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-private fun flashVisualBoundsPx(
-    flash: HookFlash,
-    clipDurSec: Float,
-    trackW: Float,
-    minFlashVisualPx: Float
-): Pair<Float, Float> {
-    val safeDur = clipDurSec.coerceAtLeast(0.1f)
-    val ownDur = if (flash.durationSec.isFinite()) {
-        flash.durationSec.coerceIn(FLASH_MIN_DURATION_SEC, FLASH_MAX_DURATION_SEC)
-    } else {
-        FLASH_DURATION_SEC
-    }
-    val rawLeft = ((flash.startSec / safeDur) * trackW).coerceIn(0f, trackW)
-    val rawRight = (((flash.startSec + ownDur) / safeDur) * trackW).coerceIn(rawLeft, trackW)
-    val visualW = maxOf(minFlashVisualPx, rawRight - rawLeft).coerceAtMost(trackW)
-    val left = rawLeft.coerceAtMost((trackW - visualW).coerceAtLeast(0f))
-    val right = (left + visualW).coerceAtMost(trackW)
-    return left to right
-}
-
-@Composable
-private fun HookTimingCard(
-    sourceUri: String,
-    activeClip: Clip,
-    hookTitle: HookTitle,
-    flashes: List<HookFlash>,
-    selectedFlashId: String?,
-    previewTimeMs: Long,
-    clipDurationMs: Long,
-    thumbnailRepository: ThumbnailRepository,
-    onSeekTo: (Long) -> Unit,
-    onUpdateHook: ((HookTitle) -> HookTitle) -> Unit,
-    onSelectFlash: (String?) -> Unit,
-    onAddFlash: (Long, Float) -> Unit,
-    onMoveFlash: (String, Float, Boolean) -> Unit,
-    onUpdateFlashColor: (String, Long) -> Unit,
-    onOpenFlashColorPicker: (String?) -> Unit,
-    onUpdateFlashIntensity: (String, Float, Boolean) -> Unit,
-    onUpdateFlashDuration: (String, Float, Boolean) -> Unit,
-    onDeleteFlash: (String) -> Unit,
-    lastFlashColorArgb: Long
-) {
-    val density = LocalDensity.current
-    val clipDurSec = (clipDurationMs / 1000f).coerceAtLeast(0.1f)
-    val (windowStartMs, windowEndMs) = HookTitleRenderer.resolvedWindowMs(hookTitle, clipDurationMs)
-    val startSec = (windowStartMs / 1000f).coerceIn(0f, clipDurSec)
-    val endSec = ((windowEndMs ?: clipDurationMs) / 1000f).coerceIn(startSec, clipDurSec)
-    val barDurSec = (endSec - startSec).coerceIn(0f, clipDurSec)
-
-    val latestStartSec by rememberUpdatedState(startSec)
-    val latestDurSec by rememberUpdatedState(barDurSec)
-    val latestClipDurSec by rememberUpdatedState(clipDurSec)
-    val latestClipStartMs by rememberUpdatedState(activeClip.startMs)
-    val latestClipDurMs by rememberUpdatedState(clipDurationMs)
-    val latestFlashes by rememberUpdatedState(flashes)
-    val latestSelectedFlashId by rememberUpdatedState(selectedFlashId)
-
-    val selectedFlash = flashes.find { it.id == selectedFlashId }
-    var showAddFlashMenu by remember { mutableStateOf(false) }
-
-    val isWholeClip = hookTitle.durationMode is HookTitleDuration.WholeClip &&
-        hookTitle.durationSec == null &&
-        hookTitle.startSec <= 0.01f
-
-    val readoutText = String.format(Locale.US, "%.1fs - %.1fs of %.1fs", startSec, endSec, clipDurSec)
-
-    val thumbCache = remember(sourceUri, activeClip.id) {
-        mutableStateMapOf<Long, Bitmap>().apply {
-            putAll(thumbnailRepository.snapshotTimelineCache())
-        }
-    }
-    var trackWidthPx by remember { mutableFloatStateOf(0f) }
-
-    LaunchedEffect(sourceUri, activeClip.id, activeClip.startMs, clipDurationMs, trackWidthPx) {
-        if (sourceUri.isBlank() || trackWidthPx <= 1f) return@LaunchedEffect
-        val tileCount = 8
-        for (i in 0 until tileCount) {
-            val frac = (i + 0.5f) / tileCount.toFloat()
-            val bucketMs = ((activeClip.startMs + (frac * clipDurationMs).toLong()) / 250L) * 250L
-            if (!thumbCache.containsKey(bucketMs)) {
-                val bmp = thumbnailRepository.getTimelineFrameAt(
-                    uriString = sourceUri,
-                    bucketMs = bucketMs,
-                    targetWidth = 96,
-                    targetHeight = 64
-                )
-                if (bmp != null) {
-                    thumbCache[bucketMs] = bmp
-                }
-            }
-        }
-    }
-
-    val videoTrackHeightDp = 42.dp
-    val trackGapDp = 6.dp
-    val hookBarHeightDp = 34.dp
-    val handleHitPx = with(density) { 28.dp.toPx() }
-    val minBarVisualPx = with(density) { 36.dp.toPx() }
-    val minFlashVisualPx = with(density) { 20.dp.toPx() }
-    val flashHitPadPx = with(density) { 8.dp.toPx() }
-    val barTextPaint = remember(density) {
-        Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = OnAccent.toArgb()
-            typeface = Typeface.DEFAULT_BOLD
-            textSize = with(density) { 11.sp.toPx() }
-        }
-    }
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(Surface)
-            .border(1.dp, DividerColor, RoundedCornerShape(14.dp))
-            .padding(12.dp)
-            .testTag("hook_timing_card"),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = "Hook timing",
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = TextPrimary
-                )
-                Text(
-                    text = readoutText,
-                    fontSize = 11.sp,
-                    color = TextSecondary,
-                    modifier = Modifier.testTag("hook_timing_readout")
-                )
-            }
-
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = if (isWholeClip) Accent.copy(alpha = 0.18f) else Raised,
-                border = BorderStroke(1.dp, if (isWholeClip) Accent else DividerColor),
-                modifier = Modifier
-                    .defaultMinSize(minHeight = 48.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable(enabled = hookTitle.enabled) {
-                        onUpdateHook {
-                            it.copy(
-                                startSec = 0f,
-                                durationSec = null,
-                                durationMode = HookTitleDuration.WholeClip,
-                                useCustomStyling = true
-                            )
-                        }
-                    }
-                    .testTag("hook_whole_clip_button")
-            ) {
-                Box(
-                    modifier = Modifier.padding(horizontal = 12.dp),
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                        .clickable { viewModel.clipPlayer.seekTo(activeClip.startMs) }
+                        .padding(6.dp)
+                        .testTag("hook_replay_preview_button"),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text(
-                        text = "Whole clip",
-                        fontSize = 12.sp,
-                        fontWeight = if (isWholeClip) FontWeight.Bold else FontWeight.SemiBold,
-                        color = if (isWholeClip) Accent else TextPrimary
-                    )
-                }
-            }
-        }
-
-        // Time ruler
-        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-            val rulerMaxWidth = this.maxWidth
-            val totalSecInt = clipDurSec.roundToInt().coerceAtLeast(1)
-            val tickFracs: List<Pair<Float, String>> = remember(totalSecInt, clipDurSec) {
-                if (clipDurSec >= 8f) {
-                    val step = if (clipDurSec >= 24f) 10 else 5
-                    val list = mutableListOf(0f to "0s")
-                    var s = step
-                    while (s < clipDurSec - 1.5f) {
-                        list.add((s / clipDurSec) to "${s}s")
-                        s += step
-                    }
-                    list.add(1f to "${totalSecInt}s")
-                    list
-                } else {
-                    val mid = (clipDurSec * 0.5f).roundToInt()
-                    buildList {
-                        add(0f to "0s")
-                        if (mid in 1 until totalSecInt) {
-                            add((mid / clipDurSec) to "${mid}s")
-                        }
-                        add(1f to "${totalSecInt}s")
-                    }
-                }
-            }
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(14.dp)
-            ) {
-                tickFracs.forEachIndexed { idx, (frac, label) ->
-                    val alignX = when (idx) {
-                        0 -> 0f
-                        tickFracs.lastIndex -> 1f
-                        else -> 0.5f
-                    }
-                    Text(
-                        text = label,
-                        fontSize = 10.sp,
-                        color = TextSecondary,
-                        maxLines = 1,
-                        modifier = Modifier
-                            .align(Alignment.CenterStart)
-                            .offset {
-                                val maxX = rulerMaxWidth.roundToPx()
-                                val x = (frac * maxX).roundToInt()
-                                val shift = when (alignX) {
-                                    0f -> 0
-                                    1f -> -28.dp.roundToPx()
-                                    else -> -12.dp.roundToPx()
-                                }
-                                IntOffset((x + shift).coerceIn(0, (maxX - 28.dp.roundToPx()).coerceAtLeast(0)), 0)
-                            }
-                    )
-                }
-            }
-        }
-
-        // Combined Video Track + Hook & Flash Track + Playhead
-        Canvas(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(videoTrackHeightDp + trackGapDp + hookBarHeightDp)
-                .onSizeChanged { trackWidthPx = it.width.toFloat() }
-                .pointerInput(activeClip.id, hookTitle.enabled) {
-                    awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false)
-                        val trackW = size.width.toFloat().coerceAtLeast(1f)
-                        val videoH = videoTrackHeightDp.toPx()
-                        val gapPx = trackGapDp.toPx()
-
-                        var localStart = latestStartSec
-                        var localDur = latestDurSec
-                        val totalDur = latestClipDurSec
-
-                        val barLeftPx = (localStart / totalDur) * trackW
-                        val rawBarRightPx = ((localStart + localDur) / totalDur) * trackW
-                        val barRightPx = maxOf(barLeftPx + minBarVisualPx, rawBarRightPx).coerceAtMost(trackW)
-
-                        var dragFlashId: String? = null
-                        var dragFlashOriginStart = 0f
-                        var dragFlashCurrentStart = 0f
-                        var dragFlashMoved = false
-                        val downX = down.position.x
-                        val touchSlop = viewConfiguration.touchSlop
-
-                        val inBottomTrack = down.position.y >= videoH + gapPx * 0.5f
-                        val mode = if (inBottomTrack) {
-                            val flashesSnapshot = latestFlashes
-                            val hitCandidates = flashesSnapshot.mapNotNull { f ->
-                                val (fl, fr) = flashVisualBoundsPx(f, totalDur, trackW, minFlashVisualPx)
-                                if (downX in (fl - flashHitPadPx)..(fr + flashHitPadPx)) {
-                                    val center = (fl + fr) * 0.5f
-                                    Triple(f, f.id == latestSelectedFlashId, abs(downX - center))
-                                } else {
-                                    null
-                                }
-                            }
-                            val hitFlash = hitCandidates
-                                .sortedWith(compareByDescending<Triple<HookFlash, Boolean, Float>> { it.second }.thenBy { it.third })
-                                .firstOrNull()?.first
-
-                            if (hitFlash != null) {
-                                dragFlashId = hitFlash.id
-                                dragFlashOriginStart = hitFlash.startSec
-                                dragFlashCurrentStart = hitFlash.startSec
-                                onSelectFlash(hitFlash.id)
-                                HookTimingDragMode.MOVE_FLASH
-                            } else {
-                                val distEnd = abs(downX - barRightPx)
-                                val inRightZone = distEnd <= handleHitPx && downX >= barLeftPx
-                                when {
-                                    !hookTitle.enabled -> HookTimingDragMode.SCRUB
-                                    inRightZone -> HookTimingDragMode.RESIZE_END
-                                    downX in (barLeftPx - 12f)..(barRightPx + 12f) -> HookTimingDragMode.MOVE_BAR
-                                    else -> HookTimingDragMode.SCRUB
-                                }
-                            }
-                        } else {
-                            HookTimingDragMode.SCRUB
-                        }
-
-                        if (mode == HookTimingDragMode.SCRUB) {
-                            val frac = (downX / trackW).coerceIn(0f, 1f)
-                            onSeekTo(latestClipStartMs + (frac * latestClipDurMs).toLong())
-                        }
-                        down.consume()
-
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            val pressed = event.changes.filter { it.pressed }
-                            if (pressed.isEmpty()) {
-                                if (mode == HookTimingDragMode.MOVE_FLASH && dragFlashMoved && dragFlashId != null) {
-                                    onMoveFlash(dragFlashId, dragFlashCurrentStart, false)
-                                }
-                                break
-                            }
-                            val change = pressed[0]
-                            val deltaX = change.positionChange().x
-                            change.consume()
-
-                            when (mode) {
-                                HookTimingDragMode.RESIZE_END -> {
-                                    if (abs(deltaX) > 0.1f) {
-                                        val deltaSec = (deltaX / trackW) * totalDur
-                                        val minDur = minOf(1f, (totalDur - localStart).coerceAtLeast(0f))
-                                        val maxDur = (totalDur - localStart).coerceAtLeast(0f)
-                                        localDur = (localDur + deltaSec).coerceIn(minDur, maxDur)
-                                        onUpdateHook {
-                                            it.copy(
-                                                startSec = localStart,
-                                                durationSec = localDur,
-                                                durationMode = HookTitleDuration.FirstSeconds(localDur.roundToInt().coerceAtLeast(1)),
-                                                useCustomStyling = true
-                                            )
-                                        }
-                                    }
-                                }
-                                HookTimingDragMode.MOVE_BAR -> {
-                                    if (abs(deltaX) > 0.1f) {
-                                        val deltaSec = (deltaX / trackW) * totalDur
-                                        val maxStart = (totalDur - localDur).coerceAtLeast(0f)
-                                        localStart = (localStart + deltaSec).coerceIn(0f, maxStart)
-                                        onUpdateHook {
-                                            it.copy(
-                                                startSec = localStart,
-                                                durationSec = localDur,
-                                                durationMode = HookTitleDuration.FirstSeconds(localDur.roundToInt().coerceAtLeast(1)),
-                                                useCustomStyling = true
-                                            )
-                                        }
-                                    }
-                                }
-                                HookTimingDragMode.MOVE_FLASH -> {
-                                    val fid = dragFlashId
-                                    if (fid != null) {
-                                        val totalMovePx = change.position.x - downX
-                                        if (dragFlashMoved || abs(totalMovePx) > touchSlop * 0.4f) {
-                                            dragFlashMoved = true
-                                            val draggedDur = latestFlashes.find { it.id == fid }?.durationSec
-                                                ?.takeIf { it.isFinite() }
-                                                ?.coerceIn(FLASH_MIN_DURATION_SEC, FLASH_MAX_DURATION_SEC)
-                                                ?: FLASH_DURATION_SEC
-                                            val maxFlashStart = (totalDur - draggedDur).coerceAtLeast(0f)
-                                            val targetStart = (dragFlashOriginStart + (totalMovePx / trackW) * totalDur)
-                                                .coerceIn(0f, maxFlashStart)
-                                            if (abs(targetStart - dragFlashCurrentStart) > 0.001f) {
-                                                dragFlashCurrentStart = targetStart
-                                                onMoveFlash(fid, targetStart, true)
-                                            }
-                                        }
-                                    }
-                                }
-                                HookTimingDragMode.SCRUB -> {
-                                    val frac = (change.position.x / trackW).coerceIn(0f, 1f)
-                                    onSeekTo(latestClipStartMs + (frac * latestClipDurMs).toLong())
-                                }
-                                HookTimingDragMode.NONE -> Unit
-                            }
-                        }
-                    }
-                }
-                .testTag("hook_timing_track")
-        ) {
-            val w = size.width
-            val videoH = videoTrackHeightDp.toPx()
-            val gapPx = trackGapDp.toPx()
-            val barTop = videoH + gapPx
-            val barH = hookBarHeightDp.toPx()
-            val trackRadius = 8.dp.toPx()
-
-            // 1. Filmstrip / grey video track
-            drawRoundRect(
-                color = Raised,
-                topLeft = Offset.Zero,
-                size = Size(w, videoH),
-                cornerRadius = CornerRadius(trackRadius, trackRadius)
-            )
-            val tileCount = 8
-            val tileW = w / tileCount
-            clipRect(left = 0f, top = 0f, right = w, bottom = videoH) {
-                for (i in 0 until tileCount) {
-                    val left = i * tileW
-                    val frac = (i + 0.5f) / tileCount.toFloat()
-                    val bucketMs = ((activeClip.startMs + (frac * clipDurationMs).toLong()) / 250L) * 250L
-                    val bmp = thumbCache[bucketMs]
-                    if (bmp != null && !bmp.isRecycled) {
-                        drawImage(
-                            image = bmp.asImageBitmap(),
-                            dstOffset = IntOffset(left.roundToInt(), 0),
-                            dstSize = IntSize((tileW + 1f).roundToInt(), videoH.roundToInt())
-                        )
-                    } else {
-                        drawRect(
-                            color = if (i % 2 == 0) Color(0xFF282B30) else Color(0xFF33373E),
-                            topLeft = Offset(left, 0f),
-                            size = Size(tileW + 0.5f, videoH)
-                        )
-                    }
-                }
-            }
-            drawRoundRect(
-                color = DividerColor,
-                topLeft = Offset.Zero,
-                size = Size(w, videoH),
-                cornerRadius = CornerRadius(trackRadius, trackRadius),
-                style = Stroke(width = 1.dp.toPx())
-            )
-
-            // 2. Green hook bar on bottom track
-            val barLeft = ((startSec / clipDurSec) * w).coerceIn(0f, w)
-            val rawBarRight = ((endSec / clipDurSec) * w).coerceIn(barLeft, w)
-            val barRight = if (hookTitle.enabled) {
-                maxOf(barLeft + minBarVisualPx, rawBarRight).coerceAtMost(w)
-            } else {
-                rawBarRight
-            }
-            val barW = (barRight - barLeft).coerceAtLeast(0f)
-
-            if (hookTitle.enabled && barW > 2f) {
-                drawRoundRect(
-                    color = Accent,
-                    topLeft = Offset(barLeft, barTop),
-                    size = Size(barW, barH),
-                    cornerRadius = CornerRadius(trackRadius, trackRadius)
-                )
-
-                val handleW = 24.dp.toPx().coerceAtMost(barW)
-                val labelSpace = (barW - handleW - 10.dp.toPx()).coerceAtLeast(0f)
-                if (labelSpace > 12.dp.toPx()) {
-                    val label = hookTitle.text.ifBlank { "Hook" }
-                    clipRect(
-                        left = barLeft + 8.dp.toPx(),
-                        top = barTop,
-                        right = barLeft + 8.dp.toPx() + labelSpace,
-                        bottom = barTop + barH
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = Ground.copy(alpha = 0.78f),
+                        border = BorderStroke(1.dp, DividerColor)
                     ) {
-                        val baseline = barTop + barH * 0.5f - (barTextPaint.descent() + barTextPaint.ascent()) * 0.5f
-                        drawContext.canvas.nativeCanvas.drawText(
-                            label,
-                            barLeft + 8.dp.toPx(),
-                            baseline,
-                            barTextPaint
-                        )
-                    }
-                }
-
-                // Right arrow handle chevron '>'
-                val cx = barRight - handleW * 0.48f
-                val cy = barTop + barH * 0.5f
-                val chevHalf = 4.5.dp.toPx()
-                val chevPath = Path().apply {
-                    moveTo(cx - chevHalf * 0.45f, cy - chevHalf)
-                    lineTo(cx + chevHalf * 0.55f, cy)
-                    lineTo(cx - chevHalf * 0.45f, cy + chevHalf)
-                }
-                drawPath(
-                    path = chevPath,
-                    color = OnAccent,
-                    style = Stroke(
-                        width = 2.dp.toPx(),
-                        cap = StrokeCap.Round,
-                        join = StrokeJoin.Round
-                    )
-                )
-            }
-
-            // 2b. Flash blocks sitting on the exact same hook track (selected drawn last)
-            val orderedFlashes = flashes.sortedBy { it.id == selectedFlashId }
-            val flashInsetY = 2.dp.toPx()
-            val flashRadius = 6.dp.toPx()
-            for (flash in orderedFlashes) {
-                val (fLeft, fRight) = flashVisualBoundsPx(flash, clipDurSec, w, minFlashVisualPx)
-                val fW = (fRight - fLeft).coerceAtLeast(2f)
-                val isSelected = flash.id == selectedFlashId
-                val fTop = barTop + flashInsetY
-                val fH = (barH - flashInsetY * 2f).coerceAtLeast(4f)
-                val flashColor = Color(flash.colorArgb)
-
-                drawRoundRect(
-                    color = flashColor.copy(alpha = 0.90f),
-                    topLeft = Offset(fLeft, fTop),
-                    size = Size(fW, fH),
-                    cornerRadius = CornerRadius(flashRadius, flashRadius)
-                )
-                drawRoundRect(
-                    color = if (isSelected) TextPrimary else Color(0xCC0D0E11),
-                    topLeft = Offset(fLeft, fTop),
-                    size = Size(fW, fH),
-                    cornerRadius = CornerRadius(flashRadius, flashRadius),
-                    style = Stroke(width = if (isSelected) 2.dp.toPx() else 1.dp.toPx())
-                )
-
-                // Small lightning bolt marker inside the block for contrast over green hook bar
-                val boltCx = fLeft + fW * 0.5f
-                val boltCy = fTop + fH * 0.5f
-                val bw = 3.5.dp.toPx()
-                val bh = 6.5.dp.toPx()
-                val boltPath = Path().apply {
-                    moveTo(boltCx + bw * 0.25f, boltCy - bh)
-                    lineTo(boltCx - bw * 0.75f, boltCy + bh * 0.1f)
-                    lineTo(boltCx + bw * 0.05f, boltCy + bh * 0.1f)
-                    lineTo(boltCx - bw * 0.25f, boltCy + bh)
-                    lineTo(boltCx + bw * 0.75f, boltCy - bh * 0.1f)
-                    lineTo(boltCx - bw * 0.05f, boltCy - bh * 0.1f)
-                    close()
-                }
-                drawPath(
-                    path = boltPath,
-                    color = Color(0xEE0D0E11)
-                )
-            }
-
-            // 3. White vertical playhead across video track & hook/flash track
-            val playheadFrac = (previewTimeMs.toFloat() / clipDurationMs.toFloat()).coerceIn(0f, 1f)
-            val playheadX = (playheadFrac * w).coerceIn(1.5.dp.toPx(), (w - 1.5.dp.toPx()).coerceAtLeast(1.5.dp.toPx()))
-            drawLine(
-                color = TextPrimary,
-                start = Offset(playheadX, -2.dp.toPx()),
-                end = Offset(playheadX, size.height + 2.dp.toPx()),
-                strokeWidth = 2.5.dp.toPx(),
-                cap = StrokeCap.Round
-            )
-        }
-
-        // Flash controls row: Add flash (defaults to last picked color + menu for 10 presets & Custom)
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Box {
-                OutlinedButton(
-                    onClick = { showAddFlashMenu = true },
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, DividerColor),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = Raised,
-                        contentColor = TextPrimary
-                    ),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                    modifier = Modifier
-                        .defaultMinSize(minHeight = 48.dp)
-                        .testTag("add_flash_button")
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(10.dp)
-                            .clip(CircleShape)
-                            .background(Color(lastFlashColorArgb))
-                            .border(0.75.dp, TextPrimary.copy(alpha = 0.45f), CircleShape)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Icon(
-                        imageVector = Icons.Default.Bolt,
-                        contentDescription = null,
-                        tint = Accent,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text(
-                        text = "Add flash",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1
-                    )
-                }
-
-                DropdownMenu(
-                    expanded = showAddFlashMenu,
-                    onDismissRequest = { showAddFlashMenu = false },
-                    modifier = Modifier.background(Surface)
-                ) {
-                    FLASH_COLOR_OPTIONS.forEach { option ->
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    text = option.label,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = TextPrimary
-                                )
-                            },
-                            leadingIcon = {
-                                Box(
-                                    modifier = Modifier
-                                        .size(16.dp)
-                                        .clip(CircleShape)
-                                        .background(Color(option.argb))
-                                        .border(1.dp, DividerColor, CircleShape)
-                                )
-                            },
-                            onClick = {
-                                showAddFlashMenu = false
-                                val maxStart = (clipDurSec - FLASH_DURATION_SEC).coerceAtLeast(0f)
-                                val startAtPlayhead = (previewTimeMs / 1000f).coerceIn(0f, maxStart)
-                                onAddFlash(option.argb, startAtPlayhead)
-                            },
-                            modifier = Modifier.testTag("add_flash_choice_${option.id}")
-                        )
-                    }
-                    DropdownMenuItem(
-                        text = {
-                            Text(
-                                text = "Custom...",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = Accent
-                            )
-                        },
-                        leadingIcon = {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
                             Icon(
-                                imageVector = Icons.Default.Palette,
-                                contentDescription = null,
+                                imageVector = Icons.Default.Replay,
+                                contentDescription = "Replay hook from start",
                                 tint = Accent,
-                                modifier = Modifier.size(18.dp)
+                                modifier = Modifier.size(14.dp)
                             )
-                        },
-                        onClick = {
-                            showAddFlashMenu = false
-                            onOpenFlashColorPicker(null)
-                        },
-                        modifier = Modifier.testTag("add_flash_choice_custom")
-                    )
-                }
-            }
-
-            if (selectedFlash != null) {
-                val colorLabel = FLASH_COLOR_OPTIONS.find { it.argb == selectedFlash.colorArgb }?.label
-                    ?: String.format(Locale.US, "#%06X", selectedFlash.colorArgb and 0xFFFFFFL)
-                val ownDur = if (selectedFlash.durationSec.isFinite()) {
-                    selectedFlash.durationSec.coerceIn(FLASH_MIN_DURATION_SEC, FLASH_MAX_DURATION_SEC)
-                } else {
-                    FLASH_DURATION_SEC
-                }
-                val flashEndSec = (selectedFlash.startSec + ownDur).coerceAtMost(clipDurSec)
-                Row(
-                    modifier = Modifier.weight(1f),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(10.dp)
-                            .clip(CircleShape)
-                            .background(Color(selectedFlash.colorArgb))
-                            .border(0.75.dp, DividerColor, CircleShape)
-                    )
-                    Text(
-                        text = String.format(Locale.US, "%s · %.1fs-%.1fs", colorLabel, selectedFlash.startSec, flashEndSec),
-                        fontSize = 11.sp,
-                        color = TextSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.testTag("selected_flash_info")
-                    )
-                }
-            } else if (flashes.isNotEmpty()) {
-                Text(
-                    text = "Tap a flash block to edit color, opacity, duration or delete.",
-                    fontSize = 11.sp,
-                    color = TextSecondary,
-                    maxLines = 2,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-        }
-
-        if (selectedFlash != null) {
-            // 1. Color swatches (10 presets + Custom picker)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                FLASH_COLOR_OPTIONS.forEach { option ->
-                    val isSelectedColor = (selectedFlash.colorArgb or 0xFF000000L) == option.argb
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(48.dp)
-                            .clip(CircleShape)
-                            .clickable { onUpdateFlashColor(selectedFlash.id, option.argb) }
-                            .testTag("flash_color_swatch_${option.id}")
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(if (isSelectedColor) 28.dp else 24.dp)
-                                .clip(CircleShape)
-                                .background(Color(option.argb))
-                                .border(
-                                    width = if (isSelectedColor) 2.5.dp else 1.dp,
-                                    color = if (isSelectedColor) Accent else DividerColor,
-                                    shape = CircleShape
-                                )
-                        )
-                    }
-                }
-                val isCustomSelected = FLASH_COLOR_OPTIONS.none { it.argb == (selectedFlash.colorArgb or 0xFF000000L) }
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(CircleShape)
-                        .clickable { onOpenFlashColorPicker(selectedFlash.id) }
-                        .testTag("flash_color_swatch_custom")
-                ) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(if (isCustomSelected) 28.dp else 24.dp)
-                            .clip(CircleShape)
-                            .background(if (isCustomSelected) Color(selectedFlash.colorArgb) else Raised)
-                            .border(
-                                width = if (isCustomSelected) 2.5.dp else 1.dp,
-                                color = if (isCustomSelected) Accent else DividerColor,
-                                shape = CircleShape
+                            Text(
+                                text = String.format(Locale.US, "%.1fs", previewTimeMs / 1000f),
+                                fontSize = 11.sp,
+                                color = TextPrimary,
+                                fontWeight = FontWeight.SemiBold
                             )
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Palette,
-                            contentDescription = "Custom flash color",
-                            tint = if (isCustomSelected) TextPrimary else Accent,
-                            modifier = Modifier.size(14.dp)
-                        )
+                        }
                     }
                 }
             }
-
-            // 2. Opacity slider (0% to 100%)
-            val opacityPct = (selectedFlash.intensity.coerceIn(FLASH_MIN_INTENSITY, FLASH_MAX_INTENSITY) * 100f).roundToInt()
-            DesignSystemSlider(
-                label = "Opacity",
-                value = selectedFlash.intensity.coerceIn(FLASH_MIN_INTENSITY, FLASH_MAX_INTENSITY),
-                onValueChange = { raw ->
-                    val stepped = ((raw * 100f).roundToInt() / 100f).coerceIn(FLASH_MIN_INTENSITY, FLASH_MAX_INTENSITY)
-                    onUpdateFlashIntensity(selectedFlash.id, stepped, true)
-                },
-                onValueChangeFinished = {
-                    onUpdateFlashIntensity(selectedFlash.id, selectedFlash.intensity, false)
-                },
-                valueRange = FLASH_MIN_INTENSITY..FLASH_MAX_INTENSITY,
-                valueText = "$opacityPct%",
-                modifier = Modifier.testTag("hook_flash_opacity_slider")
-            )
-
-            // 3. Duration slider (0.2s to 2.0s, step 0.1s; shortens to fit clip end instead of moving)
-            val currentDurSec = (if (selectedFlash.durationSec.isFinite()) selectedFlash.durationSec else FLASH_DURATION_SEC)
-                .coerceIn(FLASH_MIN_DURATION_SEC, FLASH_MAX_DURATION_SEC)
-            DesignSystemSlider(
-                label = "Duration",
-                value = currentDurSec,
-                onValueChange = { raw ->
-                    val stepped = ((raw * 10f).roundToInt() / 10f).coerceIn(FLASH_MIN_DURATION_SEC, FLASH_MAX_DURATION_SEC)
-                    onUpdateFlashDuration(selectedFlash.id, stepped, true)
-                },
-                onValueChangeFinished = {
-                    val stepped = ((currentDurSec * 10f).roundToInt() / 10f).coerceIn(FLASH_MIN_DURATION_SEC, FLASH_MAX_DURATION_SEC)
-                    onUpdateFlashDuration(selectedFlash.id, stepped, false)
-                },
-                valueRange = FLASH_MIN_DURATION_SEC..FLASH_MAX_DURATION_SEC,
-                valueText = String.format(Locale.US, "%.1fs", currentDurSec),
-                modifier = Modifier.testTag("hook_flash_duration_slider")
-            )
-
-            // 4. Delete button
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End
-            ) {
-                OutlinedButton(
-                    onClick = { onDeleteFlash(selectedFlash.id) },
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, ErrorRed.copy(alpha = 0.6f)),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = ErrorRed.copy(alpha = 0.12f),
-                        contentColor = ErrorRed
-                    ),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                    modifier = Modifier
-                        .defaultMinSize(minHeight = 48.dp)
-                        .testTag("delete_flash_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Delete,
-                        contentDescription = "Delete selected flash",
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text(
-                        text = "Delete",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1
-                    )
-                }
-            }
         }
-
-        Text(
-            text = "Grey = video \u00B7 green = hook text \u00B7 bolts = flashes. Drag blocks to move them on the track.",
-            fontSize = 11.sp,
-            lineHeight = 14.sp,
-            color = TextSecondary
-        )
     }
 }

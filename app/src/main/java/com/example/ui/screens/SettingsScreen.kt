@@ -72,9 +72,16 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Warning
 import com.example.domain.model.TranscriptionMode
+import com.example.domain.transcription.QueuedModelStatus
+import com.example.domain.transcription.WhisperModelDownloadQueue
 import com.example.ui.MainViewModel
+import com.example.ui.components.LowStorageWarningDialog
+import com.example.ui.components.NetworkPreferenceAskDialog
+import com.example.ui.components.OfflineModelsSheet
 import com.example.ui.theme.Accent
 import com.example.ui.theme.Amber
 import com.example.ui.theme.DividerColor
@@ -89,6 +96,7 @@ import com.example.util.ApiKeyErrorFormatter
 import com.example.util.ApiKeyStatus
 import com.example.util.AppErrorReporter
 import com.example.util.SecureApiKeyStore
+import kotlin.math.roundToInt
 
 @Composable
 fun SettingsScreen(
@@ -102,7 +110,13 @@ fun SettingsScreen(
     val geminiStorageError by viewModel.geminiStorageError.collectAsState()
     val transcriptionStorageError by viewModel.transcriptionStorageError.collectAsState()
     val defaultTranscriptionMode by viewModel.defaultTranscriptionMode.collectAsState()
+    val defaultOfflineModelId by viewModel.defaultOfflineModelId.collectAsState()
+    val queueStatuses by viewModel.whisperDownloadQueue.modelStatuses.collectAsState()
+    val queueOrder by viewModel.whisperDownloadQueue.queueOrder.collectAsState()
     val developerMode by viewModel.developerMode.collectAsState()
+    var showOfflineModelsSheet by rememberSaveable { mutableStateOf(false) }
+    var pendingDownloadModelId by remember { mutableStateOf<String?>(null) }
+    var lowStorageDialogMessage by remember { mutableStateOf<String?>(null) }
 
     var geminiDraft by rememberSaveable {
         mutableStateOf(viewModel.secureApiKeyStore.getGeminiApiKey())
@@ -131,6 +145,39 @@ fun SettingsScreen(
 
     BackHandler {
         viewModel.closeSettings()
+    }
+
+    if (showOfflineModelsSheet) {
+        OfflineModelsSheet(
+            queue = viewModel.whisperDownloadQueue,
+            defaultOfflineModelId = defaultOfflineModelId,
+            onSetDefaultOfflineModel = { viewModel.setDefaultOfflineModel(it) },
+            onDismiss = { showOfflineModelsSheet = false }
+        )
+    }
+
+    if (pendingDownloadModelId != null) {
+        val targetId = pendingDownloadModelId!!
+        NetworkPreferenceAskDialog(
+            onWifiOnly = {
+                pendingDownloadModelId = null
+                viewModel.whisperDownloadQueue.setNetworkPreference(false, rescheduleActiveQueue = false)
+                viewModel.downloadWhisperModel(targetId)
+            },
+            onAllowMobileData = {
+                pendingDownloadModelId = null
+                viewModel.whisperDownloadQueue.setNetworkPreference(true, rescheduleActiveQueue = false)
+                viewModel.downloadWhisperModel(targetId)
+            },
+            onDismiss = { pendingDownloadModelId = null }
+        )
+    }
+
+    if (lowStorageDialogMessage != null) {
+        LowStorageWarningDialog(
+            message = lowStorageDialogMessage.orEmpty(),
+            onDismiss = { lowStorageDialogMessage = null }
+        )
     }
 
     Box(
@@ -278,7 +325,23 @@ fun SettingsScreen(
             // Default transcription card
             DefaultTranscriptionCard(
                 selectedMode = defaultTranscriptionMode,
-                onSelectMode = { viewModel.setDefaultTranscriptionMode(it) }
+                onSelectMode = { viewModel.setDefaultTranscriptionMode(it) },
+                queue = viewModel.whisperDownloadQueue,
+                defaultOfflineModelId = defaultOfflineModelId,
+                queueStatuses = queueStatuses,
+                onSelectDefaultOfflineModel = { viewModel.setDefaultOfflineModel(it) },
+                onDownloadModel = { modelId ->
+                    val storage = viewModel.whisperDownloadQueue.checkStorageForModels(listOf(modelId))
+                    if (!storage.hasEnoughSpace) {
+                        lowStorageDialogMessage = storage.message ?: "Not enough free storage."
+                    } else if (!viewModel.whisperDownloadQueue.hasAskedNetworkPreference()) {
+                        pendingDownloadModelId = modelId
+                    } else {
+                        viewModel.downloadWhisperModel(modelId)
+                    }
+                },
+                onOpenOfflineModels = { showOfflineModelsSheet = true },
+                queuedCount = queueOrder.size
             )
 
             // Gemini API key card
@@ -820,8 +883,20 @@ private fun ApiKeyCard(
 @Composable
 private fun DefaultTranscriptionCard(
     selectedMode: TranscriptionMode,
-    onSelectMode: (TranscriptionMode) -> Unit
+    onSelectMode: (TranscriptionMode) -> Unit,
+    queue: WhisperModelDownloadQueue,
+    defaultOfflineModelId: String,
+    queueStatuses: Map<String, QueuedModelStatus>,
+    onSelectDefaultOfflineModel: (String) -> Unit,
+    onDownloadModel: (String) -> Unit,
+    onOpenOfflineModels: () -> Unit,
+    queuedCount: Int
 ) {
+    val models = queue.modelManager.availableModels
+    val defaultStatus = queueStatuses[defaultOfflineModelId] ?: QueuedModelStatus.NotDownloaded
+    val defaultModelInfo = queue.modelManager.findModel(defaultOfflineModelId)
+    val downloadedCount = models.count { queueStatuses[it.id] is QueuedModelStatus.Downloaded }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -865,6 +940,183 @@ private fun DefaultTranscriptionCard(
                 modifier = Modifier
                     .weight(1f)
                     .testTag("settings_default_transcription_on_device")
+            )
+        }
+
+        // Default offline model (Tiny, Base, Small, Medium)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = "Default offline model",
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = TextPrimary
+            )
+            Text(
+                text = "Used for new projects and Find Clips when On-device is selected",
+                fontSize = 12.sp,
+                color = TextSecondary
+            )
+
+            models.forEach { model ->
+                val isSelected = model.id == defaultOfflineModelId
+                val status = queueStatuses[model.id] ?: QueuedModelStatus.NotDownloaded
+                val sizeLabel = queue.formatSizeMb(model.estimatedSizeBytes)
+                val statusLabel = when (status) {
+                    is QueuedModelStatus.Downloaded -> "Downloaded"
+                    is QueuedModelStatus.Downloading -> "Downloading ${(status.progressFraction * 100f).roundToInt().coerceIn(0, 100)}%"
+                    is QueuedModelStatus.Queued -> "Queued (#${status.position})"
+                    is QueuedModelStatus.WaitingForNetwork -> "Waiting for network"
+                    is QueuedModelStatus.Verifying -> "Verifying..."
+                    is QueuedModelStatus.Failed -> "Failed"
+                    is QueuedModelStatus.NotDownloaded -> "Not downloaded"
+                }
+                val statusColor = when (status) {
+                    is QueuedModelStatus.Downloaded,
+                    is QueuedModelStatus.Downloading,
+                    is QueuedModelStatus.Queued,
+                    is QueuedModelStatus.Verifying -> Accent
+                    is QueuedModelStatus.WaitingForNetwork -> Amber
+                    is QueuedModelStatus.Failed -> ErrorRed
+                    is QueuedModelStatus.NotDownloaded -> TextSecondary
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 48.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (isSelected) Accent.copy(alpha = 0.14f) else Ground)
+                        .border(
+                            width = if (isSelected) 1.5.dp else 1.dp,
+                            color = if (isSelected) Accent else DividerColor,
+                            shape = RoundedCornerShape(12.dp)
+                        )
+                        .clickable { onSelectDefaultOfflineModel(model.id) }
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                        .testTag("settings_default_offline_model_${model.id}"),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        if (isSelected) {
+                            Icon(
+                                imageVector = Icons.Default.CheckCircle,
+                                contentDescription = "${model.displayName} selected",
+                                tint = Accent,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                        Column {
+                            Text(
+                                text = "${model.displayName} • $sizeLabel",
+                                fontSize = 13.sp,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
+                                color = if (isSelected) Accent else TextPrimary
+                            )
+                        }
+                    }
+                    Text(
+                        text = statusLabel,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = statusColor
+                    )
+                }
+            }
+
+            if (defaultStatus !is QueuedModelStatus.Downloaded) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Amber.copy(alpha = 0.14f))
+                        .border(1.dp, Amber.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                        .padding(10.dp)
+                        .testTag("settings_default_model_missing_notice"),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = when (defaultStatus) {
+                            is QueuedModelStatus.Downloading -> "${defaultModelInfo.displayName} is downloading (${(defaultStatus.progressFraction * 100f).roundToInt().coerceIn(0, 100)}%)"
+                            is QueuedModelStatus.Queued -> "${defaultModelInfo.displayName} is queued (#${defaultStatus.position})"
+                            is QueuedModelStatus.WaitingForNetwork -> "${defaultModelInfo.displayName} is waiting for network"
+                            is QueuedModelStatus.Verifying -> "Verifying ${defaultModelInfo.displayName}..."
+                            is QueuedModelStatus.Failed -> "${defaultModelInfo.displayName} download failed: ${defaultStatus.errorMessage}"
+                            else -> "${defaultModelInfo.displayName} is not downloaded yet."
+                        },
+                        fontSize = 12.sp,
+                        color = TextPrimary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (defaultStatus is QueuedModelStatus.NotDownloaded || defaultStatus is QueuedModelStatus.Failed) {
+                        Spacer(Modifier.width(8.dp))
+                        Button(
+                            onClick = { onDownloadModel(defaultModelInfo.id) },
+                            colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = OnAccent),
+                            shape = RoundedCornerShape(8.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag("settings_default_model_download_button")
+                        ) {
+                            Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = if (defaultStatus is QueuedModelStatus.Failed) "Retry" else "Download",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Offline models manager row (Prompt 6)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = 48.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(Raised)
+                .border(1.dp, DividerColor, RoundedCornerShape(12.dp))
+                .clickable(onClick = onOpenOfflineModels)
+                .padding(horizontal = 14.dp, vertical = 12.dp)
+                .testTag("settings_offline_models_row"),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Offline models",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TextPrimary
+                )
+                Text(
+                    text = if (queuedCount > 0) {
+                        "$downloadedCount/${models.size} downloaded • $queuedCount in queue"
+                    } else {
+                        "$downloadedCount/${models.size} downloaded • Manage queue & storage"
+                    },
+                    fontSize = 12.sp,
+                    color = if (queuedCount > 0) Accent else TextSecondary
+                )
+            }
+            Icon(
+                imageVector = Icons.Default.ChevronRight,
+                contentDescription = "Manage offline models",
+                tint = TextSecondary
             )
         }
     }

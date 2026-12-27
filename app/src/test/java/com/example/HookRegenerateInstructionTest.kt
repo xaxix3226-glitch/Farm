@@ -293,11 +293,9 @@ class HookRegenerateInstructionTest {
 
             // Verify hint text and placement directly above hook_regenerate_button
             composeTestRule.onNodeWithTag("hook_instruction_input")
-                .performScrollTo()
                 .assertIsDisplayed()
                 .assertTextContains("Tell it what you want (e.g. more dramatic, include the lawyer's name)")
             composeTestRule.onNodeWithTag("hook_regenerate_button")
-                .performScrollTo()
                 .assertIsDisplayed()
 
             val instructionBounds = composeTestRule.onNodeWithTag("hook_instruction_input").fetchSemanticsNode().boundsInRoot
@@ -309,9 +307,9 @@ class HookRegenerateInstructionTest {
 
             // Type instruction and tap Regenerate
             val userInstruction = "more dramatic, include Atticus"
-            composeTestRule.onNodeWithTag("hook_instruction_input").performScrollTo().performTextInput(userInstruction)
+            composeTestRule.onNodeWithTag("hook_instruction_input").performTextInput(userInstruction)
             composeTestRule.waitForIdle()
-            composeTestRule.onNodeWithTag("hook_regenerate_button").performScrollTo().performClick()
+            composeTestRule.onNodeWithTag("hook_regenerate_button").performClick()
 
             val deadline1 = System.currentTimeMillis() + 5_000L
             while (System.currentTimeMillis() < deadline1 &&
@@ -328,7 +326,7 @@ class HookRegenerateInstructionTest {
             assertTrue(sentPrompt.contains("User instruction for the hooks: more dramatic, include Atticus. Follow it for all hooks."))
 
             // Verify box text is KEPT after regenerating so user can tweak and retry
-            composeTestRule.onNodeWithTag("hook_instruction_input").performScrollTo().assertTextContains(userInstruction)
+            composeTestRule.onNodeWithTag("hook_instruction_input").assertTextContains(userInstruction)
 
             // Verify ONLY hooks changed; highlightWords, emojis, and clip.words stayed untouched
             val afterSuccessClip = vm.currentJob.value!!.clips.first { it.id == clipId }
@@ -348,7 +346,7 @@ class HookRegenerateInstructionTest {
             assertNull(afterSuccessClip.words[1].emoji)
 
             // Tap Regenerate again -> server fails -> old hooks preserved & error shown
-            composeTestRule.onNodeWithTag("hook_regenerate_button").performScrollTo().performClick()
+            composeTestRule.onNodeWithTag("hook_regenerate_button").performClick()
             val deadline2 = System.currentTimeMillis() + 5_000L
             while (System.currentTimeMillis() < deadline2 &&
                 vm.currentJob.value!!.clips.first { it.id == clipId }.geminiAnalysis.status != GeminiAnalysisStatus.ERROR
@@ -372,7 +370,7 @@ class HookRegenerateInstructionTest {
             )
             assertEquals(listOf(0), afterErrorClip.geminiAnalysis.highlightWordIndices)
             assertEquals(listOf(SuggestedEmoji(wordIndex = 2, emoji = "⚖️")), afterErrorClip.geminiAnalysis.emojis)
-            composeTestRule.onNodeWithTag("hook_error_banner").performScrollTo().assertIsDisplayed()
+            composeTestRule.onNodeWithTag("hook_error_banner").assertIsDisplayed()
             composeTestRule.onNodeWithText("Atticus exposes the hidden courtroom twist tonight").performScrollTo().assertIsDisplayed()
         } finally {
             server.close()

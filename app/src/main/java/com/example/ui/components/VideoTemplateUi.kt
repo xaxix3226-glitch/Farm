@@ -61,6 +61,7 @@ import com.example.ui.theme.Accent
 import com.example.ui.theme.DividerColor
 import com.example.ui.theme.ErrorRed
 import com.example.ui.theme.OnAccent
+import com.example.ui.theme.OnError
 import com.example.ui.theme.Raised
 import com.example.ui.theme.Surface
 import com.example.ui.theme.TextPrimary
@@ -705,7 +706,7 @@ private fun DeleteVideoTemplateDialog(
                 onClick = onConfirm,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = ErrorRed,
-                    contentColor = TextPrimary
+                    contentColor = OnError
                 ),
                 shape = RoundedCornerShape(10.dp),
                 modifier = Modifier
