@@ -6,6 +6,7 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
 import com.example.domain.model.HookFlash
+import com.example.domain.model.SoundCue
 import com.example.domain.model.HookTitle
 import com.example.domain.model.HookTitleDuration
 import com.example.domain.model.PauseCutEdit
@@ -680,6 +681,17 @@ object PauseDetector {
             val maxStart = (safeMaxSec - flash.durationSec).coerceAtLeast(0f)
             flash.copy(startSec = (newStartMs / 1000f).coerceIn(0f, maxStart))
         }
+    }
+
+    fun shiftSoundsForPauseCuts(
+        cues: List<SoundCue>,
+        oldCuts: List<PauseCutEdit>,
+        newCuts: List<PauseCutEdit>,
+        editedDurationSec: Float
+    ): List<SoundCue> = cues.map { cue ->
+        val oldStartMs = (cue.startSec * 1000f).toLong().coerceAtLeast(0L)
+        val newStartSec = remapEditedTimestamp(oldStartMs, oldCuts, newCuts) / 1000f
+        cue.copy(startSec = newStartSec.coerceIn(0f, editedDurationSec.coerceAtLeast(0f)))
     }
 
     fun shiftHookTitleForPauseCuts(

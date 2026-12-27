@@ -412,7 +412,8 @@ data class Clip(
     val colorOverride: ColorAdjustments? = null,
     val pauseCuts: List<PauseCutEdit> = emptyList(),
     val captionBehavior: CaptionBehaviorSettings? = null,
-    val hookFlashes: List<HookFlash> = emptyList()
+    val hookFlashes: List<HookFlash> = emptyList(),
+    val soundCues: List<SoundCue> = emptyList()
 )
 
 @Serializable
@@ -456,7 +457,7 @@ fun computeClipSettingsHash(clip: Clip, settings: JobSettings): String {
     val effectiveAudio = clip.audioOverride ?: settings.audioSettings
     val audioSummary = effectiveAudio.resolvedSummary()
     val hook = clip.hookTitle
-    val flashesSummary = clip.hookFlashes.joinToString(",") { "${it.id}:${it.startSec}:${it.colorArgb}:${it.intensity}:${it.durationSec}" }
+    val flashesSummary = clip.hookFlashes.joinToString(",") { "${it.id}:${it.startSec}:${it.colorArgb}:${it.intensity}:${it.durationSec}:${it.soundId}:${it.soundVolume}" }
     val hookSummary = "${hook.enabled}:${hook.text}:${hook.style}:${hook.durationMode}:${hook.durationSec}:${hook.startSec}:${hook.positionX}:${hook.positionY}:${hook.positionPreset}:${hook.fontId}:${hook.textColor}:${hook.textGradientEndColor}:${hook.highlightColor}:${hook.sizeScale}:${hook.opacity}:${hook.boxEnabled}:${hook.boxColor}:${hook.boxGradientEndColor}:${hook.boxCornerRadiusDp}:${hook.entranceAnimation}:${hook.useCustomStyling}:${hook.rotationDeg}:${effectiveAudio.effectiveVideoFadeInSec}:${effectiveAudio.effectiveVideoFadeOutSec}:$flashesSummary"
     val resolvedTemplateId = clip.captionStyleOverrides?.templateId ?: settings.captionSettings.templateId
     val resolvedBehavior = settings.captionSettings.resolveBehavior(
@@ -466,7 +467,8 @@ fun computeClipSettingsHash(clip: Clip, settings: JobSettings): String {
     val captionSummary = "${settings.captionSettings.enabled}:${settings.captionSettings.emojisEnabled}:$resolvedTemplateId:${settings.captionSettings.activeVariantId}:${settings.captionSettings.fontIdOverride}:${settings.captionSettings.syncMs}:${settings.captionSettings.sizeScale}:${settings.captionSettings.positionX}:${settings.captionSettings.positionY}:${settings.captionSettings.censorProfanity}:${settings.captionSettings.wordsPerCaption}:${settings.captionSettings.languageCode}:${settings.captionSettings.showPunctuation}:${settings.captionSettings.removePunctuation}:${settings.captionSettings.autoContrast}:$breaksSummary:${clip.captionStyleOverrides ?: settings.captionStyleOverrides}:${settings.captionSettings.templateVariants[resolvedTemplateId]}:$resolvedBehavior"
     val encodingSummary = "${settings.sharpeningMode}:${settings.sharpeningCustomPct}:${settings.encodingQuality}:${settings.useHevc}:${settings.performanceMode}:${settings.basicFramingSafe}"
     val pauseCutsSummary = clip.pauseCuts.joinToString(",") { "${it.startMs}:${it.endMs}" }
-    val base = "${clip.startMs}-${clip.endMs}-$layoutSummary-$colorSummary-$captionSummary-$audioSummary-$hookSummary-$encodingSummary-$pauseCutsSummary-${settings.aspect}-${settings.resolution}-${settings.textCardsEnabled}-${settings.textCardsPace}-$wordSummary-$cardsSummary"
+    val soundSummary = clip.soundCues.joinToString(",") { "${it.soundId}:${it.startSec}:${it.volume}" }
+    val base = "${clip.startMs}-${clip.endMs}-$layoutSummary-$colorSummary-$captionSummary-$audioSummary-$hookSummary-$encodingSummary-$pauseCutsSummary-${settings.aspect}-${settings.resolution}-${settings.textCardsEnabled}-${settings.textCardsPace}-$wordSummary-$cardsSummary-$soundSummary"
     return base.hashCode().toString()
 }
 

@@ -834,9 +834,9 @@ class CloudTranscriptionProvider(
     companion object {
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(30, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
-            .writeTimeout(60, TimeUnit.SECONDS)
-            .callTimeout(60, TimeUnit.SECONDS)
+            .readTimeout(180, TimeUnit.SECONDS)
+            .writeTimeout(180, TimeUnit.SECONDS)
+            .callTimeout(300, TimeUnit.SECONDS)
             .build()
 
         fun encodePcm16kMonoToWav(pcm: FloatArray, sampleRate: Int = SAMPLE_RATE): ByteArray {

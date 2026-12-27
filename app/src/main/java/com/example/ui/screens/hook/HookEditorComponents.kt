@@ -97,6 +97,7 @@ import com.example.domain.model.GeminiAnalysisStatus
 import com.example.domain.model.GeminiClipAnalysis
 import com.example.domain.model.HookEntranceAnimation
 import com.example.domain.model.HookFlash
+import com.example.domain.model.SoundCue
 import com.example.domain.model.HookPositionPreset
 import com.example.domain.model.HookTitle
 import com.example.domain.model.HookTitleDuration
@@ -119,6 +120,7 @@ enum class HookEditorTool(val label: String) {
     TEXT("Text"),
     STYLE("Style"),
     FLASH("Flash"),
+    SFX("SFX"),
     POST_TEXT("Post text")
 }
 
@@ -133,6 +135,7 @@ private enum class SlimTimelineDragMode {
     RESIZE_END,
     MOVE_BAR,
     MOVE_FLASH,
+    MOVE_CUE,
     SCRUB
 }
 
@@ -344,6 +347,10 @@ fun HookSlimTimeline(
     onUpdateHook: ((HookTitle) -> HookTitle) -> Unit,
     onSelectFlash: (String?) -> Unit,
     onMoveFlash: (String, Float, Boolean) -> Unit,
+    cues: List<SoundCue> = emptyList(),
+    selectedCueId: String? = null,
+    onSelectCue: (String) -> Unit = {},
+    onMoveCue: (String, Float) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val density = LocalDensity.current
@@ -360,6 +367,7 @@ fun HookSlimTimeline(
     val latestClipDurMs by rememberUpdatedState(clipDurationMs)
     val latestFlashes by rememberUpdatedState(flashes)
     val latestSelectedFlashId by rememberUpdatedState(selectedFlashId)
+    val latestCues by rememberUpdatedState(cues)
 
     val trackHeightDp = 36.dp
     val handleHitPx = with(density) { 28.dp.toPx() }
@@ -420,7 +428,19 @@ fun HookSlimTimeline(
                             .sortedWith(compareByDescending<Triple<HookFlash, Boolean, Float>> { it.second }.thenBy { it.third })
                             .firstOrNull()?.first
 
-                        val mode = if (hitFlash != null) {
+                        // Sound markers live in the lower half of the track.
+                        val hitCue = if (down.position.y >= size.height * 0.5f) {
+                            latestCues
+                                .filter { abs(downX - (it.startSec / totalDur) * trackW) <= 14.dp.toPx() }
+                                .minByOrNull { abs(downX - (it.startSec / totalDur) * trackW) }
+                        } else {
+                            null
+                        }
+                        if (hitCue != null) onSelectCue(hitCue.id)
+
+                        val mode = if (hitCue != null) {
+                            SlimTimelineDragMode.MOVE_CUE
+                        } else if (hitFlash != null) {
                             dragFlashId = hitFlash.id
                             dragFlashOriginStart = hitFlash.startSec
                             dragFlashCurrentStart = hitFlash.startSec
@@ -506,6 +526,11 @@ fun HookSlimTimeline(
                                                 onMoveFlash(fid, targetStart, true)
                                             }
                                         }
+                                    }
+                                }
+                                SlimTimelineDragMode.MOVE_CUE -> {
+                                    if (hitCue != null && abs(change.position.x - downX) > touchSlop * 0.4f) {
+                                        onMoveCue(hitCue.id, (change.position.x / trackW).coerceIn(0f, 1f) * totalDur)
                                     }
                                 }
                                 SlimTimelineDragMode.SCRUB -> {
@@ -621,6 +646,19 @@ fun HookSlimTimeline(
                     close()
                 }
                 drawPath(path = boltPath, color = Color(0xEE0D0E11))
+            }
+
+            for (flash in flashes) {
+                if (flash.soundId != null) {
+                    val x = ((flash.startSec / clipDurSec) * w).coerceIn(4.dp.toPx(), w - 4.dp.toPx())
+                    drawCircle(color = TextPrimary, radius = 3.dp.toPx(), center = Offset(x, padY + 3.dp.toPx()))
+                }
+            }
+            for (cue in cues) {
+                val x = ((cue.startSec / clipDurSec) * w).coerceIn(5.dp.toPx(), w - 5.dp.toPx())
+                val center = Offset(x, h - 8.dp.toPx())
+                drawCircle(color = Color(0xFF0D0E11), radius = 7.dp.toPx(), center = center)
+                drawCircle(color = if (cue.id == selectedCueId) TextPrimary else Color(0xFF00E5FF), radius = 5.dp.toPx(), center = center)
             }
 
             val playheadFrac = (previewTimeMs.toFloat() / clipDurationMs.toFloat()).coerceIn(0f, 1f)

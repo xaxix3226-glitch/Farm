@@ -29,7 +29,9 @@ class ClipAudioProcessor(
     private val applyUserFadeIn: Boolean = true,
     private val applyUserFadeOut: Boolean = true,
     private val joinFadeInMs: Long = 0L,
-    private val joinFadeOutMs: Long = 0L
+    private val joinFadeOutMs: Long = 0L,
+    private val sounds: List<TimedSound> = emptyList(),
+    private val timelineOffsetMs: Long = 0L
 ) : BaseAudioProcessor() {
 
     private var processedFrames: Long = 0L
@@ -89,10 +91,11 @@ class ClipAudioProcessor(
                     val env = envelopeGain(processedFrames, totalClipFrames, fadeInFrames, fadeOutFrames) *
                         joinEnvelopeGain(processedFrames, totalClipFrames, joinInFrames, joinOutFrames)
                     val totalGain = effectiveGain * env
+                    val sfx = SfxMixer.sampleAt(sounds, timelineOffsetMs / 1000.0 + processedFrames.toDouble() / sampleRate)
                     for (c in 0 until channels) {
                         val rawSample = inputBuffer.short / 32768.0f
                         val cleaned = denoiser?.processSample(rawSample, c) ?: rawSample
-                        val limited = applyGainAndLimiter(cleaned, totalGain)
+                        val limited = applyGainAndLimiter(cleaned * totalGain + sfx, 1.0f)
                         val outShort = (limited * 32767.0f).toInt().coerceIn(-32768, 32767).toShort()
                         outBuffer.putShort(outShort)
                     }
@@ -109,10 +112,11 @@ class ClipAudioProcessor(
                     val env = envelopeGain(processedFrames, totalClipFrames, fadeInFrames, fadeOutFrames) *
                         joinEnvelopeGain(processedFrames, totalClipFrames, joinInFrames, joinOutFrames)
                     val totalGain = effectiveGain * env
+                    val sfx = SfxMixer.sampleAt(sounds, timelineOffsetMs / 1000.0 + processedFrames.toDouble() / sampleRate)
                     for (c in 0 until channels) {
                         val rawSample = inputBuffer.float
                         val cleaned = denoiser?.processSample(rawSample, c) ?: rawSample
-                        val limited = applyGainAndLimiter(cleaned, totalGain)
+                        val limited = applyGainAndLimiter(cleaned * totalGain + sfx, 1.0f)
                         outBuffer.putFloat(limited)
                     }
                     processedFrames++

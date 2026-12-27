@@ -68,7 +68,9 @@ import com.example.util.AppErrorSeverity
 @Composable
 fun ErrorBannerHost(modifier: Modifier = Modifier) {
     val context = LocalContext.current
-    val activeBanners by AppErrorReporter.activeBanners.collectAsState()
+    val allBanners by AppErrorReporter.activeBanners.collectAsState()
+    // Only real export/save failures interrupt the user; everything else stays in Settings diagnostics.
+    val activeBanners = allBanners.filter { isUserFacingFailure(it) }
     var showDetails by remember { mutableStateOf(false) }
 
     val entry = activeBanners.firstOrNull()
@@ -318,3 +320,9 @@ fun ErrorBannerHost(modifier: Modifier = Modifier) {
         )
     }
 }
+
+private val userFacingSources = listOf("export", "render", "queue", "save", "mediastore")
+
+internal fun isUserFacingFailure(entry: AppErrorEntry): Boolean =
+    entry.severity == AppErrorSeverity.ERROR &&
+        userFacingSources.any { entry.source.contains(it, ignoreCase = true) }

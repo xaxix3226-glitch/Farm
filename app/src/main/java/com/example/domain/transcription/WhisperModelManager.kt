@@ -604,8 +604,8 @@ class WhisperModelManager(private val context: Context) {
         try {
             coroutineContext.ensureActive()
             connection = connectionFactory(model.downloadUrl).apply {
-                connectTimeout = 15000
-                readTimeout = 20000
+                connectTimeout = 30000
+                readTimeout = 90000
                 if (existingPartBytes > 0L) {
                     setRequestProperty("Range", "bytes=$existingPartBytes-")
                 }

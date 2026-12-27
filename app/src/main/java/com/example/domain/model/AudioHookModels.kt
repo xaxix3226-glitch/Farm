@@ -170,6 +170,19 @@ data class HookFlash(
     val startSec: Float = 0f,
     val colorArgb: Long = 0xFFFF2020L,
     val intensity: Float = FLASH_DEFAULT_INTENSITY,
-    val durationSec: Float = FLASH_DURATION_SEC
+    val durationSec: Float = FLASH_DURATION_SEC,
+    val soundId: String? = null,
+    val soundVolume: Float = DEFAULT_SFX_VOLUME
+)
+
+const val DEFAULT_SFX_VOLUME: Float = 0.4f
+
+/** A sound effect placed on a clip's edited timeline. */
+@Serializable
+data class SoundCue(
+    val id: String = java.util.UUID.randomUUID().toString(),
+    val soundId: String,
+    val startSec: Float = 0f,
+    val volume: Float = DEFAULT_SFX_VOLUME
 )
 

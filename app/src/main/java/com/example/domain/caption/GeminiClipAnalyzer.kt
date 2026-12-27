@@ -91,7 +91,7 @@ class OfflineGeminiException(message: String = "No internet") : IllegalStateExce
  * Uses the 5-style short-form hook instruction (bold claim, contrarian take, curiosity gap,
  * high stakes, direct question), parses JSON safely with tolerance for code fences and extra text,
  * skips clips with fewer than 5 words, discards hooks < 3 or > 12 words or in the wrong language,
- * stops at 30s timeout, never loops on 429 quota limits, enforces 2-second minimum spacing
+ * stops at 90s timeout, never loops on 429 quota limits, enforces 2-second minimum spacing
  * between emojis, and retries once on malformed JSON / transient server failure.
  */
 class GeminiClipAnalyzer(
@@ -239,7 +239,7 @@ class GeminiClipAnalyzer(
         var bestPartialMeta: ParsedAnalysisInternal? = null
 
         // Retry at most once for malformed JSON, transient 5xx/network failures, or fewer than 3 valid hooks.
-        // Never retry on invalid key, 429 quota limit, offline state, or 30s timeout.
+        // Never retry on invalid key, 429 quota limit, offline state, or 90s timeout.
         for (attempt in 0..1) {
             coroutineContext.ensureActive()
             try {
@@ -642,7 +642,7 @@ class GeminiClipAnalyzer(
 
     companion object {
         val DEFAULT_ENDPOINT_URL: String = GeminiModels.defaultEndpointUrl
-        const val REQUEST_TIMEOUT_SECONDS = 30L
+        const val REQUEST_TIMEOUT_SECONDS = 90L
         const val MIN_WORDS_FOR_SUGGESTIONS = 5
         const val MIN_EMOJI_SPACING_MS = 2_000L
         const val MIN_HOOKS_REQUIRED = 3

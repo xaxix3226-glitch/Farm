@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import com.example.ui.screens.hook.SoundLibraryDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -198,6 +199,11 @@ fun SettingsScreen(
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
+            var showSoundLibrary by remember { mutableStateOf(false) }
+            if (showSoundLibrary) {
+                SoundLibraryDialog(onDismiss = { showSoundLibrary = false })
+            }
+
             // Header
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -246,6 +252,13 @@ fun SettingsScreen(
                         )
                     }
                 }
+            }
+
+            androidx.compose.material3.OutlinedButton(
+                onClick = { showSoundLibrary = true },
+                modifier = Modifier.fillMaxWidth().testTag("settings_sound_library_button")
+            ) {
+                Text("Sound library (import and trim)", color = TextPrimary)
             }
 
             // Google AI Studio link

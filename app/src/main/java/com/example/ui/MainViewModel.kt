@@ -384,6 +384,7 @@ class MainViewModel internal constructor(
         val hasManualEdits: Boolean,
         val geminiAnalysis: GeminiClipAnalysis,
         val hookFlashes: List<HookFlash>,
+        val soundCues: List<com.example.domain.model.SoundCue>,
         val textCards: List<TextCard>,
         val hookTitle: HookTitle,
         val appliedOption: PauseRemovalOption,
@@ -7140,6 +7141,15 @@ class MainViewModel internal constructor(
         updateClipHookTitle(clipId) { it.copy(enabled = false) }
     }
 
+    /** Applies a sound-effect edit (cues or flash sounds) to one clip and marks it for re-render. */
+    fun updateClipSounds(clipId: String, transform: (com.example.domain.model.Clip) -> com.example.domain.model.Clip) {
+        val job = currentJob.value ?: return
+        val updated = job.clips.map {
+            if (it.id == clipId) transform(it).copy(renderedSettingsHash = null) else it
+        }
+        jobRepository.updateJob(job.copy(clips = updated))
+    }
+
     fun addClipHookFlash(clipId: String, colorArgb: Long, startSec: Float): String? {
         return try {
             val job = currentJob.value ?: return null
@@ -7153,7 +7163,8 @@ class MainViewModel internal constructor(
                 startSec = safeStart,
                 colorArgb = colorArgb or 0xFF000000L,
                 intensity = FLASH_DEFAULT_INTENSITY,
-                durationSec = initDur
+                durationSec = initDur,
+                soundId = com.example.audio.SoundLibrary.FLASH_SOUND_ID
             )
             val updatedFlashes = clip.hookFlashes + newFlash
             val updatedClips = job.clips.map {
@@ -7670,6 +7681,7 @@ class MainViewModel internal constructor(
                     hasManualEdits = targetClip.hasManualTranscriptEdits,
                     geminiAnalysis = targetClip.geminiAnalysis,
                     hookFlashes = targetClip.hookFlashes,
+                    soundCues = targetClip.soundCues,
                     textCards = targetClip.textCards,
                     hookTitle = targetClip.hookTitle,
                     appliedOption = prevOption,
@@ -7686,6 +7698,12 @@ class MainViewModel internal constructor(
 
         val shiftedFlashes = PauseDetector.shiftFlashesForPauseCuts(
             flashes = targetClip.hookFlashes,
+            oldCuts = normalizedOld,
+            newCuts = normalizedNew,
+            editedDurationSec = newEditedDurSec
+        )
+        val shiftedSounds = PauseDetector.shiftSoundsForPauseCuts(
+            cues = targetClip.soundCues,
             oldCuts = normalizedOld,
             newCuts = normalizedNew,
             editedDurationSec = newEditedDurSec
@@ -7719,6 +7737,7 @@ class MainViewModel internal constructor(
                     words = shiftedWords,
                     pauseCuts = normalizedNew,
                     hookFlashes = shiftedFlashes,
+                    soundCues = shiftedSounds,
                     hookTitle = shiftedHookTitle,
                     textCards = shiftedTextCards,
                     geminiAnalysis = remappedAnalysis,
@@ -7968,6 +7987,7 @@ class MainViewModel internal constructor(
                     hasManualTranscriptEdits = snapshot.hasManualEdits,
                     geminiAnalysis = snapshot.geminiAnalysis,
                     hookFlashes = snapshot.hookFlashes,
+                    soundCues = snapshot.soundCues,
                     textCards = snapshot.textCards,
                     hookTitle = snapshot.hookTitle,
                     renderedSettingsHash = null

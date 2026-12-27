@@ -27,6 +27,7 @@ import androidx.media3.transformer.ExportResult as TransformerExportResult
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
 import com.example.audio.ClipAudioProcessor
+import com.example.audio.SoundLibrary
 import com.example.audio.LoudnessMeter
 import com.example.data.repository.ThumbnailRepository
 import com.example.domain.caption.BuiltInTemplates
@@ -548,6 +549,8 @@ class ClipRenderEngine(
 
         Log.i(TAG, "Effect chain [$renderPathLabel]: ${effectNames.joinToString(", ")}")
 
+        val timedSounds = withContext(Dispatchers.IO) { SoundLibrary.timedSounds(context, clip) }
+
         try {
             val sourceUri = Uri.parse(sourceUriString)
             val compositionOrItem: Any = if (keptSegments.size <= 1) {
@@ -557,7 +560,8 @@ class ClipRenderEngine(
                 val segAudioProcessor = ClipAudioProcessor(
                     settings = audioSettings,
                     normalizationGainLinear = normalizationGain,
-                    clipDurationMs = durationMs
+                    clipDurationMs = durationMs,
+                    sounds = timedSounds
                 )
                 val mediaItem = MediaItem.Builder()
                     .setUri(sourceUri)
@@ -572,6 +576,7 @@ class ClipRenderEngine(
                     .setEffects(Effects(listOf<AudioProcessor>(segAudioProcessor), videoEffects))
                     .build()
             } else {
+                var segOffsetMs = 0L
                 val editedItems = keptSegments.mapIndexed { idx, seg ->
                     val segDur = seg.durationMs.coerceAtLeast(20L)
                     val segAudioProcessor = ClipAudioProcessor(
@@ -581,8 +586,11 @@ class ClipRenderEngine(
                         applyUserFadeIn = idx == 0,
                         applyUserFadeOut = idx == keptSegments.lastIndex,
                         joinFadeInMs = seg.joinFadeInMs,
-                        joinFadeOutMs = seg.joinFadeOutMs
+                        joinFadeOutMs = seg.joinFadeOutMs,
+                        sounds = timedSounds,
+                        timelineOffsetMs = segOffsetMs
                     )
+                    segOffsetMs += segDur
                     val segMediaItem = MediaItem.Builder()
                         .setUri(sourceUri)
                         .setClippingConfiguration(

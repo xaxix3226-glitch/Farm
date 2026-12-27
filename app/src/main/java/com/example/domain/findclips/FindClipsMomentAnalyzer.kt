@@ -581,7 +581,7 @@ class FindClipsMomentAnalyzer(
         const val CHUNK_DURATION_MS = 20L * 60L * 1000L // 20 minutes
         const val CHUNK_OVERLAP_MS = 2L * 60L * 1000L // 2 minutes overlap
         const val MIN_VALID_MOMENT_MS = 3_000L
-        const val REQUEST_TIMEOUT_SECONDS = 45L
+        const val REQUEST_TIMEOUT_SECONDS = 180L
         const val SPARE_MOMENTS_COUNT = 3
         const val LOWER_SCORE_THRESHOLD = 60
 

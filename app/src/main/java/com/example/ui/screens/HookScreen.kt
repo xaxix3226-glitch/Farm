@@ -1,6 +1,12 @@
 package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
+import com.example.ui.screens.hook.FlashSoundRow
+import com.example.ui.screens.hook.SfxTrayContent
+import com.example.domain.model.SoundCue
+import com.example.audio.SoundLibrary
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -188,6 +194,29 @@ fun HookScreen(
     var selectedFlashId by rememberSaveable(activeClip.id) { mutableStateOf<String?>(null) }
     var lastFlashColorArgb by rememberSaveable { mutableStateOf(FLASH_COLOR_OPTIONS.first().argb) }
     var showFlashColorPicker by remember { mutableStateOf(false) }
+    var selectedCueId by rememberSaveable(activeClip.id) { mutableStateOf<String?>(null) }
+
+    // Play sound effects over the voice as the preview playhead passes them.
+    var lastSfxTimeMs by remember(activeClip.id) { mutableStateOf(previewTimeMs) }
+    LaunchedEffect(previewTimeMs, isPlaying) {
+        if (isPlaying) {
+            val from = when {
+                previewTimeMs >= lastSfxTimeMs && previewTimeMs - lastSfxTimeMs < 600L -> lastSfxTimeMs
+                previewTimeMs < lastSfxTimeMs && previewTimeMs < 300L -> 0L
+                else -> previewTimeMs
+            }
+            val hits = activeClip.soundCues.map { Triple(it.soundId, it.startSec, it.volume) } +
+                activeClip.hookFlashes.mapNotNull { f -> f.soundId?.let { Triple(it, f.startSec, f.soundVolume) } }
+            hits.filter { (it.second * 1000f).toLong() in from until previewTimeMs }.forEach { (id, _, volume) ->
+                SoundLibrary.load(context, id)?.let { SoundLibrary.play(it, volume) }
+            }
+        }
+        lastSfxTimeMs = previewTimeMs
+    }
+
+    fun changeCues(transform: (List<SoundCue>) -> List<SoundCue>) {
+        viewModel.updateClipSounds(activeClip.id) { it.copy(soundCues = transform(it.soundCues)) }
+    }
     var flashColorPickerTargetId by remember { mutableStateOf<String?>(null) }
     var peakFlashPreview by remember(activeClip.id) { mutableStateOf<Pair<Long, Float>?>(null) }
     var peakFlashPreviewToken by remember(activeClip.id) { mutableIntStateOf(0) }
@@ -656,6 +685,15 @@ fun HookScreen(
                     onMoveFlash = { flashId, newStartSec, throttle ->
                         viewModel.moveClipHookFlash(activeClip.id, flashId, newStartSec, throttle)
                     },
+                    cues = activeClip.soundCues,
+                    selectedCueId = selectedCueId,
+                    onSelectCue = { cueId ->
+                        selectedCueId = cueId
+                        activeToolName = HookEditorTool.SFX.name
+                    },
+                    onMoveCue = { cueId, sec ->
+                        changeCues { list -> list.map { if (it.id == cueId) it.copy(startSec = sec) else it } }
+                    },
                     modifier = Modifier.padding(top = 2.dp, bottom = 6.dp)
                 )
             }
@@ -704,6 +742,7 @@ fun HookScreen(
 
                             HookEditorTool.FLASH -> {
                                 val effectiveAudio = activeClip.audioOverride ?: settings.audioSettings
+                                Column(modifier = Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState())) {
                                 HookFlashTrayContent(
                                     flashes = activeClip.hookFlashes,
                                     selectedFlashId = selectedFlashId,
@@ -768,7 +807,24 @@ fun HookScreen(
                                         }
                                     }
                                 )
+                                    activeClip.hookFlashes.find { it.id == selectedFlashId }?.let { flash ->
+                                        FlashSoundRow(flash) { changed ->
+                                            viewModel.updateClipSounds(activeClip.id) { clip ->
+                                                clip.copy(hookFlashes = clip.hookFlashes.map { if (it.id == changed.id) changed else it })
+                                            }
+                                        }
+                                    }
+                                }
                             }
+
+                            HookEditorTool.SFX -> SfxTrayContent(
+                                clip = activeClip,
+                                previewTimeMs = previewTimeMs,
+                                clipDurationMs = clipDurationMs,
+                                selectedCueId = selectedCueId,
+                                onSelectCue = { selectedCueId = it },
+                                onChangeCues = { changeCues(it) }
+                            )
 
                             HookEditorTool.POST_TEXT -> {
                                 PostTextTabContent(
