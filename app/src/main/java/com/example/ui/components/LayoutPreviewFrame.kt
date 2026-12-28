@@ -68,11 +68,16 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.defaultMinSize
 import com.example.data.repository.ThumbnailRepository
 import com.example.domain.caption.CaptionSafeZones
+import com.example.domain.layout.ShotFramingMath
 import com.example.domain.model.AspectRatio
 import com.example.domain.model.Background
 import com.example.domain.model.ColorAdjustments
 import com.example.domain.model.HookFlash
 import com.example.domain.model.Layout
+import com.example.domain.model.PauseCutEdit
+import com.example.domain.model.ShotCrop
+import com.example.domain.model.ShotFramingPlan
+import com.example.domain.model.SplitHalfFraming
 import com.example.domain.model.VideoWindow
 import com.example.domain.model.toCanvasLayout
 import com.example.export.CaptionBitmapOverlay
@@ -136,6 +141,17 @@ fun LayoutPreviewFrame(
     flashes: List<HookFlash> = emptyList(),
     previewEditedTimeMs: Long = 0L,
     flashPreviewOverride: Pair<Long, Float>? = null,
+    shotPlan: ShotFramingPlan? = null,
+    clipStartMs: Long = 0L,
+    clipEndMs: Long = 0L,
+    pauseCuts: List<PauseCutEdit> = emptyList(),
+    secondaryExoPlayer: ExoPlayer? = null,
+    isCropEditorMode: Boolean = false,
+    isSplitEditorMode: Boolean = false,
+    selectedShotId: String? = null,
+    onTouchCropWindow: () -> Unit = {},
+    onUpdateShotCrop: ((shotId: String, crop: ShotCrop, relMs: Long) -> Unit)? = null,
+    onUpdateSplitHalf: ((shotId: String, isHalfA: Boolean, framing: SplitHalfFraming) -> Unit)? = null,
     overlayContent: @Composable BoxScope.() -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -319,6 +335,159 @@ fun LayoutPreviewFrame(
         val frameWDp = with(density) { frameW.toDp() }
         val frameHDp = with(density) { frameH.toDp() }
 
+        val colorLayerPaint = remember(colorAdjustments, colorCompareOff) {
+            if (colorCompareOff || colorAdjustments.isDefault) {
+                null
+            } else {
+                val m = ColorEffectFactory.buildRgbMatrix(colorAdjustments)
+                val matrix = ColorMatrix(
+                    floatArrayOf(
+                        m[0], m[4], m[8],  0f, m[12] * 255f,
+                        m[1], m[5], m[9],  0f, m[13] * 255f,
+                        m[2], m[6], m[10], 0f, m[14] * 255f,
+                        0f,   0f,   0f,    1f, 0f
+                    )
+                )
+                Paint().apply { colorFilter = ColorMatrixColorFilter(matrix) }
+            }
+        }
+
+        val clipDurMs = (clipEndMs - clipStartMs).coerceAtLeast(100L)
+        val sourceRelMs = (currentPositionMs - clipStartMs).coerceIn(0L, clipDurMs)
+        val resolvedShots = remember(shotPlan, clipDurMs) {
+            ShotFramingMath.resolvePlanForClip(shotPlan, clipDurMs)
+        }
+        val activeShot = if (isCropEditorMode || isSplitEditorMode) {
+            selectedShotId?.let { id -> resolvedShots.find { it.id == id } }
+                ?: ShotFramingMath.activeShotAt(shotPlan, sourceRelMs, clipDurMs)
+        } else {
+            ShotFramingMath.activeShotAt(shotPlan, sourceRelMs, clipDurMs)
+        }
+        val activeSplit = activeShot.split
+        val useShotSplitRendering = activeSplit?.isEnabled == true && !isCropEditorMode
+        val useShotCropRendering = !useShotSplitRendering && (isCropEditorMode || ShotFramingMath.isShotFramingActive(shotPlan))
+
+        if (useShotSplitRendering && activeSplit != null) {
+            ShotSplitPreviewContent(
+                mainExoPlayer = exoPlayer,
+                secondaryExoPlayer = secondaryExoPlayer,
+                split = activeSplit,
+                sourceWidth = sourceWidth,
+                sourceHeight = sourceHeight,
+                colorLayerPaint = colorLayerPaint,
+                onTextureViewBound = { textureViewRef = it },
+                interactive = isSplitEditorMode,
+                highlightDivider = isSplitEditorMode,
+                onTogglePlayPause = onTogglePlayPause,
+                onUpdateHalf = { isHalfA, framing ->
+                    onUpdateSplitHalf?.invoke(activeShot.id, isHalfA, framing)
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+            PreviewFlashOverlay(
+                flashes = flashes,
+                previewEditedTimeMs = previewEditedTimeMs,
+                flashPreviewOverride = flashPreviewOverride
+            )
+            if (showSafeZones) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    CaptionSafeZones.drawSafeZones(
+                        drawScope = this,
+                        isWarning = safeZoneWarning,
+                        aspectWidth = aspect.width,
+                        aspectHeight = aspect.height
+                    )
+                }
+            }
+            if (!isPlaying && showPlayIconWhenPaused && !isSplitEditorMode) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .size(52.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.55f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.PlayArrow,
+                        contentDescription = "Play preview",
+                        tint = Accent,
+                        modifier = Modifier.size(32.dp)
+                    )
+                }
+            }
+            overlayContent()
+            return@BoxWithConstraints
+        }
+
+        if (useShotCropRendering) {
+            val crop = ShotFramingMath.resolveInterpolatedCrop(activeShot, sourceRelMs)
+            val srcRect = ShotFramingMath.computeCropWindowRect(
+                crop = crop,
+                srcW = sourceWidth.coerceAtLeast(1),
+                srcH = sourceHeight.coerceAtLeast(1),
+                targetAspect = ShotFramingMath.CROP_WINDOW_ASPECT
+            )
+            CroppedPlayerSurface(
+                exoPlayer = exoPlayer,
+                srcRect = srcRect,
+                colorLayerPaint = colorLayerPaint,
+                onTextureViewBound = { textureViewRef = it },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false)
+                            var moved = false
+                            var total = Offset.Zero
+                            while (true) {
+                                val ev = awaitPointerEvent()
+                                total += ev.calculatePan()
+                                if (total.getDistance() > 24f) moved = true
+                                if (ev.changes.none { it.pressed }) {
+                                    if (!moved) onTogglePlayPause()
+                                    break
+                                }
+                            }
+                        }
+                    }
+            )
+            PreviewFlashOverlay(
+                flashes = flashes,
+                previewEditedTimeMs = previewEditedTimeMs,
+                flashPreviewOverride = flashPreviewOverride
+            )
+            if (showSafeZones) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    CaptionSafeZones.drawSafeZones(
+                        drawScope = this,
+                        isWarning = safeZoneWarning,
+                        aspectWidth = aspect.width,
+                        aspectHeight = aspect.height
+                    )
+                }
+            }
+            if (!isPlaying && showPlayIconWhenPaused) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .size(52.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.55f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.PlayArrow,
+                        contentDescription = "Play preview",
+                        tint = Accent,
+                        modifier = Modifier.size(32.dp)
+                    )
+                }
+            }
+            overlayContent()
+            return@BoxWithConstraints
+        }
+
         val placement = remember(activeWindow, sourceWidth, sourceHeight, frameW, frameH) {
             computeCanvasPlacement(
                 window = activeWindow,
@@ -451,22 +620,6 @@ fun LayoutPreviewFrame(
                         rotationZ = placement.rotationDeg.toFloat()
                     }
             ) {
-                val colorLayerPaint = remember(colorAdjustments, colorCompareOff) {
-                    if (colorCompareOff || colorAdjustments.isDefault) {
-                        null
-                    } else {
-                        val m = ColorEffectFactory.buildRgbMatrix(colorAdjustments)
-                        val matrix = ColorMatrix(
-                            floatArrayOf(
-                                m[0], m[4], m[8],  0f, m[12] * 255f,
-                                m[1], m[5], m[9],  0f, m[13] * 255f,
-                                m[2], m[6], m[10], 0f, m[14] * 255f,
-                                0f,   0f,   0f,    1f, 0f
-                            )
-                        )
-                        Paint().apply { colorFilter = ColorMatrixColorFilter(matrix) }
-                    }
-                }
                 AndroidView(
                     factory = { ctx ->
                         TextureView(ctx).also { tv ->

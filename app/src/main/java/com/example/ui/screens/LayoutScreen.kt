@@ -85,18 +85,29 @@ import com.example.domain.layout.SharpnessAssessment
 import com.example.domain.layout.SharpnessMeter
 import com.example.domain.layout.SharpnessRating
 import com.example.domain.layout.SharpnessTipAction
+import com.example.domain.layout.ShotFramingMath
 import com.example.domain.model.Background
 import com.example.domain.model.ColorAdjustments
 import com.example.domain.model.ColorPreset
+import com.example.domain.model.ShotCrop
+import com.example.domain.model.ShotSplitConfig
+import com.example.domain.model.ShotSplitMode
+import com.example.domain.model.SplitHalfFraming
+import com.example.domain.model.SplitSecondSourceMode
 import com.example.domain.model.VideoWindow
 import com.example.domain.model.toCanvasLayout
 import com.example.domain.transcription.PauseDetector
 import com.example.ui.MainViewModel
+import com.example.ui.screens.layout.CopyCropFromShotDialog
+import com.example.ui.screens.layout.CropTrayContent
+import com.example.ui.screens.layout.ShotChipsRow
+import com.example.ui.screens.layout.SplitTrayContent
 import com.example.ui.components.AspectRatioPreviewContainer
 import com.example.ui.components.AspectRatioSelector
 import com.example.ui.components.CaptionsStatusBanner
 import com.example.ui.components.DesignSystemSlider
 import com.example.ui.components.LayoutPreviewFrame
+import com.example.ui.components.ShotSourceFramePicker
 import com.example.ui.theme.Accent
 import com.example.ui.theme.AccentYellow
 import com.example.ui.theme.AppMotion
@@ -136,7 +147,9 @@ private enum class LayoutTrayTab(val label: String) {
     RATIO("Ratio"),
     BACKGROUND("Background"),
     ADJUST("Adjust"),
-    COLOR("Color")
+    COLOR("Color"),
+    CROP("Crop"),
+    SPLIT("Split")
 }
 
 private enum class ColorAdjustmentChannel(
@@ -177,6 +190,12 @@ fun LayoutScreen(
     val isHoldToCompare by viewModel.isColorHoldToCompare.collectAsState()
     val layoutFallbackMessage by viewModel.layoutFallbackMessage.collectAsState()
     val videoEffectsError by viewModel.clipPlayer.videoEffectsError.collectAsState()
+    val shotCutDetectionInProgress by viewModel.shotCutDetectionInProgress.collectAsState()
+    val shotCutDetectionProgress by viewModel.shotCutDetectionProgress.collectAsState()
+    val shotCutDetectionError by viewModel.shotCutDetectionError.collectAsState()
+    val selectedFramingShotId by viewModel.selectedFramingShotId.collectAsState()
+    val secondaryPlayer by viewModel.clipPlayer.secondaryExoPlayerFlow.collectAsState()
+    val secondaryPlayerError by viewModel.clipPlayer.secondaryPlayerError.collectAsState()
     val currentJob = job ?: return
 
     val settings = currentJob.settings
@@ -236,9 +255,28 @@ fun LayoutScreen(
     var selectedColorChannel by remember { mutableStateOf(ColorAdjustmentChannel.BRIGHTNESS) }
     var showSharpnessDialog by remember { mutableStateOf(false) }
     var showColorPicker by remember { mutableStateOf(false) }
+    var showCopyCropDialog by remember { mutableStateOf(false) }
+    var editingSplitFirstHalf by remember { mutableStateOf(true) }
     var colorPickerHexInput by remember { mutableStateOf("#171915") }
     var imageDownscaleNotice by remember { mutableStateOf<String?>(null) }
     var recipeNameInput by remember { mutableStateOf("") }
+
+    val clipStartMs = activeClip?.startMs ?: 0L
+    val clipEndMs = activeClip?.endMs ?: currentJob.sourceDurationMs.coerceAtLeast(100L)
+    val clipDurationMs = (clipEndMs - clipStartMs).coerceAtLeast(100L)
+    val sourceRelMs = (currentPositionMs - clipStartMs).coerceIn(0L, clipDurationMs)
+    val sourceDurationMs = currentJob.sourceDurationMs.coerceAtLeast(clipEndMs).coerceAtLeast(clipDurationMs)
+    val pauseCuts = activeClip?.pauseCuts.orEmpty()
+    val resolvedShots = remember(activeClip?.shotPlan, clipDurationMs) {
+        ShotFramingMath.resolvePlanForClip(activeClip?.shotPlan, clipDurationMs)
+    }
+    val selectedShot = remember(resolvedShots, selectedFramingShotId, sourceRelMs) {
+        selectedFramingShotId?.let { id -> resolvedShots.find { it.id == id } }
+            ?: resolvedShots.firstOrNull { sourceRelMs >= it.startMs && sourceRelMs < it.endMs }
+            ?: resolvedShots.first()
+    }
+    val isCropEditorMode = activeTrayTab == LayoutTrayTab.CROP
+    val isSplitEditorMode = activeTrayTab == LayoutTrayTab.SPLIT
 
     fun pushCanvasUpdate(
         newWindow: VideoWindow = window,
@@ -322,13 +360,17 @@ fun LayoutScreen(
         viewModel.applyCurrentLayoutEffect()
     }
 
+    LaunchedEffect(activeClip?.id, activeClip?.shotPlan, currentPositionMs, isPlaying) {
+        viewModel.syncSecondarySplitPreview(activeClip, currentPositionMs, isPlaying)
+    }
+
     DisposableEffect(Unit) {
         onDispose {
             viewModel.setColorHoldToCompare(false)
         }
     }
 
-    val activeColorError = layoutFallbackMessage ?: videoEffectsError
+    val activeColorError = layoutFallbackMessage ?: videoEffectsError ?: shotCutDetectionError ?: secondaryPlayerError
     val isCenteredAndFitted =
         window.scale <= 1.005f &&
             abs(window.panX - 0.5f) <= 0.005f &&
@@ -376,7 +418,10 @@ fun LayoutScreen(
                     modifier = Modifier.weight(1f)
                 )
                 TextButton(
-                    onClick = { viewModel.clearLayoutFallbackMessage() },
+                    onClick = {
+                        viewModel.clearLayoutFallbackMessage()
+                        viewModel.clearShotCutDetectionError()
+                    },
                     modifier = Modifier
                         .defaultMinSize(minHeight = 48.dp)
                         .testTag("layout_color_error_dismiss")
@@ -434,7 +479,7 @@ fun LayoutScreen(
                     isPlaying = isPlaying,
                     currentPositionMs = currentPositionMs,
                     onTogglePlayPause = { viewModel.clipPlayer.togglePlayPause() },
-                    interactive = true,
+                    interactive = !isCropEditorMode && !isSplitEditorMode,
                     onUpdateWindow = { updatedWin ->
                         pushCanvasUpdate(newWindow = updatedWin)
                     },
@@ -442,7 +487,7 @@ fun LayoutScreen(
                         if (active) viewModel.setLayoutGestureHudActive(true)
                     },
                     showRuleOfThirdsGrid = layoutGestureHudActive,
-                    showSafeZones = showSafeZones && !layoutGestureHudActive,
+                    showSafeZones = showSafeZones && !layoutGestureHudActive && !isCropEditorMode,
                     sampleAutoContrastLuminance = resolvedAutoContrast,
                     captionPosX = resolvedPosX,
                     captionPosY = resolvedPosY,
@@ -457,6 +502,25 @@ fun LayoutScreen(
                             cuts = activeClip.pauseCuts
                         )
                     } else 0L,
+                    shotPlan = activeClip?.shotPlan,
+                    clipStartMs = clipStartMs,
+                    clipEndMs = clipEndMs,
+                    pauseCuts = pauseCuts,
+                    secondaryExoPlayer = secondaryPlayer,
+                    isCropEditorMode = isCropEditorMode,
+                    isSplitEditorMode = isSplitEditorMode,
+                    selectedShotId = selectedShot.id,
+                    onTouchCropWindow = {
+                        if (isPlaying) {
+                            viewModel.clipPlayer.pause()
+                        }
+                    },
+                    onUpdateShotCrop = { shotId, updatedCrop, relMs ->
+                        viewModel.updateShotCrop(shotId, updatedCrop, relMs)
+                    },
+                    onUpdateSplitHalf = { shotId, isHalfA, framing ->
+                        viewModel.updateShotSplitHalf(shotId, isHalfA, framing)
+                    },
                     modifier = Modifier.fillMaxSize()
                 ) {
                     val hasActiveHook = activeClip?.hookTitle?.enabled == true && activeClip.hookTitle.text.isNotBlank()
@@ -584,8 +648,89 @@ fun LayoutScreen(
                 }
             }
 
-            // Compact bottom-of-preview action strip: Sharpness badge (left) + Reset (right)
-            if (!layoutGestureHudActive) {
+            // Bottom wide source-frame picker with green draggable/pinchable box (Crop & Split modes)
+            if (!layoutGestureHudActive && (isCropEditorMode || isSplitEditorMode)) {
+                val activeSplit = selectedShot.split ?: ShotSplitConfig()
+                val editHalfActive = isSplitEditorMode && activeSplit.isEnabled
+                val pickerAspect = when {
+                    editHalfActive && activeSplit.mode == ShotSplitMode.TOP_BOTTOM -> {
+                        (aspect.width.toFloat() / (aspect.height.toFloat() * 0.5f)).coerceAtLeast(0.2f)
+                    }
+                    editHalfActive && activeSplit.mode == ShotSplitMode.SIDE_BY_SIDE -> {
+                        ((aspect.width.toFloat() * 0.5f) / aspect.height.toFloat()).coerceAtLeast(0.2f)
+                    }
+                    else -> ShotFramingMath.CROP_WINDOW_ASPECT
+                }
+                val pickerCrop = if (editHalfActive) {
+                    val f = if (editingSplitFirstHalf) activeSplit.halfA else activeSplit.halfB
+                    ShotCrop(centerX = f.centerX, centerY = f.centerY, zoom = f.zoom)
+                } else {
+                    ShotFramingMath.resolveInterpolatedCrop(selectedShot, sourceRelMs)
+                }
+                val pickerFrameTimeMs = if (editHalfActive && !editingSplitFirstHalf &&
+                    activeSplit.secondSourceMode == SplitSecondSourceMode.ANOTHER_MOMENT
+                ) {
+                    ShotFramingMath.computeSecondaryTimestampMs(
+                        clipStartMs = clipStartMs,
+                        shot = selectedShot,
+                        split = activeSplit,
+                        sourceRelMs = sourceRelMs,
+                        pauseCuts = pauseCuts,
+                        sourceDurationMs = sourceDurationMs
+                    )
+                } else {
+                    currentPositionMs
+                }
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(0.68f)
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                ) {
+                    ShotSourceFramePicker(
+                        sourceUri = currentJob.sourceUri,
+                        thumbnailRepository = viewModel.thumbnailRepository,
+                        frameTimeMs = pickerFrameTimeMs,
+                        sourceWidth = currentJob.sourceWidth,
+                        sourceHeight = currentJob.sourceHeight,
+                        crop = pickerCrop,
+                        targetAspect = pickerAspect,
+                        onTouchPicker = {
+                            if (isPlaying) {
+                                viewModel.clipPlayer.pause()
+                            }
+                        },
+                        onUpdateCrop = { updated ->
+                            if (editHalfActive) {
+                                viewModel.updateShotSplitHalf(
+                                    shotId = selectedShot.id,
+                                    isHalfA = editingSplitFirstHalf,
+                                    framing = SplitHalfFraming(
+                                        centerX = updated.centerX,
+                                        centerY = updated.centerY,
+                                        zoom = updated.zoom
+                                    )
+                                )
+                            } else {
+                                viewModel.updateShotCrop(selectedShot.id, updated, sourceRelMs)
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+
+                ShotChipsRow(
+                    shots = resolvedShots,
+                    activeShotId = selectedShot.id,
+                    onSelectShot = { shot -> viewModel.selectFramingShot(shot.id) },
+                    onSeekRelMs = { rel ->
+                        viewModel.clipPlayer.seekTo(clipStartMs + rel.coerceIn(0L, clipDurationMs))
+                    },
+                    modifier = Modifier.padding(horizontal = 12.dp)
+                )
+            } else if (!layoutGestureHudActive) {
+                // Compact bottom-of-preview action strip: Sharpness badge (left) + Reset (right)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -788,52 +933,146 @@ fun LayoutScreen(
                                     onFinishChannelDrag = { viewModel.flushColorAdjustmentsPreview() }
                                 )
                             }
+                            LayoutTrayTab.CROP -> {
+                                CropTrayContent(
+                                    shots = resolvedShots,
+                                    activeShot = selectedShot,
+                                    clipDurationMs = clipDurationMs,
+                                    currentRelMs = sourceRelMs,
+                                    pauseCuts = pauseCuts,
+                                    isDetectingCuts = shotCutDetectionInProgress,
+                                    detectProgress = shotCutDetectionProgress,
+                                    cutError = shotCutDetectionError ?: activeClip?.shotPlan?.cutDetectionError,
+                                    onSelectShot = { shot -> viewModel.selectFramingShot(shot.id) },
+                                    onSeekRelMs = { rel ->
+                                        viewModel.clipPlayer.seekTo(clipStartMs + rel.coerceIn(0L, clipDurationMs))
+                                    },
+                                    onZoomOut = {
+                                        val nextZoom = (selectedShot.crop.zoom / 1.2f)
+                                            .coerceIn(ShotFramingMath.MIN_ZOOM, ShotFramingMath.MAX_ZOOM)
+                                        val (cx, cy) = ShotFramingMath.clampCropCenter(
+                                            selectedShot.crop.centerX,
+                                            selectedShot.crop.centerY,
+                                            nextZoom,
+                                            currentJob.sourceWidth,
+                                            currentJob.sourceHeight
+                                        )
+                                        viewModel.updateShotCrop(
+                                            selectedShot.id,
+                                            ShotCrop(centerX = cx, centerY = cy, zoom = nextZoom),
+                                            sourceRelMs
+                                        )
+                                    },
+                                    onZoomIn = {
+                                        val nextZoom = (selectedShot.crop.zoom * 1.2f)
+                                            .coerceIn(ShotFramingMath.MIN_ZOOM, ShotFramingMath.MAX_ZOOM)
+                                        val (cx, cy) = ShotFramingMath.clampCropCenter(
+                                            selectedShot.crop.centerX,
+                                            selectedShot.crop.centerY,
+                                            nextZoom,
+                                            currentJob.sourceWidth,
+                                            currentJob.sourceHeight
+                                        )
+                                        viewModel.updateShotCrop(
+                                            selectedShot.id,
+                                            ShotCrop(centerX = cx, centerY = cy, zoom = nextZoom),
+                                            sourceRelMs
+                                        )
+                                    },
+                                    onDetectCuts = { viewModel.detectCameraCutsForActiveClip() },
+                                    onNewCropHere = { viewModel.splitActiveShotAtCurrentTime(sourceRelMs) },
+                                    onAddMovePoint = { viewModel.addMovePointAtCurrentTime(selectedShot.id, sourceRelMs) },
+                                    onRemoveMovePoint = { mpId -> viewModel.removeMovePoint(selectedShot.id, mpId) },
+                                    onOpenCopyDialog = { showCopyCropDialog = true },
+                                    onResetShot = { viewModel.resetShotCrop(selectedShot.id) },
+                                    onRemoveManualCut = { viewModel.removeShotCut(selectedShot.id) }
+                                )
+                            }
+
+                            LayoutTrayTab.SPLIT -> {
+                                SplitTrayContent(
+                                    shots = resolvedShots,
+                                    activeShot = selectedShot,
+                                    clipDurationMs = clipDurationMs,
+                                    sourceDurationMs = sourceDurationMs,
+                                    currentRelMs = sourceRelMs,
+                                    pauseCuts = pauseCuts,
+                                    editingFirstHalf = editingSplitFirstHalf,
+                                    secondaryError = secondaryPlayerError,
+                                    onSelectEditingHalf = { isFirst -> editingSplitFirstHalf = isFirst },
+                                    onSelectShot = { shot -> viewModel.selectFramingShot(shot.id) },
+                                    onSeekRelMs = { rel ->
+                                        viewModel.clipPlayer.seekTo(clipStartMs + rel.coerceIn(0L, clipDurationMs))
+                                    },
+                                    onSelectMode = { mode -> viewModel.setShotSplitMode(selectedShot.id, mode) },
+                                    onSwapHalves = { viewModel.swapShotSplitHalves(selectedShot.id) },
+                                    onResetSplit = { viewModel.resetShotSplit(selectedShot.id) },
+                                    onSelectSecondSourceMode = { srcMode ->
+                                        viewModel.setShotSplitSecondSource(selectedShot.id, srcMode)
+                                    },
+                                    onUpdateSecondStartMs = { startMs ->
+                                        viewModel.setShotSplitSecondSource(
+                                            selectedShot.id,
+                                            SplitSecondSourceMode.ANOTHER_MOMENT,
+                                            startMs
+                                        )
+                                    }
+                                )
+                            }
                         }
                     }
                 }
             }
 
-            // 4-Tab Bar (Ratio / Background / Adjust / Color)
+            // Tab Bar (Ratio / Background / Adjust / Color / Crop / Split) — bright green active pill
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 12.dp, vertical = 2.dp)
                     .testTag("layout_tab_bar"),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 LayoutTrayTab.entries.forEach { tab ->
                     val isSelected = activeTrayTab == tab
                     Box(
                         modifier = Modifier
-                            .weight(1f)
+                            .widthIn(min = 52.dp)
                             .defaultMinSize(minHeight = 48.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(if (isSelected) Surface else Color.Transparent)
-                            .border(
-                                width = if (isSelected) 1.dp else 0.dp,
-                                color = if (isSelected) DividerColor else Color.Transparent,
-                                shape = RoundedCornerShape(14.dp)
-                            )
+                            .clickable {
+                                activeTrayTab = if (isSelected) null else tab
+                            }
                             .semantics(mergeDescendants = true) {
                                 role = Role.Tab
                                 selected = isSelected
                                 contentDescription = "${tab.label} controls"
                             }
-                            .clickable {
-                                activeTrayTab = if (isSelected) null else tab
-                            }
                             .testTag("layout_tab_${tab.name.lowercase()}"),
                         contentAlignment = Alignment.Center
                     ) {
-                        Text(
-                            text = tab.label,
-                            fontSize = 13.sp,
-                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                            color = if (isSelected) Accent else TextPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        Box(
+                            modifier = Modifier
+                                .height(36.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (isSelected) Accent else Color.Transparent)
+                                .border(
+                                    width = if (isSelected) 1.dp else 0.dp,
+                                    color = if (isSelected) Accent else Color.Transparent,
+                                    shape = RoundedCornerShape(10.dp)
+                                )
+                                .padding(horizontal = 12.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = tab.label,
+                                fontSize = 13.sp,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (isSelected) OnAccent else TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
             }
@@ -1104,6 +1343,18 @@ fun LayoutScreen(
                 }
             },
             containerColor = Surface
+        )
+    }
+
+    if (showCopyCropDialog && resolvedShots.size > 1) {
+        CopyCropFromShotDialog(
+            shots = resolvedShots,
+            targetShotId = selectedShot.id,
+            onPickSource = { sourceShot ->
+                viewModel.copyCropFromShot(targetShotId = selectedShot.id, sourceShotId = sourceShot.id)
+                showCopyCropDialog = false
+            },
+            onDismiss = { showCopyCropDialog = false }
         )
     }
 }

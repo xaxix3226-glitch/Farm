@@ -299,6 +299,10 @@ fun OutputScreen(
             } else {
                 activeClip?.colorOverride ?: settings.colorAdjustments
             }
+            val secondaryPlayer by viewModel.clipPlayer.secondaryExoPlayerFlow.collectAsState()
+            LaunchedEffect(activeClip?.id, activeClip?.shotPlan, currentPositionMs, isPlaying) {
+                viewModel.syncSecondarySplitPreview(activeClip, currentPositionMs, isPlaying)
+            }
             LayoutPreviewFrame(
                 exoPlayer = viewModel.clipPlayer.exoPlayer,
                 sourceUri = currentJob.sourceUri,
@@ -323,6 +327,11 @@ fun OutputScreen(
                         cuts = activeClip.pauseCuts
                     )
                 } else 0L,
+                shotPlan = activeClip?.shotPlan,
+                clipStartMs = activeClip?.startMs ?: 0L,
+                clipEndMs = activeClip?.endMs ?: 0L,
+                pauseCuts = activeClip?.pauseCuts.orEmpty(),
+                secondaryExoPlayer = secondaryPlayer,
                 modifier = Modifier.fillMaxSize()
             )
 

@@ -926,6 +926,10 @@ private fun HookInteractivePreview(
             .onSizeChanged(onPreviewSizeChanged)
             .testTag("hook_preview_frame")
     ) {
+        val secondaryPlayer by viewModel.clipPlayer.secondaryExoPlayerFlow.collectAsState()
+        LaunchedEffect(activeClip.id, activeClip.shotPlan, currentPositionMs, isPlaying) {
+            viewModel.syncSecondarySplitPreview(activeClip, currentPositionMs, isPlaying)
+        }
         LayoutPreviewFrame(
             exoPlayer = viewModel.clipPlayer.exoPlayer,
             sourceUri = sourceUri,
@@ -946,6 +950,11 @@ private fun HookInteractivePreview(
             flashes = activeClip.hookFlashes,
             previewEditedTimeMs = previewTimeMs,
             flashPreviewOverride = flashPreviewOverride,
+            shotPlan = activeClip.shotPlan,
+            clipStartMs = activeClip.startMs,
+            clipEndMs = activeClip.endMs,
+            pauseCuts = activeClip.pauseCuts,
+            secondaryExoPlayer = secondaryPlayer,
             modifier = Modifier.fillMaxSize()
         )
 

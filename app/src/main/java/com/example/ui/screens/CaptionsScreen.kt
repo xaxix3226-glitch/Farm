@@ -671,6 +671,10 @@ fun CaptionsScreen(
                                 .onSizeChanged { previewSize = it }
                                 .testTag("captions_preview_container")
                         ) {
+                            val secondaryPlayer by viewModel.clipPlayer.secondaryExoPlayerFlow.collectAsState()
+                            LaunchedEffect(activeClip.id, activeClip.shotPlan, currentPositionMs, isPlaying) {
+                                viewModel.syncSecondarySplitPreview(activeClip, currentPositionMs, isPlaying)
+                            }
                             LayoutPreviewFrame(
                                 exoPlayer = viewModel.clipPlayer.exoPlayer,
                                 sourceUri = currentJob.sourceUri,
@@ -692,6 +696,11 @@ fun CaptionsScreen(
                                 colorCompareOff = isColorHoldToCompare,
                                 flashes = activeClip.hookFlashes,
                                 previewEditedTimeMs = previewTimeMs,
+                                shotPlan = activeClip.shotPlan,
+                                clipStartMs = activeClip.startMs,
+                                clipEndMs = activeClip.endMs,
+                                pauseCuts = activeClip.pauseCuts,
+                                secondaryExoPlayer = secondaryPlayer,
                                 modifier = Modifier.fillMaxSize()
                             )
 

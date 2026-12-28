@@ -412,7 +412,8 @@ data class Clip(
     val colorOverride: ColorAdjustments? = null,
     val pauseCuts: List<PauseCutEdit> = emptyList(),
     val captionBehavior: CaptionBehaviorSettings? = null,
-    val hookFlashes: List<HookFlash> = emptyList()
+    val hookFlashes: List<HookFlash> = emptyList(),
+    val shotPlan: ShotFramingPlan? = null
 )
 
 @Serializable
@@ -466,7 +467,12 @@ fun computeClipSettingsHash(clip: Clip, settings: JobSettings): String {
     val captionSummary = "${settings.captionSettings.enabled}:${settings.captionSettings.emojisEnabled}:$resolvedTemplateId:${settings.captionSettings.activeVariantId}:${settings.captionSettings.fontIdOverride}:${settings.captionSettings.syncMs}:${settings.captionSettings.sizeScale}:${settings.captionSettings.positionX}:${settings.captionSettings.positionY}:${settings.captionSettings.censorProfanity}:${settings.captionSettings.wordsPerCaption}:${settings.captionSettings.languageCode}:${settings.captionSettings.showPunctuation}:${settings.captionSettings.removePunctuation}:${settings.captionSettings.autoContrast}:$breaksSummary:${clip.captionStyleOverrides ?: settings.captionStyleOverrides}:${settings.captionSettings.templateVariants[resolvedTemplateId]}:$resolvedBehavior"
     val encodingSummary = "${settings.sharpeningMode}:${settings.sharpeningCustomPct}:${settings.encodingQuality}:${settings.useHevc}:${settings.performanceMode}:${settings.basicFramingSafe}"
     val pauseCutsSummary = clip.pauseCuts.joinToString(",") { "${it.startMs}:${it.endMs}" }
-    val base = "${clip.startMs}-${clip.endMs}-$layoutSummary-$colorSummary-$captionSummary-$audioSummary-$hookSummary-$encodingSummary-$pauseCutsSummary-${settings.aspect}-${settings.resolution}-${settings.textCardsEnabled}-${settings.textCardsPace}-$wordSummary-$cardsSummary"
+    val shotPlanSummary = clip.shotPlan?.shots?.joinToString(";") { shot ->
+        val mps = shot.movePoints.joinToString(",") { "${it.timeMs}:${it.centerX}:${it.centerY}" }
+        val sp = shot.split?.let { "${it.mode}:${it.halfA}:${it.halfB}:${it.swapped}:${it.secondSourceMode}:${it.secondStartMs}:${it.dividerPx}" }.orEmpty()
+        "${shot.id}:${shot.startMs}-${shot.endMs}:${shot.crop.centerX}:${shot.crop.centerY}:${shot.crop.zoom}:[$mps]:[$sp]"
+    }.orEmpty()
+    val base = "${clip.startMs}-${clip.endMs}-$layoutSummary-$colorSummary-$captionSummary-$audioSummary-$hookSummary-$encodingSummary-$pauseCutsSummary-$shotPlanSummary-${settings.aspect}-${settings.resolution}-${settings.textCardsEnabled}-${settings.textCardsPace}-$wordSummary-$cardsSummary"
     return base.hashCode().toString()
 }
 

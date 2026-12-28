@@ -488,7 +488,12 @@ class ClipRenderEngine(
                         val frameMs = (ptsUs / 1000.0).coerceAtLeast(0.0)
                         val framePct = ((frameMs / durationMs.toDouble()) * 100.0).toInt().coerceIn(0, 99)
                         lastEncodedFramePct.updateAndGet { prev -> maxOf(prev, framePct) }
-                    }
+                    },
+                    shotPlan = if (useBasicFraming) null else clip.shotPlan,
+                    clipStartMs = clip.startMs,
+                    clipDurationMs = (clip.endMs - clip.startMs).coerceAtLeast(100L),
+                    pauseCuts = clip.pauseCuts,
+                    sourceUriString = sourceUriString
                 )
             )
             effectNames.add("LayoutGl")

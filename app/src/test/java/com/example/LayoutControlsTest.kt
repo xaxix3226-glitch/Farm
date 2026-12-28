@@ -122,11 +122,12 @@ class LayoutControlsTest {
         composeTestRule.onNodeWithTag("layout_rotate_90_button").assertIsDisplayed()
         composeTestRule.onNodeWithTag("layout_flip_horizontal_button").assertIsDisplayed()
 
-        // Legacy controls (Fill/Fit/Split tabs, Height/Position sliders, Crop edges) must be removed
+        // Legacy controls (Height/Position sliders, Crop edges) must be removed; new Crop & Split tabs exist
         composeTestRule.onAllNodesWithTag("layout_height_explanation").assertCountEquals(0)
         composeTestRule.onAllNodesWithTag("layout_position_explanation").assertCountEquals(0)
         composeTestRule.onAllNodesWithTag("crop_edges_toggle_button").assertCountEquals(0)
-        assertTrue(composeTestRule.onAllNodesWithText("Split").fetchSemanticsNodes().isEmpty())
+        composeTestRule.onNodeWithTag("layout_tab_crop").assertExists()
+        composeTestRule.onNodeWithTag("layout_tab_split").assertExists()
     }
 
     @Test

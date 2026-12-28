@@ -90,6 +90,15 @@ class ClipPlayer(private val context: Context) {
     private var lastScrubSeekTargetMs = -1L
     private var latestPendingScrubTargetMs = 0L
     private var savedUserVolume = 1.0f
+    private var _secondaryExoPlayer: ExoPlayer? = null
+    private val _secondaryExoPlayerFlow = MutableStateFlow<ExoPlayer?>(null)
+    val secondaryExoPlayerFlow: StateFlow<ExoPlayer?> = _secondaryExoPlayerFlow.asStateFlow()
+    private var secondaryLoadedUri: String? = null
+    private val _secondaryPlayerError = MutableStateFlow<String?>(null)
+    val secondaryPlayerError: StateFlow<String?> = _secondaryPlayerError.asStateFlow()
+
+    val secondaryExoPlayerOrNull: ExoPlayer?
+        get() = _secondaryExoPlayer
 
     // Drag / gesture tracking so player updates never override active user scrubbing
     @Volatile
@@ -208,6 +217,94 @@ class ClipPlayer(private val context: Context) {
         _isPlaying.value = false
         _currentPositionMs.value = 0L
         _durationMs.value = 0L
+        releaseSecondaryPlayer()
+    }
+
+    fun ensureSecondaryPlayer(sourceUri: String): ExoPlayer {
+        val existing = _secondaryExoPlayer
+        if (existing != null && secondaryLoadedUri == sourceUri) {
+            existing.volume = 0f
+            return existing
+        }
+        val player = existing ?: ExoPlayer.Builder(context)
+            .setMediaSourceFactory(
+                DefaultMediaSourceFactory(
+                    context,
+                    DefaultExtractorsFactory().setConstantBitrateSeekingEnabled(true)
+                )
+            )
+            .setLoadControl(
+                DefaultLoadControl.Builder()
+                    .setBufferDurationsMs(4_000, 15_000, 500, 1_500)
+                    .build()
+            )
+            .build().also { p ->
+                p.volume = 0f
+                p.repeatMode = Player.REPEAT_MODE_OFF
+                p.addListener(object : Player.Listener {
+                    override fun onPlayerError(error: PlaybackException) {
+                        val msg = "Second half preview failed: ${error.localizedMessage ?: error.errorCodeName}"
+                        _secondaryPlayerError.value = msg
+                        AppErrorReporter.report("ClipPlayer.secondary", error, msg, AppErrorSeverity.ERROR, showBanner = true)
+                    }
+                })
+                _secondaryExoPlayer = p
+                _secondaryExoPlayerFlow.value = p
+            }
+        if (secondaryLoadedUri != sourceUri && sourceUri.isNotBlank()) {
+            try {
+                _secondaryPlayerError.value = null
+                secondaryLoadedUri = sourceUri
+                player.setMediaItem(MediaItem.fromUri(Uri.parse(sourceUri)))
+                player.prepare()
+                player.volume = 0f
+                player.playWhenReady = false
+            } catch (e: Throwable) {
+                val msg = "Could not load second half video: ${e.localizedMessage ?: e.javaClass.simpleName}"
+                _secondaryPlayerError.value = msg
+                AppErrorReporter.report("ClipPlayer.secondarySource", e, msg, AppErrorSeverity.ERROR, showBanner = true)
+            }
+        }
+        return player
+    }
+
+    fun syncSecondaryPlayback(
+        sourceUri: String,
+        targetMs: Long,
+        shouldPlay: Boolean,
+        active: Boolean
+    ) {
+        if (!active || sourceUri.isBlank()) {
+            _secondaryExoPlayer?.let { p ->
+                if (p.isPlaying) p.pause()
+            }
+            return
+        }
+        val player = ensureSecondaryPlayer(sourceUri)
+        player.volume = 0f // Audio comes exclusively from the main clip
+        val clamped = targetMs.coerceAtLeast(0L)
+        val drift = abs(player.currentPosition - clamped)
+        if (!shouldPlay) {
+            if (player.isPlaying) player.pause()
+            if (drift > 24L) {
+                player.setSeekParameters(SeekParameters.EXACT)
+                player.seekTo(clamped)
+            }
+        } else {
+            if (drift > 140L) {
+                player.setSeekParameters(SeekParameters.CLOSEST_SYNC)
+                player.seekTo(clamped)
+            }
+            if (!player.isPlaying) player.play()
+        }
+    }
+
+    fun releaseSecondaryPlayer() {
+        _secondaryExoPlayer?.let { runCatching { it.release() } }
+        _secondaryExoPlayer = null
+        _secondaryExoPlayerFlow.value = null
+        secondaryLoadedUri = null
+        _secondaryPlayerError.value = null
     }
 
     private fun setSeekParametersInternal(params: SeekParameters) {
@@ -494,6 +591,7 @@ class ClipPlayer(private val context: Context) {
         trailingScrubSeekJob?.cancel()
         playerScope.cancel()
         Choreographer.getInstance().removeFrameCallback(frameCallback)
+        releaseSecondaryPlayer()
         exoPlayer.removeListener(playerListener)
         exoPlayer.release()
     }

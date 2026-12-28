@@ -15,15 +15,19 @@ import androidx.media3.effect.GlEffect
 import androidx.media3.effect.GlShaderProgram
 import androidx.media3.effect.SingleFrameGlShaderProgram
 import com.example.domain.layout.SharpnessMeter
+import com.example.domain.layout.ShotFramingMath
 import com.example.domain.model.AspectRatio
 import com.example.domain.model.Background
 import com.example.domain.model.Layout
+import com.example.domain.model.PauseCutEdit
 import com.example.domain.model.ScalerQuality
 import com.example.domain.model.SharpeningMode
+import com.example.domain.model.ShotFramingPlan
+import com.example.domain.model.SplitSecondSourceMode
+import com.example.domain.transcription.PauseDetector
 import com.example.util.AppErrorReporter
 import com.example.util.AppErrorSeverity
 import com.example.util.LayerType
-import com.example.util.computeCanvasPlacement
 import com.example.util.layoutRects
 import kotlin.math.cos
 import kotlin.math.sin
@@ -40,7 +44,13 @@ class LayoutGlEffect(
     private val onFallback: ((String) -> Unit)? = null,
     private val onInputConfigured: ((Int, Int) -> Unit)? = null,
     private val diagnostics: ExportDiagnostics = ExportDiagnostics(),
-    private val onFrameRenderedUs: ((Long) -> Unit)? = null
+    private val onFrameRenderedUs: ((Long) -> Unit)? = null,
+    private val shotPlan: ShotFramingPlan? = null,
+    private val clipStartMs: Long = 0L,
+    private val clipDurationMs: Long = 0L,
+    private val pauseCuts: List<PauseCutEdit> = emptyList(),
+    private val sourceUriString: String = "",
+    private val sourceDurationMs: Long = 0L
 ) : GlEffect {
 
     override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram {
@@ -58,7 +68,13 @@ class LayoutGlEffect(
                 onFallback = onFallback,
                 onInputConfigured = onInputConfigured,
                 diagnostics = diagnostics,
-                onFrameRenderedUs = onFrameRenderedUs
+                onFrameRenderedUs = onFrameRenderedUs,
+                shotPlan = shotPlan,
+                clipStartMs = clipStartMs,
+                clipDurationMs = clipDurationMs,
+                pauseCuts = pauseCuts,
+                sourceUriString = sourceUriString,
+                sourceDurationMs = sourceDurationMs
             )
         } catch (e: Throwable) {
             val message = "Export framing failed: ${e.message ?: e::class.java.simpleName}"
@@ -84,7 +100,13 @@ private class LayoutShaderProgram(
     private val onFallback: ((String) -> Unit)?,
     private val onInputConfigured: ((Int, Int) -> Unit)?,
     private val diagnostics: ExportDiagnostics,
-    private val onFrameRenderedUs: ((Long) -> Unit)?
+    private val onFrameRenderedUs: ((Long) -> Unit)?,
+    private val shotPlan: ShotFramingPlan?,
+    private val clipStartMs: Long,
+    private val clipDurationMs: Long,
+    private val pauseCuts: List<PauseCutEdit>,
+    private val sourceUriString: String,
+    private val sourceDurationMs: Long
 ) : SingleFrameGlShaderProgram(useHdr) {
 
     private val glProgram: GlProgram
@@ -95,6 +117,7 @@ private class LayoutShaderProgram(
     private var bgImageH: Int = 1920
     private var dummyTextureId: Int = 0
     private var lastBgImageUri: String? = null
+    private var secondaryReader: SecondaryVideoFrameReader? = null
 
     private val vertexCoords4d = floatArrayOf(
         -1.0f, -1.0f, 0.0f, 1.0f,
@@ -125,6 +148,9 @@ private class LayoutShaderProgram(
             precision highp float;
             uniform sampler2D uTexture;
             uniform sampler2D uBgImageTexture;
+            uniform sampler2D uSecondaryTexture;
+            uniform int uSplitUseSecondaryA;
+            uniform int uSplitUseSecondaryB;
             uniform int uMode; // 0=Fill, 1=Fit-Solid, 2=Fit-Blur, 3=Split, 4=Fit-Gradient, 5=Fit-Image, 6=Fit-None
             uniform vec2 uSrcSize; // full decoded frame dimensions
             uniform vec2 uDstSize; // output dimensions
@@ -339,12 +365,20 @@ private class LayoutShaderProgram(
                                vTexCoord.y >= uSplitADstRect.y && vTexCoord.y <= uSplitADstRect.w) {
                         vec2 t = (vTexCoord - uSplitADstRect.xy) / (uSplitADstRect.zw - uSplitADstRect.xy);
                         vec2 sampleCoord = mix(uSplitASrcRect.xy, uSplitASrcRect.zw, t);
-                        gl_FragColor = sampleQuality(sampleCoord);
+                        if (uSplitUseSecondaryA == 1) {
+                            gl_FragColor = texture2D(uSecondaryTexture, clamp(sampleCoord, vec2(0.0), vec2(1.0)));
+                        } else {
+                            gl_FragColor = sampleQuality(sampleCoord);
+                        }
                     } else if (vTexCoord.x >= uSplitBDstRect.x && vTexCoord.x <= uSplitBDstRect.z &&
                                vTexCoord.y >= uSplitBDstRect.y && vTexCoord.y <= uSplitBDstRect.w) {
                         vec2 t = (vTexCoord - uSplitBDstRect.xy) / (uSplitBDstRect.zw - uSplitBDstRect.xy);
                         vec2 sampleCoord = mix(uSplitBSrcRect.xy, uSplitBSrcRect.zw, t);
-                        gl_FragColor = sampleQuality(sampleCoord);
+                        if (uSplitUseSecondaryB == 1) {
+                            gl_FragColor = texture2D(uSecondaryTexture, clamp(sampleCoord, vec2(0.0), vec2(1.0)));
+                        } else {
+                            gl_FragColor = sampleQuality(sampleCoord);
+                        }
                     } else {
                         gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
                     }
@@ -433,9 +467,101 @@ private class LayoutShaderProgram(
 
         glProgram.setIntUniform("uRotQuarter", 0)
         glProgram.setIntUniform("uFlipH", 0)
+        glProgram.setIntUniform("uSplitUseSecondaryA", 0)
+        glProgram.setIntUniform("uSplitUseSecondaryB", 0)
         glProgram.setFloatsUniform("uBgImgRect", floatArrayOf(0f, 0f, 1f, 1f))
 
-        when (val l = layout) {
+        var resolvedSecondaryTexId = 0
+
+        if (ShotFramingMath.isShotFramingActive(shotPlan) && clipDurationMs > 0L) {
+            val editedMs = (presentationTimeUs / 1000L).coerceAtLeast(0L)
+            val sourceRelMs = PauseDetector.editedRelToSourceMs(editedMs, pauseCuts)
+            val shot = ShotFramingMath.activeShotAt(shotPlan, sourceRelMs, clipDurationMs)
+            val split = shot.split
+            if (split != null && split.isEnabled) {
+                diagLayoutType = "ShotSplit"
+                diagLayoutMode = "ShotSplit(${split.mode.name})"
+                diagUMode = 3
+                glProgram.setIntUniform("uMode", 3)
+                glProgram.setFloatUniform("uCornerRadius", 0f)
+
+                val (slot1Dst, slot2Dst, divDst) = ShotFramingMath.computeSplitDstRects(
+                    mode = split.mode,
+                    dstW = outputWidth,
+                    dstH = outputHeight,
+                    dividerPx = split.dividerPx
+                )
+                val slot1Aspect = (slot1Dst.width * dstWFloat) / (slot1Dst.height * dstHFloat).coerceAtLeast(1f)
+                val slot2Aspect = (slot2Dst.width * dstWFloat) / (slot2Dst.height * dstHFloat).coerceAtLeast(1f)
+
+                val useAnotherMoment = split.secondSourceMode == SplitSecondSourceMode.ANOTHER_MOMENT
+                var secW = inputW
+                var secH = inputH
+                if (useAnotherMoment) {
+                    val reader = secondaryReader ?: SecondaryVideoFrameReader(context, sourceUriString).also {
+                        secondaryReader = it
+                    }
+                    val targetSecMs = ShotFramingMath.computeSecondaryTimestampMs(
+                        clipStartMs = clipStartMs,
+                        shot = shot,
+                        split = split,
+                        sourceRelMs = sourceRelMs,
+                        pauseCuts = pauseCuts,
+                        sourceDurationMs = if (sourceDurationMs > 0L) sourceDurationMs else Long.MAX_VALUE / 4L
+                    )
+                    resolvedSecondaryTexId = reader.getFrameTextureAtMs(targetSecMs)
+                    secW = reader.width
+                    secH = reader.height
+                }
+
+                val slot1Framing = if (split.swapped) split.halfB else split.halfA
+                val slot2Framing = if (split.swapped) split.halfA else split.halfB
+                val slot1IsSecondary = split.swapped && useAnotherMoment
+                val slot2IsSecondary = !split.swapped && useAnotherMoment
+
+                val srcRect1 = ShotFramingMath.computeSplitHalfSourceRect(
+                    framing = slot1Framing,
+                    srcW = if (slot1IsSecondary) secW else inputW,
+                    srcH = if (slot1IsSecondary) secH else inputH,
+                    halfDstAspect = slot1Aspect
+                )
+                val srcRect2 = ShotFramingMath.computeSplitHalfSourceRect(
+                    framing = slot2Framing,
+                    srcW = if (slot2IsSecondary) secW else inputW,
+                    srcH = if (slot2IsSecondary) secH else inputH,
+                    halfDstAspect = slot2Aspect
+                )
+
+                glProgram.setIntUniform("uSplitUseSecondaryA", if (slot1IsSecondary) 1 else 0)
+                glProgram.setIntUniform("uSplitUseSecondaryB", if (slot2IsSecondary) 1 else 0)
+                glProgram.setFloatsUniform("uSplitADstRect", floatArrayOf(slot1Dst.left, slot1Dst.top, slot1Dst.right, slot1Dst.bottom))
+                glProgram.setFloatsUniform("uSplitBDstRect", floatArrayOf(slot2Dst.left, slot2Dst.top, slot2Dst.right, slot2Dst.bottom))
+                glProgram.setFloatsUniform("uSplitASrcRect", floatArrayOf(srcRect1.left, srcRect1.top, srcRect1.right, srcRect1.bottom))
+                glProgram.setFloatsUniform("uSplitBSrcRect", floatArrayOf(srcRect2.left, srcRect2.top, srcRect2.right, srcRect2.bottom))
+                if (divDst != null) {
+                    glProgram.setFloatsUniform("uDividerRect", floatArrayOf(divDst.left, divDst.top, divDst.right, divDst.bottom))
+                    glProgram.setFloatsUniform("uDividerColor", floatArrayOf(0.14f, 0.15f, 0.18f, 1.0f))
+                } else {
+                    glProgram.setFloatsUniform("uDividerRect", floatArrayOf(-1f, -1f, -1f, -1f))
+                }
+            } else {
+                val crop = ShotFramingMath.resolveInterpolatedCrop(shot, sourceRelMs)
+                val srcRect = ShotFramingMath.computeCropWindowRect(
+                    crop = crop,
+                    srcW = inputW,
+                    srcH = inputH,
+                    targetAspect = ShotFramingMath.CROP_WINDOW_ASPECT
+                )
+                val srcArr = floatArrayOf(srcRect.left, srcRect.top, srcRect.right, srcRect.bottom)
+                diagLayoutType = "ShotCrop"
+                diagLayoutMode = "ShotCrop"
+                diagUMode = 0
+                diagUSrcRect = srcArr
+                glProgram.setIntUniform("uMode", 0)
+                glProgram.setFloatUniform("uCornerRadius", 0f)
+                glProgram.setFloatsUniform("uSrcRect", srcArr)
+            }
+        } else when (val l = layout) {
             is Layout.Canvas -> {
                 val bg = l.background
                 val modeInt = when (bg) {
@@ -743,6 +869,8 @@ private class LayoutShaderProgram(
         // bind a 1x1 transparent dummy texture on unit 1 when not using a real background image.
         val resolvedBgTexId = if (diagUMode == 5 && bgImageTextureId != 0) bgImageTextureId else ensureDummyTexture()
         glProgram.setSamplerTexIdUniform("uBgImageTexture", resolvedBgTexId, /* texUnitIndex = */ 1)
+        val boundSecondaryTexId = if (resolvedSecondaryTexId != 0) resolvedSecondaryTexId else ensureDummyTexture()
+        glProgram.setSamplerTexIdUniform("uSecondaryTexture", boundSecondaryTexId, /* texUnitIndex = */ 2)
 
         val frameIndex = diagnostics.nextFrameIndex()
         if (frameIndex == 0L || frameIndex % 60L == 0L) {
@@ -858,6 +986,8 @@ private class LayoutShaderProgram(
         super.release()
         try {
             glProgram.delete()
+            secondaryReader?.release()
+            secondaryReader = null
             if (bgImageTextureId != 0) {
                 GLES20.glDeleteTextures(1, intArrayOf(bgImageTextureId), 0)
                 bgImageTextureId = 0

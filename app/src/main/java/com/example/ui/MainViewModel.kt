@@ -148,6 +148,15 @@ import com.example.util.SharpnessTestFrameSaver
 import com.example.util.SrtExporter
 import com.example.domain.findclips.FoundClipCandidate
 import com.example.domain.findclips.FoundMomentStatus
+import com.example.domain.layout.CameraCutDetector
+import com.example.domain.layout.ShotFramingMath
+import com.example.domain.model.FramingShot
+import com.example.domain.model.ShotCrop
+import com.example.domain.model.ShotFramingPlan
+import com.example.domain.model.ShotSplitConfig
+import com.example.domain.model.ShotSplitMode
+import com.example.domain.model.SplitHalfFraming
+import com.example.domain.model.SplitSecondSourceMode
 import com.example.export.ClipExportService
 import com.example.export.ClipRenderEngine
 import com.example.util.TimeUtil
@@ -200,6 +209,16 @@ class MainViewModel internal constructor(
     internal var pauseAudioAnalyzer: suspend (String, Long, Long, (Float) -> Unit) -> AudioRmsAnalysis =
         { sourceUri, clipStartMs, clipEndMs, onProgress ->
             PauseDetector.analyzeClipAudio(
+                context = getApplication(),
+                sourceUriString = sourceUri,
+                clipStartMs = clipStartMs,
+                clipEndMs = clipEndMs,
+                onProgress = onProgress
+            )
+        }
+    internal var cameraCutDetector: suspend (String, Long, Long, (Float) -> Unit) -> List<Long> =
+        { sourceUri, clipStartMs, clipEndMs, onProgress ->
+            CameraCutDetector.detectCameraCuts(
                 context = getApplication(),
                 sourceUriString = sourceUri,
                 clipStartMs = clipStartMs,
@@ -561,6 +580,20 @@ class MainViewModel internal constructor(
 
     private val _layoutGestureHudActive = MutableStateFlow(false)
     val layoutGestureHudActive: StateFlow<Boolean> = _layoutGestureHudActive.asStateFlow()
+
+    private val _shotCutDetectionInProgress = MutableStateFlow(false)
+    val shotCutDetectionInProgress: StateFlow<Boolean> = _shotCutDetectionInProgress.asStateFlow()
+
+    private val _shotCutDetectionProgress = MutableStateFlow(0f)
+    val shotCutDetectionProgress: StateFlow<Float> = _shotCutDetectionProgress.asStateFlow()
+
+    private val _shotCutDetectionError = MutableStateFlow<String?>(null)
+    val shotCutDetectionError: StateFlow<String?> = _shotCutDetectionError.asStateFlow()
+
+    private val _selectedFramingShotId = MutableStateFlow<String?>(null)
+    val selectedFramingShotId: StateFlow<String?> = _selectedFramingShotId.asStateFlow()
+
+    private var shotCutDetectionJob: CoroutineJob? = null
 
     private val _homeConfirmationMessage = MutableStateFlow<String?>(null)
     val homeConfirmationMessage: StateFlow<String?> = _homeConfirmationMessage.asStateFlow()
@@ -6253,6 +6286,362 @@ class MainViewModel internal constructor(
 
     fun resetClipLayoutToDefault(clipId: String) {
         toggleCustomizeClip(clipId, false)
+    }
+
+    // --- Manual per-shot 9:16 Crop & Split actions (Prompts 14 & 15) ---
+
+    private fun resolveActiveShotClip(job: Job): Clip? {
+        val targetId = _selectedLayoutClipId.value
+            ?.takeIf { id -> job.clips.any { it.id == id } }
+            ?: job.activeClipId.ifBlank { job.clips.firstOrNull()?.id.orEmpty() }
+        return job.clips.find { it.id == targetId } ?: job.clips.firstOrNull()
+    }
+
+    private fun updateActiveClipShotPlan(
+        clipId: String? = null,
+        transform: (ShotFramingPlan?, Long) -> ShotFramingPlan
+    ) {
+        val job = currentJob.value ?: return
+        val clip = (clipId?.let { id -> job.clips.find { it.id == id } } ?: resolveActiveShotClip(job)) ?: return
+        val clipDurMs = (clip.endMs - clip.startMs).coerceAtLeast(100L)
+        val nextPlan = transform(clip.shotPlan, clipDurMs)
+        val updatedClips = job.clips.map { c ->
+            if (c.id == clip.id) c.copy(shotPlan = nextPlan, renderedSettingsHash = null) else c
+        }
+        jobRepository.updateJob(job.copy(clips = updatedClips))
+        if (_selectedFramingShotId.value != null && nextPlan.shots.none { it.id == _selectedFramingShotId.value }) {
+            _selectedFramingShotId.value = nextPlan.shots.firstOrNull()?.id
+        }
+    }
+
+    fun selectFramingShot(shotId: String) {
+        _selectedFramingShotId.value = shotId
+    }
+
+    fun clearShotCutDetectionError() {
+        _shotCutDetectionError.value = null
+        val job = currentJob.value ?: return
+        val clip = resolveActiveShotClip(job) ?: return
+        val plan = clip.shotPlan ?: return
+        if (plan.cutDetectionError != null) {
+            updateActiveClipShotPlan(clip.id) { existing, _ ->
+                (existing ?: plan).copy(cutDetectionError = null)
+            }
+        }
+    }
+
+    fun detectCameraCutsForActiveClip() {
+        val job = currentJob.value ?: return
+        val clip = resolveActiveShotClip(job) ?: return
+        if (job.sourceUri.isBlank()) {
+            _shotCutDetectionError.value = "No source video loaded to detect camera cuts."
+            return
+        }
+        shotCutDetectionJob?.cancel()
+        _shotCutDetectionInProgress.value = true
+        _shotCutDetectionProgress.value = 0f
+        _shotCutDetectionError.value = null
+
+        val sourceUri = job.sourceUri
+        val clipId = clip.id
+        val clipStartMs = clip.startMs
+        val clipEndMs = clip.endMs
+        val clipDurMs = (clipEndMs - clipStartMs).coerceAtLeast(100L)
+
+        shotCutDetectionJob = viewModelScope.launch {
+            try {
+                val cuts = cameraCutDetector(sourceUri, clipStartMs, clipEndMs) { progress ->
+                    _shotCutDetectionProgress.value = progress.coerceIn(0f, 1f)
+                }
+                updateActiveClipShotPlan(clipId) { existing, dur ->
+                    ShotFramingMath.applyDetectedCuts(existing, cuts, dur)
+                }
+                val resolvedShots = currentJob.value?.clips?.find { it.id == clipId }?.shotPlan?.shots
+                val curRelMs = (clipPlayer.currentPositionMs.value - clipStartMs).coerceIn(0L, clipDurMs)
+                val matching = resolvedShots?.firstOrNull { curRelMs >= it.startMs && curRelMs < it.endMs }
+                    ?: resolvedShots?.firstOrNull()
+                _selectedFramingShotId.value = matching?.id
+                _shotCutDetectionProgress.value = 1f
+                _shotCutDetectionError.value = null
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Throwable) {
+                val msg = e.localizedMessage?.takeIf { it.isNotBlank() }
+                    ?: "Camera cut detection failed (${e.javaClass.simpleName})."
+                _shotCutDetectionError.value = msg
+                updateActiveClipShotPlan(clipId) { existing, dur ->
+                    val base = existing ?: ShotFramingPlan(
+                        shots = ShotFramingMath.resolvePlanForClip(null, dur)
+                    )
+                    base.copy(cutDetectionError = msg)
+                }
+                AppErrorReporter.report("MainViewModel.detectCameraCuts", e, msg, AppErrorSeverity.ERROR, showBanner = true)
+            } finally {
+                _shotCutDetectionInProgress.value = false
+            }
+        }
+    }
+
+    fun splitActiveShotAtCurrentTime(relMs: Long? = null) {
+        val job = currentJob.value ?: return
+        val clip = resolveActiveShotClip(job) ?: return
+        val clipDurMs = (clip.endMs - clip.startMs).coerceAtLeast(100L)
+        val cutRelMs = (relMs ?: (clipPlayer.currentPositionMs.value - clip.startMs)).coerceIn(0L, clipDurMs)
+        var createdShotId: String? = null
+        updateActiveClipShotPlan(clip.id) { existing, dur ->
+            val next = ShotFramingMath.splitShotAt(existing, cutRelMs, dur)
+            if (next.cutDetectionError != null) {
+                _shotCutDetectionError.value = next.cutDetectionError
+            } else {
+                _shotCutDetectionError.value = null
+                createdShotId = next.shots.firstOrNull { cutRelMs >= it.startMs && cutRelMs < it.endMs }?.id
+                    ?: next.shots.lastOrNull()?.id
+            }
+            next
+        }
+        createdShotId?.let { _selectedFramingShotId.value = it }
+    }
+
+    fun removeShotCut(shotId: String) {
+        val job = currentJob.value ?: return
+        val clip = resolveActiveShotClip(job) ?: return
+        updateActiveClipShotPlan(clip.id) { existing, dur ->
+            val plan = existing ?: ShotFramingPlan(shots = ShotFramingMath.resolvePlanForClip(null, dur))
+            ShotFramingMath.removeShotBoundary(plan, shotId, dur)
+        }
+    }
+
+    fun updateShotCrop(shotId: String, crop: ShotCrop, relMs: Long) {
+        val job = currentJob.value ?: return
+        val clip = resolveActiveShotClip(job) ?: return
+        val srcW = job.sourceWidth.coerceAtLeast(1)
+        val srcH = job.sourceHeight.coerceAtLeast(1)
+        updateActiveClipShotPlan(clip.id) { existing, dur ->
+            val shots = ShotFramingMath.resolvePlanForClip(existing, dur)
+            val safeZoom = if (crop.zoom.isFinite()) crop.zoom.coerceIn(ShotFramingMath.MIN_ZOOM, ShotFramingMath.MAX_ZOOM) else ShotFramingMath.MIN_ZOOM
+            val updatedShots = shots.map { shot ->
+                if (shot.id != shotId) {
+                    shot
+                } else {
+                    val nearby = ShotFramingMath.findNearbyMovePoint(shot, relMs)
+                    val (cx, cy) = ShotFramingMath.clampCropCenter(crop.centerX, crop.centerY, safeZoom, srcW, srcH)
+                    // Keep every existing move point clamped to the new shared zoom
+                    val clampedMovePts = shot.movePoints.map { pt ->
+                        val (pcx, pcy) = ShotFramingMath.clampCropCenter(pt.centerX, pt.centerY, safeZoom, srcW, srcH)
+                        val isTarget = nearby != null && pt.id == nearby.id
+                        if (isTarget) pt.copy(centerX = cx, centerY = cy) else pt.copy(centerX = pcx, centerY = pcy)
+                    }
+                    val (baseCx, baseCy) = if (nearby != null) {
+                        ShotFramingMath.clampCropCenter(shot.crop.centerX, shot.crop.centerY, safeZoom, srcW, srcH)
+                    } else {
+                        cx to cy
+                    }
+                    shot.copy(
+                        crop = ShotCrop(centerX = baseCx, centerY = baseCy, zoom = safeZoom),
+                        movePoints = clampedMovePts
+                    )
+                }
+            }
+            (existing ?: ShotFramingPlan()).copy(shots = updatedShots, cutDetectionError = null)
+        }
+    }
+
+    fun addMovePointAtCurrentTime(shotId: String, relMs: Long) {
+        val job = currentJob.value ?: return
+        val clip = resolveActiveShotClip(job) ?: return
+        val srcW = job.sourceWidth.coerceAtLeast(1)
+        val srcH = job.sourceHeight.coerceAtLeast(1)
+        updateActiveClipShotPlan(clip.id) { existing, dur ->
+            val shots = ShotFramingMath.resolvePlanForClip(existing, dur)
+            val updatedShots = shots.map { shot ->
+                if (shot.id != shotId) {
+                    shot
+                } else {
+                    val interpolated = ShotFramingMath.resolveInterpolatedCrop(shot, relMs)
+                    ShotFramingMath.addOrUpdateMovePoint(
+                        shot = shot,
+                        timeMs = relMs,
+                        centerX = interpolated.centerX,
+                        centerY = interpolated.centerY,
+                        srcW = srcW,
+                        srcH = srcH
+                    )
+                }
+            }
+            (existing ?: ShotFramingPlan()).copy(shots = updatedShots, cutDetectionError = null)
+        }
+    }
+
+    fun removeMovePoint(shotId: String, movePointId: String) {
+        val job = currentJob.value ?: return
+        val clip = resolveActiveShotClip(job) ?: return
+        updateActiveClipShotPlan(clip.id) { existing, dur ->
+            val shots = ShotFramingMath.resolvePlanForClip(existing, dur)
+            val updatedShots = shots.map { shot ->
+                if (shot.id != shotId) shot else shot.copy(movePoints = shot.movePoints.filterNot { it.id == movePointId })
+            }
+            (existing ?: ShotFramingPlan()).copy(shots = updatedShots)
+        }
+    }
+
+    fun copyCropFromShot(targetShotId: String, sourceShotId: String) {
+        val job = currentJob.value ?: return
+        val clip = resolveActiveShotClip(job) ?: return
+        updateActiveClipShotPlan(clip.id) { existing, dur ->
+            val shots = ShotFramingMath.resolvePlanForClip(existing, dur)
+            val srcShot = shots.find { it.id == sourceShotId } ?: return@updateActiveClipShotPlan (existing ?: ShotFramingPlan(shots = shots))
+            val updatedShots = shots.map { shot ->
+                if (shot.id == targetShotId) {
+                    shot.copy(crop = srcShot.crop, movePoints = emptyList())
+                } else {
+                    shot
+                }
+            }
+            (existing ?: ShotFramingPlan()).copy(shots = updatedShots, cutDetectionError = null)
+        }
+    }
+
+    fun resetShotCrop(shotId: String) {
+        val job = currentJob.value ?: return
+        val clip = resolveActiveShotClip(job) ?: return
+        updateActiveClipShotPlan(clip.id) { existing, dur ->
+            val shots = ShotFramingMath.resolvePlanForClip(existing, dur)
+            val updatedShots = shots.map { shot ->
+                if (shot.id == shotId) shot.copy(crop = ShotCrop(), movePoints = emptyList()) else shot
+            }
+            (existing ?: ShotFramingPlan()).copy(shots = updatedShots, cutDetectionError = null)
+        }
+    }
+
+    fun setShotSplitMode(shotId: String, mode: ShotSplitMode) {
+        val job = currentJob.value ?: return
+        val clip = resolveActiveShotClip(job) ?: return
+        updateActiveClipShotPlan(clip.id) { existing, dur ->
+            val shots = ShotFramingMath.resolvePlanForClip(existing, dur)
+            val updatedShots = shots.map { shot ->
+                if (shot.id != shotId) {
+                    shot
+                } else {
+                    val cur = shot.split ?: ShotSplitConfig()
+                    // Switching to OFF keeps shot.crop untouched so the shot's crop is restored immediately
+                    shot.copy(split = cur.copy(mode = mode))
+                }
+            }
+            (existing ?: ShotFramingPlan()).copy(shots = updatedShots, cutDetectionError = null)
+        }
+    }
+
+    fun updateShotSplitHalf(shotId: String, isHalfA: Boolean, framing: SplitHalfFraming) {
+        val job = currentJob.value ?: return
+        val clip = resolveActiveShotClip(job) ?: return
+        updateActiveClipShotPlan(clip.id) { existing, dur ->
+            val shots = ShotFramingMath.resolvePlanForClip(existing, dur)
+            val safeZoom = if (framing.zoom.isFinite()) framing.zoom.coerceIn(ShotFramingMath.MIN_ZOOM, ShotFramingMath.MAX_ZOOM) else ShotFramingMath.MIN_ZOOM
+            val safeFraming = SplitHalfFraming(
+                centerX = if (framing.centerX.isFinite()) framing.centerX.coerceIn(0f, 1f) else 0.5f,
+                centerY = if (framing.centerY.isFinite()) framing.centerY.coerceIn(0f, 1f) else 0.5f,
+                zoom = safeZoom
+            )
+            val updatedShots = shots.map { shot ->
+                if (shot.id != shotId) {
+                    shot
+                } else {
+                    val cur = shot.split ?: ShotSplitConfig(mode = ShotSplitMode.TOP_BOTTOM)
+                    shot.copy(split = if (isHalfA) cur.copy(halfA = safeFraming) else cur.copy(halfB = safeFraming))
+                }
+            }
+            (existing ?: ShotFramingPlan()).copy(shots = updatedShots)
+        }
+    }
+
+    fun swapShotSplitHalves(shotId: String) {
+        val job = currentJob.value ?: return
+        val clip = resolveActiveShotClip(job) ?: return
+        updateActiveClipShotPlan(clip.id) { existing, dur ->
+            val shots = ShotFramingMath.resolvePlanForClip(existing, dur)
+            val updatedShots = shots.map { shot ->
+                if (shot.id != shotId) {
+                    shot
+                } else {
+                    val cur = shot.split ?: ShotSplitConfig()
+                    shot.copy(split = cur.copy(swapped = !cur.swapped))
+                }
+            }
+            (existing ?: ShotFramingPlan()).copy(shots = updatedShots)
+        }
+    }
+
+    fun resetShotSplit(shotId: String) {
+        val job = currentJob.value ?: return
+        val clip = resolveActiveShotClip(job) ?: return
+        updateActiveClipShotPlan(clip.id) { existing, dur ->
+            val shots = ShotFramingMath.resolvePlanForClip(existing, dur)
+            val updatedShots = shots.map { shot ->
+                if (shot.id != shotId) {
+                    shot
+                } else {
+                    val cur = shot.split ?: ShotSplitConfig()
+                    shot.copy(
+                        split = cur.copy(
+                            halfA = SplitHalfFraming(),
+                            halfB = SplitHalfFraming(),
+                            swapped = false
+                        )
+                    )
+                }
+            }
+            (existing ?: ShotFramingPlan()).copy(shots = updatedShots)
+        }
+    }
+
+    fun setShotSplitSecondSource(shotId: String, mode: SplitSecondSourceMode, startMs: Long? = null) {
+        val job = currentJob.value ?: return
+        val clip = resolveActiveShotClip(job) ?: return
+        val sourceDur = clipPlayer.durationMs.value.coerceAtLeast(job.sourceDurationMs).coerceAtLeast(clip.endMs)
+        updateActiveClipShotPlan(clip.id) { existing, dur ->
+            val shots = ShotFramingMath.resolvePlanForClip(existing, dur)
+            val updatedShots = shots.map { shot ->
+                if (shot.id != shotId) {
+                    shot
+                } else {
+                    val cur = shot.split ?: ShotSplitConfig()
+                    val nextStart = (startMs ?: cur.secondStartMs).coerceIn(0L, sourceDur.coerceAtLeast(0L))
+                    shot.copy(split = cur.copy(secondSourceMode = mode, secondStartMs = nextStart))
+                }
+            }
+            (existing ?: ShotFramingPlan()).copy(shots = updatedShots)
+        }
+    }
+
+    fun syncSecondarySplitPreview(clip: Clip?, currentAbsPosMs: Long, isPlaying: Boolean) {
+        val job = currentJob.value ?: return
+        if (clip == null || !ShotFramingMath.hasAnyEnabledSplit(clip.shotPlan)) {
+            clipPlayer.syncSecondaryPlayback(job.sourceUri, 0L, shouldPlay = false, active = false)
+            return
+        }
+        val clipDurMs = (clip.endMs - clip.startMs).coerceAtLeast(100L)
+        val sourceRelMs = (currentAbsPosMs - clip.startMs).coerceIn(0L, clipDurMs)
+        val shot = ShotFramingMath.activeShotAt(clip.shotPlan, sourceRelMs, clipDurMs)
+        val split = shot.split
+        if (split == null || !split.isEnabled) {
+            clipPlayer.syncSecondaryPlayback(job.sourceUri, 0L, shouldPlay = false, active = false)
+            return
+        }
+        val sourceDur = clipPlayer.durationMs.value.coerceAtLeast(job.sourceDurationMs).coerceAtLeast(clip.endMs)
+        val targetMs = ShotFramingMath.computeSecondaryTimestampMs(
+            clipStartMs = clip.startMs,
+            shot = shot,
+            split = split,
+            sourceRelMs = sourceRelMs,
+            pauseCuts = clip.pauseCuts,
+            sourceDurationMs = sourceDur
+        )
+        clipPlayer.syncSecondaryPlayback(
+            sourceUri = job.sourceUri,
+            targetMs = targetMs,
+            shouldPlay = isPlaying,
+            active = true
+        )
     }
 
     private fun loadRecipesFromDisk(): List<Recipe> {
